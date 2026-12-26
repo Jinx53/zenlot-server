@@ -7,6 +7,7 @@ const {
   hasProviderKeyInUrl,
   isTradeDateRangeUrl,
   isAttachmentRequestUrl,
+  isJournalTagWriteUrl,
   isPrivateAttachmentStorageUrl,
   redactSensitiveRequestData,
 } = require('./telemetry/request-privacy');
@@ -72,7 +73,9 @@ Sentry.init({
         hasProviderKeyInUrl(url) || isPrivateAttachmentStorageUrl(url),
       ignoreIncomingRequests: isTradeDateRangeUrl,
       ignoreIncomingRequestBody: (url: string) =>
-        isPrivateAuthRoute(url) || isAttachmentRequestUrl(url),
+        isPrivateAuthRoute(url) ||
+        isAttachmentRequestUrl(url) ||
+        isJournalTagWriteUrl(url),
     }),
     Sentry.consoleLoggingIntegration({ levels: ['log', 'warn', 'error'] }),
     nodeProfilingIntegration(),

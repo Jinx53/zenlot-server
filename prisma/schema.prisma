@@ -280,6 +280,7 @@ model user {
   executionGrades              executionGrade[]
   tradeVerdicts                tradeVerdict[]
   behavioralReports            behavioralReport[]
+  tagLibraryRevision           tagLibraryRevision?
   customSetupPatterns          customSetupPattern[]
   setupPatternUsages           setupPatternUsage[]
 }
@@ -687,6 +688,8 @@ model behavioralReport {
   user           user     @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
   userId         String
   tradesAnalyzed Int
+  /// Exact membership snapshot for fresh self-reported tag context (not tags).
+  analyzedTradeIds String[] @default([])
   periodDays     Int      @default(90)
   patterns       Json
   stats          Json
@@ -756,4 +759,11 @@ model CurrentEmailVerification {
   attempts        Int       @default(0)
 
   @@index([windowExpiresAt])
+}
+
+/// Cache invalidation metadata only; tags are not copied into a database library.
+model tagLibraryRevision {
+  userId   String @id
+  user     user   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  revision Int    @default(0)
 }

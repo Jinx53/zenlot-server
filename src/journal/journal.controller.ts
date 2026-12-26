@@ -115,7 +115,7 @@ export class JournalController {
     } catch (error) {
       this.logger.error('Error searching journal entries', error);
       Sentry.captureException(error, {
-        extra: { context: 'search', searchDto },
+        extra: { context: 'search' },
       });
       throw error;
     }

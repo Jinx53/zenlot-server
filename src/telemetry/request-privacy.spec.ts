@@ -2,6 +2,7 @@ import type { ErrorEvent, init } from '@sentry/nestjs';
 import {
   hasProviderKeyInUrl,
   isTradeDateRangeUrl,
+  isJournalTagWriteUrl,
   isSensitiveAuthRequestUrl,
   isAttachmentRequestUrl,
   isPrivateAttachmentStorageUrl,
@@ -226,5 +227,36 @@ describe('Attachment telemetry privacy', () => {
         'https://storage.example.invalid/public/welcome.gif',
       ),
     ).toBe(false);
+  });
+});
+
+describe('structured tag telemetry', () => {
+  it.each([
+    '/trade/search?tagAliases=emotion%3Acalm',
+    '/journal/search?query=PrivateEmotion',
+  ])('strips private search values from traces and request %s', (url) => {
+    expect(isTradeDateRangeUrl(url)).toBe(true);
+    const redacted = redactSensitiveRequestData({
+      request: { url, query_string: 'PrivateEmotion' },
+      transaction: 'GET ' + url,
+    });
+    expect(JSON.stringify(redacted)).not.toContain('PrivateEmotion');
+    expect(JSON.stringify(redacted)).not.toContain('emotion%3Acalm');
+  });
+  it.each([
+    '/journal',
+    '/journal/synthetic',
+    '/trade/synthetic/tags',
+    '/trade/synthetic',
+    '/risk/trades',
+  ])('never captures a body with private journal tags on %s', (url) => {
+    expect(isJournalTagWriteUrl(url)).toBe(true);
+    const redacted = redactSensitiveRequestData({
+      request: {
+        url,
+        data: { tags: ['PrivateEmotion'], plainText: 'private note' },
+      },
+    });
+    expect(redacted.request?.data).toBeUndefined();
   });
 });

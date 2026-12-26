@@ -3,6 +3,7 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateJournalDto } from './dto/create-journal.dto';
@@ -16,6 +17,8 @@ import {
   withAttachmentCount,
   hasTradeOwnedNote,
 } from '../attachments/attachment-projections';
+import { TagLibraryService } from '../tags/tag-library.service';
+import { validatedTags } from '../tags/tag-values';
 import { parseInclusiveDateRangeEnd } from '../utils/date-range.util';
 import {
   JOURNAL_TABLE_MAX_COLUMNS,
@@ -116,9 +119,25 @@ function parseRevision(value: string | undefined): Date | null {
 
 @Injectable()
 export class JournalService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly tagLibrary?: TagLibraryService,
+  ) {}
 
   async create(createJournalDto: CreateJournalDto) {
+    const tags = validatedTags(createJournalDto.tags ?? []);
+    const write = (tx: Prisma.TransactionClient) =>
+      this.createWithClient(createJournalDto, tags, tx);
+    if (this.tagLibrary)
+      return this.tagLibrary.mutate(createJournalDto.userId, tags, write);
+    return write(this.prisma);
+  }
+
+  private async createWithClient(
+    createJournalDto: CreateJournalDto,
+    tags: string[],
+    client: Prisma.TransactionClient,
+  ) {
     if (
       createJournalDto.editorState !== undefined &&
       hasJournalTable(createJournalDto.editorState)
@@ -131,7 +150,7 @@ export class JournalService {
     }
 
     if (createJournalDto.tradeId) {
-      const trade = await this.prisma.trade.findFirst({
+      const trade = await client.trade.findFirst({
         where: {
           id: createJournalDto.tradeId,
           userId: createJournalDto.userId,
@@ -151,7 +170,7 @@ export class JournalService {
       userId: createJournalDto.userId,
       symbol: createJournalDto.symbol,
       title: createJournalDto.title,
-      tags: createJournalDto.tags ?? [],
+      tags,
       tradeId: createJournalDto.tradeId,
       plainText: createJournalDto.plainText,
       editorState: createJournalDto.editorState,
@@ -160,7 +179,7 @@ export class JournalService {
     };
     const requestId = createJournalDto.clientRequestId;
     const replay = () =>
-      this.prisma.journal.findFirst({
+      client.journal.findFirst({
         where: { userId: createJournalDto.userId, clientRequestId: requestId },
         include: SAFE_JOURNAL_AUTHOR_INCLUDE,
       });
@@ -170,7 +189,7 @@ export class JournalService {
         return { ...existing, clientRequestReplayed: true as const };
     }
     try {
-      return await this.prisma.journal.create({
+      return await client.journal.create({
         data,
         include: SAFE_JOURNAL_AUTHOR_INCLUDE,
       });
@@ -338,19 +357,50 @@ export class JournalService {
     }
 
     // Text search in plainText, title, tags, or symbol
-    if (searchDto.query) {
-      const query = searchDto.query.toLowerCase();
+    if (searchDto.query || searchDto.tagAliases?.length) {
+      const query = searchDto.query?.trim() ?? '';
+      const keys = [
+        ...new Set([
+          ...(query
+            ? [
+                query,
+                query.toLowerCase(),
+                'emotion:custom:' + query,
+                'emotion:custom:' + query.toLowerCase(),
+              ]
+            : []),
+          ...(searchDto.tagAliases ?? []),
+        ]),
+      ];
       where.OR = [
-        { plainText: { contains: query, mode: 'insensitive' } },
-        { symbol: { contains: query, mode: 'insensitive' } },
-        { title: { contains: query, mode: 'insensitive' } },
-        { tags: { hasSome: [query] } },
+        ...(query
+          ? [
+              { plainText: { contains: query, mode: 'insensitive' as const } },
+              { symbol: { contains: query, mode: 'insensitive' as const } },
+              { title: { contains: query, mode: 'insensitive' as const } },
+            ]
+          : []),
+        { tags: { hasSome: keys } },
       ];
       tradeWhere.OR = [
-        { plainText: { contains: query, mode: 'insensitive' } },
-        { symbol: { contains: query, mode: 'insensitive' } },
-        { tags: { hasSome: [query] } },
+        ...(query
+          ? [
+              { plainText: { contains: query, mode: 'insensitive' as const } },
+              { symbol: { contains: query, mode: 'insensitive' as const } },
+            ]
+          : []),
+        { tags: { hasSome: keys } },
       ];
+    }
+
+    if (searchDto.userId && searchDto.query && this.tagLibrary) {
+      const matching = await this.tagLibrary.searchIds(searchDto.userId, [
+        searchDto.query,
+      ]);
+      if (matching.journals.length)
+        where.OR?.push({ id: { in: matching.journals } });
+      if (matching.trades.length)
+        tradeWhere.OR?.push({ id: { in: matching.trades } });
     }
 
     const journals = (
@@ -408,16 +458,40 @@ export class JournalService {
   }
 
   async updateByUser(id: string, userId: string, dto: UpdateJournalDto) {
+    const write = (client: Prisma.TransactionClient) =>
+      this.updateWithClient(id, userId, dto, client);
+    if (this.tagLibrary && Array.isArray(dto.tags))
+      return this.tagLibrary.mutate(userId, dto.tags, write);
+    return write(this.prisma);
+  }
+
+  private async updateWithClient(
+    id: string,
+    userId: string,
+    dto: UpdateJournalDto,
+    client: Prisma.TransactionClient,
+  ) {
     try {
       // Resolve the URL identity first. tradeId identifies a relationship,
       // not the record to mutate or a replacement relationship to write.
       for (let attempt = 1; ; attempt++) {
-        const journal = await this.prisma.journal.findFirst({
+        const journal = await client.journal.findFirst({
           where: { id, userId },
-          select: { tradeId: true, editorState: true, updatedAt: true },
+          select: {
+            tradeId: true,
+            editorState: true,
+            updatedAt: true,
+            tags: true,
+          },
         });
         if (!journal) break;
-        const saved = await this.updateStandalone(id, userId, dto, journal);
+        const saved = await this.updateStandalone(
+          id,
+          userId,
+          dto,
+          journal,
+          client,
+        );
         if (saved !== STALE_READ) return saved;
         // The note changed between the read and the write (possibly gaining
         // a table): check it again as it is now.
@@ -425,7 +499,7 @@ export class JournalService {
           throw new ConflictException({
             code: JOURNAL_SAVE_ERROR_CODES.revisionConflict,
             message: 'This journal entry changed while it was being saved.',
-            latest: await this.prisma.journal.findFirst({
+            latest: await client.journal.findFirst({
               where: { id, userId },
               include: SAFE_JOURNAL_AUTHOR_INCLUDE,
             }),
@@ -442,7 +516,7 @@ export class JournalService {
         assertIncomingTablesAllowed(dto.editorState, dto.appVersion, true);
       }
       const where = { id, userId, ...TRADE_HAS_OWN_CONTENT };
-      const trade = await this.prisma.trade.findFirst({
+      const trade = await client.trade.findFirst({
         where,
         select: { symbol: true, tags: true },
       });
@@ -460,16 +534,10 @@ export class JournalService {
       }
 
       const data: Prisma.tradeUpdateInput = {};
-      if (
-        dto.tags !== undefined &&
-        (dto.tags.length !== trade.tags.length ||
-          dto.tags.some((tag, index) => tag !== trade.tags[index]))
-      ) {
-        data.tags = dto.tags;
-      }
+      // A legacy full-array request must never change trade tags.
       if (dto.plainText !== undefined) data.plainText = dto.plainText;
       if (dto.editorState !== undefined) data.editorState = dto.editorState;
-      const note = await this.prisma.trade.update({
+      const note = await client.trade.update({
         where,
         data,
         select: {
@@ -508,7 +576,9 @@ export class JournalService {
       tradeId: string | null;
       editorState: string | null;
       updatedAt: Date;
+      tags: string[];
     },
+    client: Prisma.TransactionClient,
   ) {
     if (dto.tradeId !== undefined && dto.tradeId !== journal.tradeId) {
       throw new BadRequestException('Trade does not match the journal');
@@ -516,7 +586,8 @@ export class JournalService {
     const data: Prisma.journalUpdateManyMutationInput = {};
     if (dto.symbol !== undefined) data.symbol = dto.symbol;
     if (dto.title !== undefined) data.title = dto.title;
-    if (dto.tags !== undefined) data.tags = dto.tags;
+    if (dto.tags !== undefined)
+      data.tags = validatedTags(dto.tags, journal.tags ?? []);
     if (dto.plainText !== undefined) data.plainText = dto.plainText;
     if (dto.editorState !== undefined) data.editorState = dto.editorState;
     if (dto.isPinned !== undefined) data.isPinned = dto.isPinned;
@@ -549,6 +620,7 @@ export class JournalService {
         journal.tradeId,
         dto.baseUpdatedAt,
         data,
+        client,
       );
     }
     if (writesContent && dto.baseUpdatedAt !== undefined) {
@@ -563,6 +635,7 @@ export class JournalService {
         journal.tradeId,
         dto.baseUpdatedAt,
         data,
+        client,
       );
     }
 
@@ -578,6 +651,7 @@ export class JournalService {
     const saved = await this.updateIfUnchanged(
       { id, userId, tradeId: journal.tradeId, updatedAt: journal.updatedAt },
       { ...data, updatedAt: nextRevision(journal.updatedAt) },
+      client,
     );
     return saved ?? STALE_READ;
   }
@@ -590,9 +664,10 @@ export class JournalService {
   private async updateIfUnchanged(
     where: Prisma.journalWhereUniqueInput,
     data: Prisma.journalUpdateManyMutationInput,
+    client: Prisma.TransactionClient,
   ) {
     try {
-      return await this.prisma.journal.update({
+      return await client.journal.update({
         where,
         data,
         include: SAFE_JOURNAL_AUTHOR_INCLUDE,
@@ -620,6 +695,7 @@ export class JournalService {
     tradeId: string | null,
     baseUpdatedAt: string | undefined,
     data: Prisma.journalUpdateManyMutationInput,
+    client: Prisma.TransactionClient,
   ) {
     const base = parseRevision(baseUpdatedAt);
     if (!base) {
@@ -631,9 +707,10 @@ export class JournalService {
     const saved = await this.updateIfUnchanged(
       { id, userId, tradeId, updatedAt: base },
       { ...data, updatedAt: nextRevision(base) },
+      client,
     );
     if (saved) return saved;
-    const latest = await this.prisma.journal.findFirst({
+    const latest = await client.journal.findFirst({
       where: { id, userId },
       include: SAFE_JOURNAL_AUTHOR_INCLUDE,
     });

@@ -20,6 +20,8 @@ export function hasProviderKeyInUrl(url: string): boolean {
 const TRADE_DATE_RANGE_ROUTES = new Set([
   '/trade/range',
   '/trade/symbol/range',
+  '/trade/search',
+  '/journal/search',
 ]);
 
 export function isTradeDateRangeUrl(url: string): boolean {
@@ -90,7 +92,9 @@ export function redactSensitiveRequestData<T extends Event>(event: T): T {
 
   const redactBody =
     url &&
-    (isSensitiveAuthRequestUrl(url) || isAttachmentRequestUrl(url)) &&
+    (isSensitiveAuthRequestUrl(url) ||
+      isAttachmentRequestUrl(url) ||
+      isJournalTagWriteUrl(url)) &&
     'data' in request;
   if (headers === request.headers && !redactBody) return event;
   const redactedRequest = { ...request };
@@ -118,6 +122,18 @@ export function isPrivateAttachmentStorageUrl(url: string): boolean {
       return true;
     return [...parsed.searchParams.keys()].some(
       (key) => key.toLowerCase() === 'x-amz-signature',
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Journal and trade note requests may carry private tag values. */
+export function isJournalTagWriteUrl(url: string): boolean {
+  try {
+    const path = decodeURIComponent(new URL(url, 'http://localhost').pathname);
+    return /^\/(?:journal(?:\/[^/]+)?|trade(?:\/[^/]+(?:\/tags)?)?|risk\/trades)\/?$/.test(
+      path,
     );
   } catch {
     return false;
