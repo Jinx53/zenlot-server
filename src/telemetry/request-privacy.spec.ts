@@ -3,6 +3,8 @@ import {
   hasProviderKeyInUrl,
   isTradeDateRangeUrl,
   isSensitiveAuthRequestUrl,
+  isAttachmentRequestUrl,
+  isPrivateAttachmentStorageUrl,
   redactSensitiveRequestData,
 } from './request-privacy';
 
@@ -191,5 +193,38 @@ describe('Sentry credential-bearing auth body privacy', () => {
     };
     expect(isSensitiveAuthRequestUrl(route)).toBe(false);
     expect(redactSensitiveRequestData(event)).toBe(event);
+  });
+});
+
+describe('Attachment telemetry privacy', () => {
+  it('strips private filename and user token from signed upload requests', () => {
+    const url = 'https://api.example.invalid/attachments/upload-url';
+    expect(isAttachmentRequestUrl(url)).toBe(true);
+    expect(
+      redactSensitiveRequestData({
+        request: {
+          url,
+          data: { filename: 'private-statement.pdf' },
+          headers: { accessToken: 'secret' },
+        },
+      }),
+    ).toEqual({ request: { url, headers: {} } });
+  });
+  it('suppresses signed URLs and opaque storage keys', () => {
+    expect(
+      isPrivateAttachmentStorageUrl(
+        'https://storage.example.invalid/bucket/users/id/attachments/opaque',
+      ),
+    ).toBe(true);
+    expect(
+      isPrivateAttachmentStorageUrl(
+        'https://storage.example.invalid/file?X-Amz-Signature=secret',
+      ),
+    ).toBe(true);
+    expect(
+      isPrivateAttachmentStorageUrl(
+        'https://storage.example.invalid/public/welcome.gif',
+      ),
+    ).toBe(false);
   });
 });

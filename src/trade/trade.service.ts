@@ -16,6 +16,11 @@ import { RiskCalculationService } from '../risk/risk-calculation.service';
 import { RiskCalculationError, validateManualLotSize } from '../risk/engine';
 import { isRiskTracked } from '../risk/risk.mapper';
 import { SETTLED_STATUSES, TradeLogService } from '../risk/trade-log.service';
+import {
+  TRADE_JOURNAL_COUNT,
+  TRADE_HAS_OWN_CONTENT,
+  withTradeJournalCount,
+} from '../attachments/attachment-projections';
 import { assertTradeNoteHasNoTable } from '../journal/journal-tables.util';
 
 /**
@@ -69,31 +74,24 @@ export class TradeService {
 
   async findAll(query: { userId: string }) {
     const userId: string = query.userId;
-    return this.prisma.trade.findMany({
-      where: { userId },
-      orderBy: { createdAt: 'desc' },
-    });
+    return (
+      await this.prisma.trade.findMany({
+        include: TRADE_JOURNAL_COUNT,
+        where: { userId },
+        orderBy: { createdAt: 'desc' },
+      })
+    ).map(withTradeJournalCount);
   }
 
   async findAllWithJournal(query: { userId: string }) {
-    const { userId } = query;
-    return this.prisma.trade.findMany({
-      where: {
-        userId,
-        plainText: { not: null },
-      },
+    const trades = await this.prisma.trade.findMany({
+      where: { userId: query.userId, ...TRADE_HAS_OWN_CONTENT },
       orderBy: { createdAt: 'desc' },
-      select: {
-        id: true,
-        userId: true,
-        symbol: true,
-        plainText: true,
-        editorState: true,
-        tags: true,
-        createdAt: true,
-        updatedAt: true,
-      },
+      include: TRADE_JOURNAL_COUNT,
     });
+    return trades
+      .map(withTradeJournalCount)
+      .filter((trade) => trade.hasJournal);
   }
 
   async findOne(id: string) {
@@ -107,6 +105,7 @@ export class TradeService {
 
   async findOneForUser(id: string, userId: string) {
     const trade = await this.prisma.trade.findFirst({
+      include: TRADE_JOURNAL_COUNT,
       where: {
         id,
         userId,
@@ -115,22 +114,25 @@ export class TradeService {
     if (!trade) {
       throw new NotFoundException('Trade not found');
     }
-    return trade;
+    return withTradeJournalCount(trade);
   }
 
   async findByDateRange(dto: DateRangeDto) {
     const startDate = new Date(dto.start);
     const endDate = parseInclusiveDateRangeEnd(dto.end);
     const userId = dto.userId;
-    return this.prisma.trade.findMany({
-      where: {
-        userId: userId,
-        createdAt: {
-          gte: startDate,
-          lte: endDate,
+    return (
+      await this.prisma.trade.findMany({
+        include: TRADE_JOURNAL_COUNT,
+        where: {
+          userId: userId,
+          createdAt: {
+            gte: startDate,
+            lte: endDate,
+          },
         },
-      },
-    });
+      })
+    ).map(withTradeJournalCount);
   }
 
   async findByDateRangeBySymbol(dto: SymbolDateRangeDto) {
@@ -138,38 +140,47 @@ export class TradeService {
     const endDate = dto.end ? parseInclusiveDateRangeEnd(dto.end) : new Date();
     const symbol = dto.symbol;
     const userId = dto.userId;
-    return this.prisma.trade.findMany({
-      where: {
-        userId: userId,
-        symbol,
-        createdAt: {
-          gte: startDate,
-          lte: endDate,
+    return (
+      await this.prisma.trade.findMany({
+        include: TRADE_JOURNAL_COUNT,
+        where: {
+          userId: userId,
+          symbol,
+          createdAt: {
+            gte: startDate,
+            lte: endDate,
+          },
         },
-      },
-    });
+      })
+    ).map(withTradeJournalCount);
   }
 
   async findBySymbol(dto: { symbol: string; userId: string }) {
     const { symbol, userId } = dto;
-    return this.prisma.trade.findMany({
-      where: {
-        userId: userId,
-        symbol,
-      },
-    });
+    return (
+      await this.prisma.trade.findMany({
+        include: TRADE_JOURNAL_COUNT,
+        where: {
+          userId: userId,
+          symbol,
+        },
+      })
+    ).map(withTradeJournalCount);
   }
 
   async findByMultipleSymbols(dto: { symbols: string[]; userId: string }) {
     const { symbols, userId } = dto;
-    return this.prisma.trade.findMany({
-      where: {
-        userId: userId,
-        symbol: {
-          in: symbols,
+    return (
+      await this.prisma.trade.findMany({
+        include: TRADE_JOURNAL_COUNT,
+        where: {
+          userId: userId,
+          symbol: {
+            in: symbols,
+          },
         },
-      },
-    });
+      })
+    ).map(withTradeJournalCount);
   }
 
   async findByMultipleProperties(dto: MultiTradeDto) {
@@ -190,7 +201,9 @@ export class TradeService {
         where.createdAt.lte = parseInclusiveDateRangeEnd(end);
       }
     }
-    return this.prisma.trade.findMany({ where });
+    return (
+      await this.prisma.trade.findMany({ where, include: TRADE_JOURNAL_COUNT })
+    ).map(withTradeJournalCount);
   }
 
   async search(dto: SearchTradeDto) {
@@ -239,10 +252,13 @@ export class TradeService {
       ]);
     }
 
-    return this.prisma.trade.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-    });
+    return (
+      await this.prisma.trade.findMany({
+        include: TRADE_JOURNAL_COUNT,
+        where,
+        orderBy: { createdAt: 'desc' },
+      })
+    ).map(withTradeJournalCount);
   }
 
   /**

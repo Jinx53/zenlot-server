@@ -6,6 +6,8 @@ const { nodeProfilingIntegration } = require('@sentry/profiling-node');
 const {
   hasProviderKeyInUrl,
   isTradeDateRangeUrl,
+  isAttachmentRequestUrl,
+  isPrivateAttachmentStorageUrl,
   redactSensitiveRequestData,
 } = require('./telemetry/request-privacy');
 const {
@@ -66,9 +68,11 @@ Sentry.init({
   integrations: [
     // Preserve other HTTP tracing without recording provider credentials or private history filters.
     Sentry.httpIntegration({
-      ignoreOutgoingRequests: hasProviderKeyInUrl,
+      ignoreOutgoingRequests: (url: string) =>
+        hasProviderKeyInUrl(url) || isPrivateAttachmentStorageUrl(url),
       ignoreIncomingRequests: isTradeDateRangeUrl,
-      ignoreIncomingRequestBody: isPrivateAuthRoute,
+      ignoreIncomingRequestBody: (url: string) =>
+        isPrivateAuthRoute(url) || isAttachmentRequestUrl(url),
     }),
     Sentry.consoleLoggingIntegration({ levels: ['log', 'warn', 'error'] }),
     nodeProfilingIntegration(),

@@ -10,6 +10,7 @@ import {
   Request,
   ParseUUIDPipe,
 } from '@nestjs/common';
+import { TradeDeleteDto } from '../attachments/attachment.dto';
 import { TradeService } from './trade.service';
 import { TradeLogService } from '../risk/trade-log.service';
 import { CreateTradeDto } from './dto/create-trade.dto';
@@ -319,10 +320,18 @@ export class TradeController {
   async remove(
     @Param('id', ParseUUIDPipe) id: string,
     @Request() req: AuthenticatedRequest,
+    @Query() query: TradeDeleteDto = {},
   ) {
     // Delegates to the risk module so a delete reverses any settled realized PnL
     // (keeping the circuit breaker correct). Response shape `{ deleted: true }`
     // is preserved.
-    return this.tradeLogService.deleteTrade(req.user.id, id);
+    return query.journalDisposition === undefined
+      ? this.tradeLogService.deleteTrade(req.user.id, id)
+      : this.tradeLogService.deleteTrade(
+          req.user.id,
+          id,
+          query.journalDisposition,
+          query.expectedHasJournal === 'false' ? false : undefined,
+        );
   }
 }

@@ -115,6 +115,13 @@ function makeService(opts: {
       update: txUpdate,
       updateMany: txUpdateMany,
       findUnique: txFindUnique,
+      findFirst: jest.fn().mockImplementation(async () => {
+        const row = (await opts.findFirst?.()) as
+          | Record<string, unknown>
+          | null
+          | undefined;
+        return row ? { _count: { attachments: 0, journal: 0 }, ...row } : null;
+      }),
       delete: txDelete,
     },
     governanceLog: { create: govCreate },
