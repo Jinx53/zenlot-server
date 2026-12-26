@@ -7,6 +7,7 @@ export interface IJournal {
   author?: object;
   tradeId?: string;
   tags: string[];
+  attachmentCount?: number;
   createdAt: Date;
   updatedAt: Date;
   isPinned?: boolean;

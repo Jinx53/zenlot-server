@@ -1,4 +1,8 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
+import {
+  READY_ATTACHMENT_COUNT,
+  TRADE_HAS_OWN_CONTENT,
+} from '../attachments/attachment-projections';
 import { JournalService } from './journal.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateJournalDto } from './dto/create-journal.dto';
@@ -69,6 +73,25 @@ describe('JournalService', () => {
     );
   });
 
+  it('returns the same journal on a stable draft create retry, without overwriting newer note', async () => {
+    prisma.journal.findFirst.mockResolvedValueOnce({
+      id: 'existing',
+      plainText: 'Updated on another device',
+    });
+    await expect(
+      service.create({ ...createDto, clientRequestId: 'stable-draft' }),
+    ).resolves.toMatchObject({
+      id: 'existing',
+      clientRequestReplayed: true,
+      plainText: 'Updated on another device',
+    });
+    expect(prisma.journal.create).not.toHaveBeenCalled();
+    expect(prisma.journal.findFirst).toHaveBeenCalledWith({
+      where: { userId: createDto.userId, clientRequestId: 'stable-draft' },
+      include: SAFE_AUTHOR_INCLUDE,
+    });
+  });
+
   it('uses the safe author selection for all journal read paths', async () => {
     await service.findAll();
     await service.findOne('journal-1');
@@ -85,7 +108,7 @@ describe('JournalService', () => {
     });
     expect(prisma.journal.findFirst).toHaveBeenCalledWith({
       where: { id: 'journal-1', userId: createDto.userId },
-      include: SAFE_AUTHOR_INCLUDE,
+      include: { ...SAFE_AUTHOR_INCLUDE, ...READY_ATTACHMENT_COUNT },
     });
   });
 
@@ -96,6 +119,7 @@ describe('JournalService', () => {
       where: { userId: createDto.userId },
       include: {
         ...SAFE_AUTHOR_INCLUDE,
+        ...READY_ATTACHMENT_COUNT,
         trade: true,
       },
       orderBy: { createdAt: 'desc' },
@@ -120,7 +144,7 @@ describe('JournalService', () => {
 
       expect(prisma.journal.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
-          include: SAFE_AUTHOR_INCLUDE,
+          include: { ...SAFE_AUTHOR_INCLUDE, ...READY_ATTACHMENT_COUNT },
         }),
       );
       if (expectsTradeSearch) {
@@ -150,7 +174,7 @@ describe('JournalService', () => {
     expect(prisma.trade.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: {
-          plainText: { not: null },
+          AND: [TRADE_HAS_OWN_CONTENT],
           userId: createDto.userId,
           createdAt: {
             lte: new Date('2026-07-27T23:59:59.999Z'),
@@ -158,6 +182,39 @@ describe('JournalService', () => {
         },
       }),
     );
+  });
+
+  it('projects attachments-only trade exactly once, excluding blank editor states', async () => {
+    const createdAt = new Date();
+    prisma.trade.findMany.mockResolvedValue([
+      {
+        id: 'attached',
+        userId: createDto.userId,
+        symbol: 'EURUSD',
+        tags: [],
+        createdAt,
+        updatedAt: createdAt,
+        _count: { attachments: 1 },
+      },
+      {
+        id: 'blank',
+        userId: createDto.userId,
+        symbol: 'EURUSD',
+        tags: [],
+        createdAt,
+        updatedAt: createdAt,
+        editorState:
+          '{"root":{"type":"root","children":[{"type":"paragraph","children":[]}]}}',
+        _count: { attachments: 0 },
+      },
+    ]);
+    await expect(service.findByUserId(createDto.userId)).resolves.toEqual([
+      expect.objectContaining({
+        id: 'attached',
+        tradeId: 'attached',
+        attachmentCount: 1,
+      }),
+    ]);
   });
 
   describe('updateByUser', () => {
@@ -287,7 +344,7 @@ describe('JournalService', () => {
         plainText: 'Changed note',
       });
 
-      const where = { id: 'trade-1', userId: owner, plainText: { not: null } };
+      const where = { id: 'trade-1', userId: owner, ...TRADE_HAS_OWN_CONTENT };
       expect(prisma.trade.findFirst).toHaveBeenCalledWith({
         where,
         select: { symbol: true, tags: true },
@@ -320,7 +377,7 @@ describe('JournalService', () => {
 
         expect(prisma.trade.update).toHaveBeenCalledWith(
           expect.objectContaining({
-            where: { id: 'trade-1', userId: owner, plainText: { not: null } },
+            where: { id: 'trade-1', userId: owner, ...TRADE_HAS_OWN_CONTENT },
             data: { tags },
           }),
         );
@@ -353,7 +410,7 @@ describe('JournalService', () => {
       },
     );
 
-    it.each(['a foreign trade', 'a trade without an existing note'])(
+    it.each(['a foreign trade', 'a trade without journal content'])(
       'cannot write %s through the legacy note path',
       async () => {
         prisma.journal.findFirst.mockResolvedValueOnce(null);
@@ -370,7 +427,7 @@ describe('JournalService', () => {
           where: {
             id: 'trade-1',
             userId: owner,
-            plainText: { not: null },
+            ...TRADE_HAS_OWN_CONTENT,
           },
           select: { symbol: true, tags: true },
         });

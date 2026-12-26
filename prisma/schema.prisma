@@ -32,6 +32,9 @@ model trade {
   takeProfit          Json
   plainText           String?
   editorState         String?
+  reflection          String?
+  reflectionPlainText String?
+  reflectedAt         DateTime?
   status              String               @default("open")
   closedAt            DateTime?
   closedPrice         Float?
@@ -59,6 +62,7 @@ model trade {
   createdAt           DateTime             @default(now())
   updatedAt           DateTime             @updatedAt
   journal             journal[]
+  attachments         journalAttachment[]
   preTradeChecklists  preTradeChecklist[]
   preTradeEvaluations preTradeEvaluation[]
   executionGrades     executionGrade[]
@@ -136,6 +140,7 @@ model governanceLog {
 
 model journal {
   id          String   @id @default(uuid())
+  clientRequestId String?
   userId      String
   symbol      String
   title       String?
@@ -149,9 +154,64 @@ model journal {
   isArchived  Boolean? @default(false)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
+  attachments journalAttachment[]
 
   @@index([userId])
   @@index([tradeId])
+  @@unique([userId, clientRequestId])
+}
+
+/// SCRUM-86: pending uploads have neither owner resource; ready files have exactly one.
+model journalAttachment {
+  id              String   @id
+  userId          String
+  user            user     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  journalId       String?
+  journal         journal? @relation(fields: [journalId], references: [id], onDelete: Cascade)
+  tradeId         String?
+  trade           trade?   @relation(fields: [tradeId], references: [id], onDelete: Cascade)
+  objectKey       String   @unique
+  uploadKey       String   @unique
+  filename        String
+  contentType     String
+  byteSize        Int
+  status          String   @default("pending")
+  createdAt       DateTime @default(now())
+  uploadExpiresAt DateTime
+  verifiedAt      DateTime?
+
+  @@index([userId, status])
+  @@index([journalId, status])
+  @@index([tradeId, status])
+  @@index([status, createdAt])
+}
+
+/// Durable storage-delete outbox: intentionally no owner FK so account cascades
+/// cannot discard object cleanup work.
+model attachmentDeletion {
+  objectKey String   @id
+  notBefore DateTime
+  attempts  Int      @default(0)
+
+  @@index([notBefore])
+}
+
+/// An opaque retired upload UUID prevents a canceled/offline retry from
+/// recreating an entry. No user or file metadata is retained.
+model retiredAttachmentAttempt {
+  id String @id
+  retiredAt DateTime @default(now())
+}
+
+model tradeDeletionReceipt {
+  tradeId       String @id
+  userId        String
+  user          user   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  disposition   String
+  keptJournalId String?
+  createdAt     DateTime @default(now())
+
+  @@index([userId])
 }
 
 model user {
@@ -171,6 +231,8 @@ model user {
   theme                        String                  @default("system")
   rules                        Json
   journalEntries               journal[]               @relation("UserJournal")
+  attachments                  journalAttachment[]
+  tradeDeletionReceipts        tradeDeletionReceipt[]
   createdAt                    DateTime                @default(now())
   updatedAt                    DateTime                @updatedAt
   trade                        trade[]

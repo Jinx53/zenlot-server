@@ -1,4 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import { TRADE_JOURNAL_COUNT } from '../attachments/attachment-projections';
 import { TradeService } from './trade.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { RiskCalculationService } from '../risk/risk-calculation.service';
@@ -64,6 +65,7 @@ describe('TradeService', () => {
     });
 
     expect(findMany).toHaveBeenCalledWith({
+      include: TRADE_JOURNAL_COUNT,
       where: {
         userId: 'u1',
         createdAt: {

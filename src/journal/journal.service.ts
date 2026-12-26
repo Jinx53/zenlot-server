@@ -10,6 +10,12 @@ import { UpdateJournalDto } from './dto/update-journal.dto';
 import { SearchJournalDto } from './dto/search-journal.dto';
 import { IJournal } from './interfaces/journal.interface';
 import { Prisma } from '../../prisma/generated/prisma/client';
+import {
+  READY_ATTACHMENT_COUNT,
+  TRADE_HAS_OWN_CONTENT,
+  withAttachmentCount,
+  hasTradeOwnedNote,
+} from '../attachments/attachment-projections';
 import { parseInclusiveDateRangeEnd } from '../utils/date-range.util';
 import {
   JOURNAL_TABLE_MAX_COLUMNS,
@@ -34,6 +40,7 @@ const SAFE_JOURNAL_AUTHOR_INCLUDE = {
 } satisfies Prisma.journalInclude;
 
 const SAFE_JOURNAL_AUTHOR_AND_TRADE_INCLUDE = {
+  ...READY_ATTACHMENT_COUNT,
   ...SAFE_JOURNAL_AUTHOR_INCLUDE,
   trade: true,
 } satisfies Prisma.journalInclude;
@@ -138,6 +145,9 @@ export class JournalService {
     }
 
     const data = {
+      ...(createJournalDto.clientRequestId
+        ? { clientRequestId: createJournalDto.clientRequestId }
+        : {}),
       userId: createJournalDto.userId,
       symbol: createJournalDto.symbol,
       title: createJournalDto.title,
@@ -148,11 +158,34 @@ export class JournalService {
       isPinned: createJournalDto.isPinned ?? false,
       isArchived: createJournalDto.isArchived ?? false,
     };
-    const journals = this.prisma.journal.create({
-      data,
-      include: SAFE_JOURNAL_AUTHOR_INCLUDE,
-    });
-    return journals;
+    const requestId = createJournalDto.clientRequestId;
+    const replay = () =>
+      this.prisma.journal.findFirst({
+        where: { userId: createJournalDto.userId, clientRequestId: requestId },
+        include: SAFE_JOURNAL_AUTHOR_INCLUDE,
+      });
+    if (requestId) {
+      const existing = await replay();
+      if (existing)
+        return { ...existing, clientRequestReplayed: true as const };
+    }
+    try {
+      return await this.prisma.journal.create({
+        data,
+        include: SAFE_JOURNAL_AUTHOR_INCLUDE,
+      });
+    } catch (error) {
+      if (
+        requestId &&
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        const existing = await replay();
+        if (existing)
+          return { ...existing, clientRequestReplayed: true as const };
+      }
+      throw error;
+    }
   }
 
   // eslint-disable-next-line @typescript-eslint/require-await
@@ -167,7 +200,7 @@ export class JournalService {
     const tradeJournals = await this.prisma.trade.findMany({
       where: {
         userId,
-        plainText: { not: null },
+        ...TRADE_HAS_OWN_CONTENT,
       },
       orderBy: { createdAt: 'desc' },
       select: {
@@ -179,26 +212,35 @@ export class JournalService {
         tags: true,
         createdAt: true,
         updatedAt: true,
+        reflection: true,
+        reflectionPlainText: true,
+        reflectedAt: true,
+        ...READY_ATTACHMENT_COUNT,
       },
     });
 
-    const mappedTradeJournals: IJournal[] = tradeJournals.map((trade) => ({
-      id: trade.id,
-      tradeId: trade.id,
-      userId: trade.userId,
-      symbol: trade.symbol,
-      plainText: trade.plainText ?? undefined,
-      editorState: trade.editorState ?? undefined,
-      tags: trade.tags,
-      createdAt: trade.createdAt,
-      updatedAt: trade.updatedAt,
-    }));
+    const mappedTradeJournals: IJournal[] = tradeJournals
+      .filter((trade) => hasTradeOwnedNote(trade) || trade._count?.attachments)
+      .map((trade) => ({
+        id: trade.id,
+        tradeId: trade.id,
+        userId: trade.userId,
+        symbol: trade.symbol,
+        plainText: trade.plainText ?? undefined,
+        editorState: trade.editorState ?? undefined,
+        tags: trade.tags,
+        attachmentCount: trade._count?.attachments ?? 0,
+        createdAt: trade.createdAt,
+        updatedAt: trade.updatedAt,
+      }));
 
-    const journals = (await this.prisma.journal.findMany({
-      where: { userId },
-      include: SAFE_JOURNAL_AUTHOR_AND_TRADE_INCLUDE,
-      orderBy: { createdAt: 'desc' },
-    })) as unknown as IJournal[];
+    const journals = (
+      await this.prisma.journal.findMany({
+        where: { userId },
+        include: SAFE_JOURNAL_AUTHOR_AND_TRADE_INCLUDE,
+        orderBy: { createdAt: 'desc' },
+      })
+    ).map(withAttachmentCount) as unknown as IJournal[];
 
     return [...journals, ...mappedTradeJournals].sort(
       (a, b) => b.createdAt.getTime() - a.createdAt.getTime(),
@@ -217,16 +259,35 @@ export class JournalService {
   async findOneByUser(id: string, userId: string) {
     const entry = await this.prisma.journal.findFirst({
       where: { id, userId },
-      include: SAFE_JOURNAL_AUTHOR_INCLUDE,
+      include: { ...SAFE_JOURNAL_AUTHOR_INCLUDE, ...READY_ATTACHMENT_COUNT },
     });
-    if (!entry) throw new NotFoundException('Journal not found');
-    return entry;
+    if (entry) return withAttachmentCount(entry);
+    const trade = await this.prisma.trade.findFirst({
+      where: { id, userId, ...TRADE_HAS_OWN_CONTENT },
+      select: {
+        id: true,
+        userId: true,
+        symbol: true,
+        plainText: true,
+        editorState: true,
+        tags: true,
+        createdAt: true,
+        updatedAt: true,
+        reflection: true,
+        reflectionPlainText: true,
+        reflectedAt: true,
+        ...READY_ATTACHMENT_COUNT,
+      },
+    });
+    if (!trade || (!hasTradeOwnedNote(trade) && !trade._count.attachments))
+      throw new NotFoundException('Journal not found');
+    return { ...withAttachmentCount(trade), tradeId: trade.id };
   }
 
   async search(searchDto: SearchJournalDto): Promise<IJournal[]> {
     const where: Prisma.journalWhereInput = {};
     const tradeWhere: Prisma.tradeWhereInput = {
-      plainText: { not: null },
+      AND: [TRADE_HAS_OWN_CONTENT],
     };
 
     // User filter
@@ -292,11 +353,13 @@ export class JournalService {
       ];
     }
 
-    const journals = (await this.prisma.journal.findMany({
-      where,
-      include: SAFE_JOURNAL_AUTHOR_INCLUDE,
-      orderBy: { createdAt: 'desc' },
-    })) as unknown as IJournal[];
+    const journals = (
+      await this.prisma.journal.findMany({
+        where,
+        include: { ...SAFE_JOURNAL_AUTHOR_INCLUDE, ...READY_ATTACHMENT_COUNT },
+        orderBy: { createdAt: 'desc' },
+      })
+    ).map(withAttachmentCount) as unknown as IJournal[];
 
     const shouldIncludeTradeJournals =
       searchDto.isPinned === undefined && searchDto.isArchived === undefined;
@@ -317,20 +380,27 @@ export class JournalService {
         tags: true,
         createdAt: true,
         updatedAt: true,
+        reflection: true,
+        reflectionPlainText: true,
+        reflectedAt: true,
+        ...READY_ATTACHMENT_COUNT,
       },
     });
 
-    const mappedTradeJournals: IJournal[] = tradeJournals.map((trade) => ({
-      id: trade.id,
-      tradeId: trade.id,
-      userId: trade.userId,
-      symbol: trade.symbol,
-      plainText: trade.plainText ?? undefined,
-      editorState: trade.editorState ?? undefined,
-      tags: trade.tags,
-      createdAt: trade.createdAt,
-      updatedAt: trade.updatedAt,
-    }));
+    const mappedTradeJournals: IJournal[] = tradeJournals
+      .filter((trade) => hasTradeOwnedNote(trade) || trade._count?.attachments)
+      .map((trade) => ({
+        id: trade.id,
+        tradeId: trade.id,
+        userId: trade.userId,
+        symbol: trade.symbol,
+        plainText: trade.plainText ?? undefined,
+        editorState: trade.editorState ?? undefined,
+        tags: trade.tags,
+        attachmentCount: trade._count?.attachments ?? 0,
+        createdAt: trade.createdAt,
+        updatedAt: trade.updatedAt,
+      }));
 
     return [...journals, ...mappedTradeJournals].sort(
       (a, b) => b.createdAt.getTime() - a.createdAt.getTime(),
@@ -371,7 +441,7 @@ export class JournalService {
       if (dto.editorState !== undefined && hasJournalTable(dto.editorState)) {
         assertIncomingTablesAllowed(dto.editorState, dto.appVersion, true);
       }
-      const where = { id, userId, plainText: { not: null } };
+      const where = { id, userId, ...TRADE_HAS_OWN_CONTENT };
       const trade = await this.prisma.trade.findFirst({
         where,
         select: { symbol: true, tags: true },

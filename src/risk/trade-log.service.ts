@@ -17,6 +17,11 @@ import { RiskProfileService } from './risk-profile.service';
 import { calculatePnL, calculateRMultiple } from './engine';
 import { executionToDirection, isRiskTracked } from './risk.mapper';
 import { LogTradeDto } from './dto/log-trade.dto';
+import { TRADE_JOURNAL_COUNT } from '../attachments/attachment-projections';
+import {
+  prepareTradeDeletion,
+  JournalDisposition,
+} from '../attachments/keep-trade-note';
 import { assertTradeNoteHasNoTable } from '../journal/journal-tables.util';
 import {
   COACHING_QUEUE,
@@ -716,17 +721,45 @@ export class TradeLogService {
   async deleteTrade(
     userId: string,
     tradeId: string,
-  ): Promise<{ deleted: true }> {
-    const existing = await this.prisma.trade.findFirst({
-      where: { id: tradeId, userId },
-    });
-    if (!existing) {
-      throw new NotFoundException('Trade not found');
-    }
-
-    await this.prisma.$transaction(async (tx) => {
+    disposition?: JournalDisposition,
+    expectedHasJournal?: false,
+  ): Promise<{ deleted: true; keptJournalId?: string }> {
+    return this.prisma.$transaction(async (tx) => {
       const { accountCurrency } = await lockAccountCurrency(tx, userId);
+      // Lock before reading the trade and its relations. Finalize uses the
+      // same lock order. FK inserts of separately linked journals cannot race
+      // between checking protection and deleting the parent row.
+      await tx.$queryRaw`SELECT id FROM "trade" WHERE id = ${tradeId} AND "userId" = ${userId} FOR UPDATE`;
+      const existing = await tx.trade.findFirst({
+        where: { id: tradeId, userId },
+        include: TRADE_JOURNAL_COUNT,
+      });
+      if (!existing) {
+        const receipt = disposition
+          ? await tx.tradeDeletionReceipt.findFirst({
+              where: { tradeId, userId, disposition },
+            })
+          : null;
+        if (!receipt) throw new NotFoundException('Trade not found');
+        return {
+          deleted: true as const,
+          ...(receipt.keptJournalId
+            ? { keptJournalId: receipt.keptJournalId }
+            : {}),
+        };
+      }
+      const keptJournalId = await prepareTradeDeletion(
+        tx,
+        existing,
+        disposition,
+        expectedHasJournal,
+      );
       const deleted = await tx.trade.delete({ where: { id: tradeId, userId } });
+      if (disposition) {
+        await tx.tradeDeletionReceipt.create({
+          data: { tradeId, userId, disposition, keptJournalId },
+        });
+      }
       // Use the committed row, not the pre-lock snapshot: a close can win the
       // user-row lock while this deletion is waiting for it.
       const reversePnl =
@@ -760,9 +793,11 @@ export class TradeLogService {
           });
         }
       }
+      return {
+        deleted: true as const,
+        ...(keptJournalId ? { keptJournalId } : {}),
+      };
     });
-
-    return { deleted: true };
   }
 }
 
