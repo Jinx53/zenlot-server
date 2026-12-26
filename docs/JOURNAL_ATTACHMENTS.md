@@ -31,7 +31,7 @@ account. Files are private. Never persist a signed URL or include it in logs.
 
 - POST /attachments/upload-url: `{id: UUID, filename, contentType, byteSize}`. Status
   pending includes `uploadUrl` and `uploadHeaders`; PUT the raw file to URL with those
-  headers, valid five minutes. Status uploaded (verified, not yet linked) or ready
+  headers, valid five minutes. SigV4 signs both content-type and exact Content-Length; browser Blob and native file upload transports set Content-Length themselves. The client should not add Content-Length as a manual header. Status uploaded (verified, not yet linked) or ready
   has no URL; call complete directly. UUID identifies a single file attempt.
 - POST /attachments/:id/complete: `{tradeId}` **or** `{journalId}` (standalone only).
   HEAD checks size, copies staging bytes conditionally by ETag into a server-only
@@ -81,10 +81,15 @@ backoff. Staging deletion waits beyond upload URL expiry to avoid a late PUT res
 temporary bytes. Ready keys are not deleted on reparent. Monitor backlog/error logs;
 storage disabled or unavailable must not turn failed deletion into success.
 
-Retired upload IDs are opaque random UUIDs and timestamps, no user, filename, key or file
-content; retained indefinitely so an offline queue from a very old client cannot recreate
-an explicitly canceled/expired upload. Re-selecting starts a fresh UUID. Initial insert
-and cancel-before-initialization are serialized by attempt ID.
+Retired IDs are written only after an initialized attachment is actually deleted,
+by the durable DB trigger. They contain opaque UUIDs/timestamps only, no owner or
+file metadata. Arbitrary missing-ID cancellation instead writes a 24h owner-local
+record (max 100 active/account; when saturated no fresh attempt starts until expiry,
+so an unrecorded cancel cannot race through). Expired cancellation records are
+removed during cleanup or when another unknown cancellation is checked; account
+deletion cascades them. Other accounts cannot read or be blocked by these records.
+Initial insert and cancel-before-initialization are serialized by attempt ID.
+Re-selecting starts a fresh UUID.
 
 For an R2→S3 switch: copy using administrator-side rclone, pause initiation, drain or
 expire pending attempts (including in-flight URL TTLs), process all due deletion outbox
@@ -98,8 +103,11 @@ keys to direct cleanup into a different environment.
 Use only isolated Postgres/Redis/S3-compatible testing services, separate disposable
 synthetic accounts; not actual staging or prod credentials. Run Prisma migrations in
 the local disposable DB. The gated integration test requires DB named scrum86 on
-loopback, explicit API and storage ports, S3 emulator bucket scrum86-private, test
-credentials S3RVER/S3RVER, signed requests enabled. Example:
+loopback, explicit API and storage ports, S3-compatible emulator bucket scrum86-private, test
+credentials S3RVER/S3RVER. S3rver validates expiry but does not implement SigV4
+cryptographic verification. For signature enforcement use S3Proxy configured
+for aws-v4 (https://github.com/gaul/s3proxy) or a strict S3-compatible emulator
+and set ATTACHMENT_STRICT_SIGNATURE=1. Example:
 
     ATTACHMENT_INTEGRATION=1 \
     ATTACHMENT_TEST_DB_URL=postgresql://scrum86:LOCAL_ONLY@127.0.0.1:54399/scrum86 \

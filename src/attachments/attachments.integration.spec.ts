@@ -2,7 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { ConfigService } from '@nestjs/config';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '../../prisma/generated/prisma/client';
-import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import {
+  GetObjectCommand,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import * as bcrypt from 'bcryptjs';
 import type { Queue } from 'bullmq';
@@ -20,6 +24,7 @@ import type { AttachmentStorage } from './attachment-storage';
 const dbUrl = process.env.ATTACHMENT_TEST_DB_URL ?? '';
 const apiPort = Number(process.env.ATTACHMENT_TEST_API_PORT);
 const storagePort = Number(process.env.ATTACHMENT_TEST_STORAGE_PORT);
+const strictSignatures = process.env.ATTACHMENT_STRICT_SIGNATURE === '1';
 // Explicit route + loopback DB + fixed disposable bucket, no fallback to any
 // application environment variable. Cannot target an existing deployment.
 const integration =
@@ -187,6 +192,7 @@ integration(
         forcePathStyle: true,
         region: 'us-east-1',
         credentials: { accessKeyId: 'S3RVER', secretAccessKey: 'S3RVER' },
+        requestChecksumCalculation: 'WHEN_REQUIRED',
       });
     });
     afterAll(async () => {
@@ -284,7 +290,42 @@ integration(
       const oversized = await start(pdf, 'application/pdf');
       const big = Buffer.alloc(MAX_ATTACHMENT_BYTES + 1);
       pdf.copy(big);
-      await put(oversized.json, big);
+      if (strictSignatures) {
+        expect(
+          new URL(oversized.json.uploadUrl!).searchParams
+            .get('X-Amz-SignedHeaders')
+            ?.split(';'),
+        ).toContain('content-length');
+        for (const payload of [Buffer.alloc(pdf.length - 1), big]) {
+          expect(
+            (
+              await fetch(oversized.json.uploadUrl!, {
+                method: 'PUT',
+                headers: oversized.json.uploadHeaders,
+                body: Uint8Array.from(payload),
+              })
+            ).status,
+          ).toBe(403);
+        }
+        const row = await prisma.journalAttachment.findUniqueOrThrow({
+          where: { id: oversized.json.id! },
+        });
+        expect(await storage.head(row.uploadKey)).toBeNull();
+        // Defense in depth against malformed objects from an unexpected
+        // source: inject oversize bytes with privileged local storage access.
+        await storageClient.send(
+          new PutObjectCommand({
+            Bucket: 'scrum86-private',
+            Key: row.uploadKey,
+            Body: big,
+            ContentType: 'application/pdf',
+          }),
+        );
+      } else {
+        // S3rver does not implement cryptographic SigV4 checks; its acceptance
+        // is useful only for demonstrating the server post-upload size guard.
+        await put(oversized.json, big);
+      }
       expect(
         (await complete(oversized.json.id!, { journalId: entry.id })).json.code,
       ).toBe('ATTACHMENT_TOO_LARGE');
@@ -912,5 +953,154 @@ integration(
         }),
       ).toBeNull();
     });
+    it('bounds arbitrary missing cancellations per account and never poisons another owner', async () => {
+      const unknown = randomUUID();
+      expect((await call('DELETE', '/attachments/' + unknown)).status).toBe(
+        404,
+      );
+      expect(
+        await prisma.retiredAttachmentAttempt.findUnique({
+          where: { id: unknown },
+        }),
+      ).toBeNull();
+      expect(
+        await prisma.attachmentCancellation.findUniqueOrThrow({
+          where: { userId_attemptId: { userId: owner, attemptId: unknown } },
+        }),
+      ).toMatchObject({ userId: owner, attemptId: unknown });
+      expect((await start(png, 'image/png', unknown)).json.code).toBe(
+        'ATTACHMENT_UPLOAD_EXPIRED',
+      );
+      const independent = await start(png, 'image/png', unknown, otherToken);
+      expect(independent.status).toBe(201);
+      expect((await call('DELETE', '/attachments/' + unknown)).status).toBe(
+        404,
+      );
+      expect(
+        await prisma.journalAttachment.findUniqueOrThrow({
+          where: { id: unknown },
+        }),
+      ).toMatchObject({ userId: other });
+      expect(
+        (await call('DELETE', '/attachments/' + unknown, otherToken)).status,
+      ).toBe(200);
+
+      const account = await createAccount();
+      try {
+        const existing = await start(
+          png,
+          'image/png',
+          randomUUID(),
+          account.token,
+        );
+        const future = new Date(Date.now() + 24 * 3600_000);
+        await prisma.attachmentCancellation.createMany({
+          data: Array.from({ length: 99 }, () => ({
+            userId: account.id,
+            attemptId: randomUUID(),
+            expiresAt: future,
+          })),
+        });
+        const last = randomUUID(),
+          excess = randomUUID();
+        expect(
+          (await call('DELETE', '/attachments/' + last, account.token)).status,
+        ).toBe(404);
+        expect(
+          (await call('DELETE', '/attachments/' + excess, account.token))
+            .status,
+        ).toBe(404);
+        expect(
+          await prisma.attachmentCancellation.count({
+            where: { userId: account.id },
+          }),
+        ).toBe(100);
+        expect(
+          await prisma.retiredAttachmentAttempt.findUnique({
+            where: { id: excess },
+          }),
+        ).toBeNull();
+        expect(
+          (await start(png, 'image/png', excess, account.token)).json.code,
+        ).toBe('ATTACHMENT_LIMIT');
+        expect(
+          (await start(png, 'image/png', existing.json.id, account.token))
+            .status,
+        ).toBe(201);
+        await prisma.attachmentCancellation.updateMany({
+          where: { userId: account.id },
+          data: { expiresAt: new Date(0) },
+        });
+        const cleanup = new AttachmentCleanupProcessor(
+          prisma,
+          {} as Queue,
+          storage,
+        );
+        await cleanup.process({ name: 'expire-pending' });
+        expect(
+          await prisma.attachmentCancellation.count({
+            where: { userId: account.id },
+          }),
+        ).toBe(0);
+        expect(
+          (await start(png, 'image/png', excess, account.token)).status,
+        ).toBe(201);
+      } finally {
+        await prisma.user.delete({ where: { id: account.id } });
+      }
+    });
+
+    (strictSignatures ? it : it.skip)(
+      'strict SigV4 rejects both shorter and longer bodies and permits exact-length legitimate retry',
+      async () => {
+        const entry = await journal();
+        const issued = await start(png, 'image/png');
+        expect(issued.status).toBe(201);
+        expect(Object.keys(issued.json.uploadHeaders ?? {})).toEqual([
+          'Content-Type',
+        ]);
+        const url = new URL(issued.json.uploadUrl!);
+        expect(url.searchParams.get('X-Amz-SignedHeaders')?.split(';')).toEqual(
+          expect.arrayContaining(['content-length', 'content-type', 'host']),
+        );
+        const attempt = await prisma.journalAttachment.findUniqueOrThrow({
+          where: { id: issued.json.id! },
+        });
+        for (const size of [png.length - 1, png.length + 1]) {
+          const response = await fetch(url, {
+            method: 'PUT',
+            headers: issued.json.uploadHeaders,
+            body: Uint8Array.from(Buffer.alloc(size)),
+          });
+          expect(response.status).toBe(403);
+          expect(await response.text()).toContain('SignatureDoesNotMatch');
+        }
+        expect(await storage.head(attempt.uploadKey)).toBeNull();
+        await put(issued.json, png);
+        expect((await storage.head(attempt.uploadKey))?.byteSize).toBe(
+          png.length,
+        );
+        const renewed = await start(png, 'image/png', issued.json.id);
+        await put(renewed.json, png);
+        expect(
+          (await complete(issued.json.id!, { journalId: entry.id })).status,
+        ).toBe(201);
+        const rejectedOverwrite = await fetch(url, {
+          method: 'PUT',
+          headers: issued.json.uploadHeaders,
+          body: Uint8Array.from(Buffer.alloc(png.length + 1)),
+        });
+        expect(rejectedOverwrite.status).toBe(403);
+        const signedDownload = await call(
+          'GET',
+          '/attachments/' + issued.json.id + '/download',
+        );
+        expect(
+          Buffer.from(
+            await (await fetch(signedDownload.json.url!)).arrayBuffer(),
+          ),
+        ).toEqual(png);
+      },
+    );
   },
 );

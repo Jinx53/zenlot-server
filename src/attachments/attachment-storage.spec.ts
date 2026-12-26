@@ -41,11 +41,12 @@ describe('Attachment file signatures', () => {
       await store.signUpload(
         'users/owner/attachments/opaque/pending',
         'image/png',
+        8,
       ),
     );
     expect(put.searchParams.get('X-Amz-Expires')).toBe('300');
-    expect(put.searchParams.get('X-Amz-SignedHeaders')).toContain(
-      'content-type',
+    expect(put.searchParams.get('X-Amz-SignedHeaders')?.split(';')).toEqual(
+      expect.arrayContaining(['content-length', 'content-type', 'host']),
     );
     const get = new URL(
       await store.signDownload('users/owner/attachments/opaque'),

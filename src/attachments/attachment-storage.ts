@@ -25,7 +25,11 @@ export const ATTACHMENT_MIME = [
 export type AttachmentMime = (typeof ATTACHMENT_MIME)[number];
 
 export interface AttachmentStorage {
-  signUpload(key: string, contentType: string): Promise<string>;
+  signUpload(
+    key: string,
+    contentType: string,
+    byteSize: number,
+  ): Promise<string>;
   signDownload(key: string): Promise<string>;
   head(key: string): Promise<{ byteSize: number; etag: string } | null>;
   promote(
@@ -83,14 +87,18 @@ export class S3AttachmentStorage implements AttachmentStorage {
     return { client: this.client, params: { Bucket: this.bucket, Key: key } };
   }
 
-  signUpload(key: string, contentType: string) {
+  signUpload(key: string, contentType: string, byteSize: number) {
     const { client, params } = this.target(key);
     return getSignedUrl(
       client,
-      new PutObjectCommand({ ...params, ContentType: contentType }),
+      new PutObjectCommand({
+        ...params,
+        ContentType: contentType,
+        ContentLength: byteSize,
+      }),
       {
         expiresIn: UPLOAD_URL_SECONDS,
-        signableHeaders: new Set(['content-type']),
+        signableHeaders: new Set(['content-type', 'content-length']),
       },
     );
   }

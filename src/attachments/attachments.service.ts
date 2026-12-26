@@ -32,6 +32,7 @@ import type { AttachmentStorage } from './attachment-storage';
 
 const DAY = 24 * 60 * 60 * 1000;
 const MAX_PENDING = 20;
+const MAX_PREINIT_CANCELLATIONS = 100;
 function invalidFilename(filename: string): boolean {
   if (!filename.trim() || filename.length > 255) return true;
   return [...filename].some((char) => {
@@ -154,6 +155,24 @@ export class AttachmentsService {
           )
             throw expiredUpload();
           await lockAccountCurrency(tx, userId);
+          const cancelled = await tx.attachmentCancellation.findFirst({
+            where: { userId, attemptId, expiresAt: { gt: new Date() } },
+            select: { attemptId: true },
+          });
+          if (cancelled) throw expiredUpload();
+          // Once capped, do not allow a fresh attempt that may be an unrecorded
+          // cancel-before-init race. Existing attempts can still be retried.
+          if (
+            (await tx.attachmentCancellation.count({
+              where: { userId, expiresAt: { gt: new Date() } },
+            })) >= MAX_PREINIT_CANCELLATIONS
+          ) {
+            throw new BadRequestException({
+              code: 'ATTACHMENT_LIMIT',
+              message:
+                'Too many canceled uploads. Wait before starting another attachment.',
+            });
+          }
           if (
             await tx.journalAttachment.findUnique({
               where: { id: attemptId },
@@ -232,6 +251,7 @@ export class AttachmentsService {
           uploadUrl = await this.storage.signUpload(
             row.uploadKey,
             row.contentType,
+            row.byteSize,
           );
         } catch {
           throw unavailable();
@@ -495,13 +515,34 @@ export class AttachmentsService {
         select: { userId: true },
       });
       if (!row) {
-        // A cancellation may win before initiation inserts the row. Retire the
-        // opaque attempt now; respond exactly as for a foreign/missing ID.
-        await tx.retiredAttachmentAttempt.upsert({
-          where: { id },
-          create: { id },
-          update: {},
+        // Cancellation may win before insertion. Keep a short-lived owner-local
+        // record, NOT a permanent/other-account tombstone for an arbitrary UUID.
+        // The user lock serializes the cap with new attempt creation; the
+        // attempt lock serializes the cancellation with issuance of this ID.
+        if (await tx.retiredAttachmentAttempt.findUnique({ where: { id } }))
+          return false;
+        await lockAccountCurrency(tx, userId);
+        const now = new Date();
+        const current = await tx.attachmentCancellation.findUnique({
+          where: { userId_attemptId: { userId, attemptId: id } },
         });
+        if (current && current.expiresAt > now) return false;
+        await tx.attachmentCancellation.deleteMany({
+          where: { userId, expiresAt: { lte: now } },
+        });
+        if (
+          (await tx.attachmentCancellation.count({
+            where: { userId, expiresAt: { gt: now } },
+          })) < MAX_PREINIT_CANCELLATIONS
+        ) {
+          await tx.attachmentCancellation.create({
+            data: {
+              userId,
+              attemptId: id,
+              expiresAt: new Date(now.getTime() + DAY),
+            },
+          });
+        }
         return false;
       }
       if (row.userId !== userId) return false;

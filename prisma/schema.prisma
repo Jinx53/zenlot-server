@@ -203,6 +203,19 @@ model retiredAttachmentAttempt {
   retiredAt DateTime @default(now())
 }
 
+/// Bounded, owner-local cancellation before an attempt is initialized.
+/// No global tombstone is written for an arbitrary missing ID.
+model attachmentCancellation {
+  userId String
+  attemptId String
+  expiresAt DateTime
+  user user @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, attemptId])
+  @@index([expiresAt])
+  @@index([userId, expiresAt])
+}
+
 model tradeDeletionReceipt {
   tradeId       String @id
   userId        String
@@ -232,6 +245,7 @@ model user {
   rules                        Json
   journalEntries               journal[]               @relation("UserJournal")
   attachments                  journalAttachment[]
+  attachmentCancellations      attachmentCancellation[]
   tradeDeletionReceipts        tradeDeletionReceipt[]
   createdAt                    DateTime                @default(now())
   updatedAt                    DateTime                @updatedAt

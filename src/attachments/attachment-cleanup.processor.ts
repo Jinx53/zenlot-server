@@ -49,6 +49,9 @@ export class AttachmentCleanupProcessor
           createdAt: { lte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
         },
       });
+      await this.prisma.attachmentCancellation.deleteMany({
+        where: { expiresAt: { lte: new Date() } },
+      });
       this.logger.log(`Expired ${removed.count} unfinished attachment uploads`);
       return;
     }
