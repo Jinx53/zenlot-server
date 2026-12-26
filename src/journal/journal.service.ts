@@ -128,9 +128,36 @@ export class JournalService {
     const tags = validatedTags(createJournalDto.tags ?? []);
     const write = (tx: Prisma.TransactionClient) =>
       this.createWithClient(createJournalDto, tags, tx);
-    if (this.tagLibrary)
-      return this.tagLibrary.mutate(createJournalDto.userId, tags, write);
-    return write(this.prisma);
+    try {
+      if (this.tagLibrary)
+        return await this.tagLibrary.mutate(
+          createJournalDto.userId,
+          tags,
+          write,
+        );
+      return await write(this.prisma);
+    } catch (error) {
+      // The failed insert aborts a PostgreSQL transaction, even if Prisma's
+      // P2002 is caught. Resolve the replay only after that transaction has
+      // rolled back (including a concurrent writer on the older server).
+      const requestId = createJournalDto.clientRequestId;
+      if (
+        requestId &&
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        const existing = await this.prisma.journal.findFirst({
+          where: {
+            userId: createJournalDto.userId,
+            clientRequestId: requestId,
+          },
+          include: SAFE_JOURNAL_AUTHOR_INCLUDE,
+        });
+        if (existing)
+          return { ...existing, clientRequestReplayed: true as const };
+      }
+      throw error;
+    }
   }
 
   private async createWithClient(
@@ -188,23 +215,10 @@ export class JournalService {
       if (existing)
         return { ...existing, clientRequestReplayed: true as const };
     }
-    try {
-      return await client.journal.create({
-        data,
-        include: SAFE_JOURNAL_AUTHOR_INCLUDE,
-      });
-    } catch (error) {
-      if (
-        requestId &&
-        error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === 'P2002'
-      ) {
-        const existing = await replay();
-        if (existing)
-          return { ...existing, clientRequestReplayed: true as const };
-      }
-      throw error;
-    }
+    return client.journal.create({
+      data,
+      include: SAFE_JOURNAL_AUTHOR_INCLUDE,
+    });
   }
 
   // eslint-disable-next-line @typescript-eslint/require-await
@@ -394,13 +408,13 @@ export class JournalService {
     }
 
     if (searchDto.userId && searchDto.query && this.tagLibrary) {
-      const matching = await this.tagLibrary.searchIds(searchDto.userId, [
+      const matching = await this.tagLibrary.searchSpellings(searchDto.userId, [
         searchDto.query,
       ]);
-      if (matching.journals.length)
-        where.OR?.push({ id: { in: matching.journals } });
-      if (matching.trades.length)
-        tradeWhere.OR?.push({ id: { in: matching.trades } });
+      if (matching.length) {
+        where.OR?.push({ tags: { hasSome: matching } });
+        tradeWhere.OR?.push({ tags: { hasSome: matching } });
+      }
     }
 
     const journals = (

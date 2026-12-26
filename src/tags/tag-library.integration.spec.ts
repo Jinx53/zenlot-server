@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { ConfigService } from '@nestjs/config';
 import Redis from 'ioredis';
-import { PrismaClient } from '../../prisma/generated/prisma/client';
+import { Prisma, PrismaClient } from '../../prisma/generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { TagLibraryService } from './tag-library.service';
 import { JournalService } from '../journal/journal.service';
@@ -133,6 +133,78 @@ integration('Phase 4 actual Postgres and Redis', () => {
     ).toEqual(['emotion:calm', 'rule:followed']);
   });
 
+  it('replays concurrent stable drafts, including an uncoordinated older writer winning between lookup and insert', async () => {
+    const dto = {
+      userId: u,
+      clientRequestId: 'shared-draft',
+      title: 'Synthetic',
+      symbol: 'EURUSD',
+      plainText: 'Newer note',
+      tags: ['draft-tag'],
+      isPinned: false,
+      isArchived: false,
+    };
+    // Two current server requests serialize via the per-account lock.
+    const results = await Promise.all([
+      journalService.create(dto),
+      journalService.create(dto),
+    ]);
+    expect(results[0].id).toBe(results[1].id);
+    expect(
+      await db.journal.count({
+        where: { userId: u, clientRequestId: dto.clientRequestId },
+      }),
+    ).toBe(1);
+
+    const rollingDto = { ...dto, clientRequestId: 'rolling-draft' };
+    const mutate = service.mutate.bind(service);
+    // Exercise real Postgres P2002, not a mocked error. The injected older
+    // writer is a separate autocommit connection, bypassing the new lock.
+    const spy = jest
+      .spyOn(service, 'mutate')
+      .mockImplementationOnce((userId, candidates, write) =>
+        mutate(userId, candidates, (tx) => {
+          const delegates = tx.journal;
+          const client = new Proxy(tx, {
+            get(target, property) {
+              if (property !== 'journal') return Reflect.get(target, property);
+              return new Proxy(delegates, {
+                get(delegate, method) {
+                  if (method !== 'create') return Reflect.get(delegate, method);
+                  return async (args: Prisma.journalCreateArgs) => {
+                    await db.journal.create({
+                      data: {
+                        ...rollingDto,
+                        plainText: 'Winner note',
+                        tags: [],
+                      },
+                    });
+                    return delegate.create(args);
+                  };
+                },
+              });
+            },
+          });
+          return write(client);
+        }),
+      );
+    try {
+      const replay = await journalService.create(rollingDto);
+      expect(replay).toMatchObject({
+        clientRequestReplayed: true,
+        plainText: 'Winner note',
+        tags: [],
+      });
+      expect(
+        await db.journal.count({
+          where: { userId: u, clientRequestId: rollingDto.clientRequestId },
+        }),
+      ).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('shares actual tags, restarts TTL on first use, not reuse/removal or reinserting an unexpired stale suggestion', async () => {
     expect((await service.get(u)).yourTags).toEqual(['legacy']);
     await redis.expire(key(), 120);
@@ -191,7 +263,7 @@ integration('Phase 4 actual Postgres and Redis', () => {
       where: { id: t },
       data: { tags: ['emotion:custom:Hopeful'] },
     });
-    const j = await db.journal.create({
+    await db.journal.create({
       data: { userId: u, symbol: 'EURUSD', tags: ['Trending'], plainText: '' },
     });
     await db.journal.create({
@@ -202,10 +274,9 @@ integration('Phase 4 actual Postgres and Redis', () => {
         plainText: '',
       },
     });
-    expect(await service.searchIds(u, ['HOPEFUL', 'trending'])).toEqual({
-      trades: [t],
-      journals: [j.id],
-    });
+    expect(
+      (await service.searchSpellings(u, ['HOPEFUL', 'trending'])).sort(),
+    ).toEqual(['Trending', 'emotion:custom:Hopeful']);
     const searched = await journalService.search({
       userId: u,
       query: 'hopeful',

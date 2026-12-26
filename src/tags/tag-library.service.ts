@@ -248,7 +248,7 @@ export class TagLibraryService implements OnModuleDestroy {
   /** Search tag labels independently of library cache. New and legacy labels
    * stay searchable, including mixed-case custom emotions. Exact matching
    * follows the existing tag filter (case-insensitive for text search only). */
-  async searchIds(userId: string, terms: string[]) {
+  async searchSpellings(userId: string, terms: string[]) {
     const keys = [
       ...new Set(
         terms.flatMap((term) => {
@@ -257,19 +257,19 @@ export class TagLibraryService implements OnModuleDestroy {
         }),
       ),
     ];
-    if (!keys.length) return { trades: [], journals: [] };
-    const rows = await this.prisma.$queryRaw<{ id: string; kind: string }[]>`
-      SELECT t.id, 'trade' AS kind FROM "trade" t
-      WHERE t."userId" = ${userId} AND EXISTS (SELECT 1 FROM unnest(t.tags) AS tag WHERE lower(tag) IN (${Prisma.join(keys)}))
-      UNION ALL
-      SELECT j.id, 'journal' AS kind FROM "journal" j
-      WHERE j."userId" = ${userId} AND EXISTS (SELECT 1 FROM unnest(j.tags) AS tag WHERE lower(tag) IN (${Prisma.join(keys)}))`;
-    return {
-      trades: rows.filter((row) => row.kind === 'trade').map((row) => row.id),
-      journals: rows
-        .filter((row) => row.kind === 'journal')
-        .map((row) => row.id),
-    };
+    if (!keys.length) return [];
+    // Return distinct stored spellings, not every matching resource ID.
+    // Even a frequently-used tag with 100k trades contributes one spelling;
+    // Prisma can filter by the stored array values without a huge ID list.
+    const rows = await this.prisma.$queryRaw<{ tag: string }[]>`
+      SELECT DISTINCT tag FROM (
+        SELECT unnest(t.tags) AS tag FROM "trade" t
+        WHERE t."userId" = ${userId}
+        UNION ALL
+        SELECT unnest(j.tags) AS tag FROM "journal" j
+        WHERE j."userId" = ${userId}
+      ) owned WHERE lower(tag) IN (${Prisma.join(keys)})`;
+    return rows.map(({ tag }) => tag);
   }
 
   async updateTrade(

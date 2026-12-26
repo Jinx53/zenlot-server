@@ -275,12 +275,11 @@ export class TradeService {
       where.OR = [...(where.OR ?? []), { tags: { hasSome: dto.tagAliases } }];
     }
     if (uniqueSearchTerms.length && dto.userId && this.tagLibrary) {
-      const matching = await this.tagLibrary.searchIds(
+      const matching = await this.tagLibrary.searchSpellings(
         dto.userId,
         uniqueSearchTerms,
       );
-      if (matching.trades.length)
-        where.OR?.push({ id: { in: matching.trades } });
+      if (matching.length) where.OR?.push({ tags: { hasSome: matching } });
     }
     return (
       await this.prisma.trade.findMany({
