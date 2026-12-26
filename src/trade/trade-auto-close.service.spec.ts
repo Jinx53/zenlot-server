@@ -96,6 +96,7 @@ describe('TradeAutoCloseService', () => {
     };
     const quoteService = {
       fxRate: jest.fn(),
+      fetchConversionRate: jest.fn(),
     };
     const gateway = {
       emitTradeClosed: jest.fn(),
@@ -225,13 +226,12 @@ describe('TradeAutoCloseService', () => {
       [{ ...openTrade, accountCurrency: 'CAD' }],
       'USD',
     );
-    quoteService.fxRate
-      .mockResolvedValueOnce({ price: 1.11 })
-      .mockResolvedValueOnce({ price: 1.35 });
+    quoteService.fxRate.mockResolvedValueOnce({ price: 1.11 });
+    quoteService.fetchConversionRate.mockResolvedValueOnce({ price: 1.35 });
 
     await service.scanOpenTrades();
 
-    expect(quoteService.fxRate).toHaveBeenCalledWith({
+    expect(quoteService.fetchConversionRate).toHaveBeenCalledWith({
       base: 'USD',
       quote: 'CAD',
     });
@@ -375,28 +375,30 @@ describe('TradeAutoCloseService', () => {
     const { prisma, quoteService, service } = createSubject([
       { ...openTrade, accountCurrency: 'CAD' },
     ]);
-    quoteService.fxRate
-      .mockResolvedValueOnce({ price: 1.11 })
-      .mockResolvedValueOnce({ price: 1.37 });
+    quoteService.fxRate.mockResolvedValueOnce({ price: 1.11 });
+    quoteService.fetchConversionRate.mockResolvedValueOnce({
+      price: 1.37012345,
+    });
 
     await service.scanOpenTrades();
 
-    expect(quoteService.fxRate).toHaveBeenNthCalledWith(2, {
+    expect(quoteService.fetchConversionRate).toHaveBeenCalledWith({
       base: 'USD',
       quote: 'CAD',
     });
     expect(
       getLastUpdateArg(prisma.trade.updateMany).data.closedExchangeRate,
-    ).toBe(1.37);
+    ).toBe(1.37012345);
   });
 
   it('retains the stored entry exchange rate if close-time conversion fails', async () => {
     const { prisma, quoteService, service } = createSubject([
       { ...openTrade, accountCurrency: 'CAD', exchangeRate: 1.31 },
     ]);
-    quoteService.fxRate
-      .mockResolvedValueOnce({ price: 1.11 })
-      .mockRejectedValueOnce(new Error('provider unavailable'));
+    quoteService.fxRate.mockResolvedValueOnce({ price: 1.11 });
+    quoteService.fetchConversionRate.mockRejectedValueOnce(
+      new Error('provider unavailable'),
+    );
 
     await service.scanOpenTrades();
 

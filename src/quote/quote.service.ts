@@ -16,6 +16,11 @@ import {
 
 import { isProviderError, providerError } from './provider-error';
 
+interface CachedConversionRate extends FxRate {
+  /** Original successful fetch time, inherited by derived inverse rates. */
+  at: number;
+}
+
 const forex_url = 'https://financialmodelingprep.com/stable';
 
 @Injectable()
@@ -44,13 +49,10 @@ export class QuoteService {
    * governance sizes on in sync. The one-shot entry quote (get-quote) and live
    * auto-close monitoring deliberately bypass this and call fxRate() directly.
    */
-  private readonly fxRateCache = new Map<
-    string,
-    { price: number; at: number }
-  >();
+  private readonly fxRateCache = new Map<string, CachedConversionRate>();
   private readonly fxRateInflight = new Map<
     string,
-    Promise<{ price: number }>
+    Promise<CachedConversionRate>
   >();
   private readonly fxRateRetryAfter = new Map<string, number>();
   private static readonly FX_RATE_TTL_MS = 5 * 60 * 1000; // 5 minutes
@@ -259,19 +261,48 @@ export class QuoteService {
   }
 
   /**
-   * Cached quote→account conversion rate (5-min TTL + single-flight). Used by the
-   * display exchange-rate path (get-exchange-rate) and the risk engine's
-   * resolveExchangeRate, which re-resolve the same rate repeatedly for one trade.
+   * Monetary conversion, not an entry quote: preserve provider precision.
+   * The entry/market price formatting in fxRate remains untouched. Reject
+   * unusable prices before they reach the cache or any risk/PnL calculation.
    */
-  async cachedFxRate(symbol: {
+  async fetchConversionRate(symbol: {
     base: string;
     quote: string;
-  }): Promise<{ price: number }> {
-    const key = `${symbol.base}/${symbol.quote}`.toUpperCase();
+  }): Promise<FxRate> {
+    try {
+      const { price, observedAt } = await this.fxQuote.fxRate(
+        symbol as Currencies,
+      );
+      if (!Number.isFinite(price) || price <= 0) {
+        throw new Error('Invalid conversion rate returned');
+      }
+      return {
+        price,
+        ...(observedAt !== undefined ? { observedAt } : {}),
+      };
+    } catch (error) {
+      throw this.reportProviderError('FX rate request failed', 'fxRate', error);
+    }
+  }
 
+  /**
+   * Public conversion response for the socket; keep the existing wire shape
+   * and do not expose the cache's internal fetch time.
+   */
+  async cachedFxRate(symbol: { base: string; quote: string }): Promise<FxRate> {
+    const { price, observedAt } = await this.cachedConversionRate(symbol);
+    return { price, ...(observedAt !== undefined ? { observedAt } : {}) };
+  }
+
+  /** Precision-preserving 5-min TTL + single-flight conversion cache. */
+  async cachedConversionRate(symbol: {
+    base: string;
+    quote: string;
+  }): Promise<CachedConversionRate> {
+    const key = `${symbol.base}/${symbol.quote}`.toUpperCase();
     const cached = this.fxRateCache.get(key);
     if (cached && Date.now() - cached.at < QuoteService.FX_RATE_TTL_MS) {
-      return { price: cached.price };
+      return cached;
     }
 
     const retryAfter = this.fxRateRetryAfter.get(key);
@@ -282,24 +313,22 @@ export class QuoteService {
       retryCheckedAt < retryAfter &&
       retryCheckedAt - cached.at <= QuoteService.FX_RATE_MAX_STALE_MS
     ) {
-      return { price: cached.price };
+      return cached;
     }
 
-    // Collapse concurrent resolutions of the same rate into one upstream call.
     const inflight = this.fxRateInflight.get(key);
     if (inflight) return inflight;
 
     const request = (async () => {
       try {
-        const result = await this.fxRate(symbol);
-        this.fxRateCache.set(key, { price: result.price, at: Date.now() });
+        const result = await this.fetchConversionRate(symbol);
+        const snapshot = { ...result, at: Date.now() };
+        this.fxRateCache.set(key, snapshot);
         this.fxRateRetryAfter.delete(key);
-        return result;
+        return snapshot;
       } catch (error) {
-        // Keep the risk engine available during a short provider outage by
-        // serving the last-known rate. Preserve its original timestamp so the
-        // fallback cannot extend its own lifetime indefinitely. A cold-cache or
-        // excessively stale failure must still reach the caller.
+        // A provider outage may use the last-known rate for a bounded period.
+        // Neither the fallback nor inversion renews its original fetch time.
         if (
           cached &&
           Date.now() - cached.at <= QuoteService.FX_RATE_MAX_STALE_MS
@@ -308,7 +337,7 @@ export class QuoteService {
             key,
             Date.now() + QuoteService.FX_RATE_RETRY_DELAY_MS,
           );
-          return { price: cached.price };
+          return cached;
         }
         this.fxRateRetryAfter.delete(key);
         throw error;
@@ -321,10 +350,18 @@ export class QuoteService {
     return request;
   }
 
-  /** Stores a derived rate (for example, an inverted provider quote). */
-  cacheFxRate(symbol: { base: string; quote: string }, price: number): void {
+  /** Stores a derived inverse rate with the source's existing fetch time. */
+  cacheFxRate(
+    symbol: { base: string; quote: string },
+    price: number,
+    source: CachedConversionRate,
+  ): void {
+    if (!Number.isFinite(price) || price <= 0) return;
     const key = `${symbol.base}/${symbol.quote}`.toUpperCase();
-    this.fxRateCache.set(key, { price, at: Date.now() });
+    // If another direct lookup just succeeded, prefer that fresher snapshot.
+    const existing = this.fxRateCache.get(key);
+    if (existing && existing.at > source.at) return;
+    this.fxRateCache.set(key, { ...source, price });
     this.fxRateRetryAfter.delete(key);
   }
 }

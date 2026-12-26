@@ -183,19 +183,79 @@ describe('computeRiskCalculation — multi-instrument', () => {
     expect(calc.capitalExposurePct).toBeCloseTo(0.25, 6);
   });
 
-  it('floors a crypto lot override to the 0.001 step', () => {
-    const calc = computeRiskCalculation({
+  const standardFixture = {
+    pair: 'EURUSD',
+    direction: 'long' as const,
+    entryPrice: 1.1,
+    stopPrice: 1.095,
+    targetPrice: 1.111,
+    accountBalance: 10000,
+    maxRiskPct: 1,
+    exchangeRate: 1,
+  };
+
+  it.each(['EURUSD', 'XAUUSD', 'XAGUSD'])(
+    'rejects fractional and below-minimum manual lots for %s',
+    (pair) => {
+      for (const lot of [0.001, 0.009, 0.019, 0, -0.01, NaN, Infinity]) {
+        expect(() =>
+          computeRiskCalculation({ ...standardFixture, pair, lot }),
+        ).toThrow('Lot size must be at least 0.01 and a multiple of 0.01.');
+      }
+    },
+  );
+
+  it('keeps a valid manual lot exactly and does not change its risk', () => {
+    const calc = computeRiskCalculation({ ...standardFixture, lot: 0.03 });
+    expect(calc.lotSizeRounded).toBe(0.03);
+    expect(calc.actualCapitalExposure).toBeCloseTo(15, 8);
+  });
+
+  it('supports the existing crypto 0.001 step without silent flooring', () => {
+    const fixture = {
+      ...standardFixture,
       pair: 'BTCUSD',
-      direction: 'long',
       entryPrice: 60000,
       stopPrice: 59000,
-      accountBalance: 10000,
-      maxRiskPct: 1,
-      exchangeRate: 1,
-      lot: 0.0027, // → floors to 0.002 at the 0.001 crypto step
-    });
-    expect(calc.lotSizeRounded).toBeCloseTo(0.002, 6);
+      targetPrice: 62000,
+    };
+    expect(() => computeRiskCalculation({ ...fixture, lot: 0.0027 })).toThrow(
+      'Lot size must be at least 0.001 and a multiple of 0.001.',
+    );
+    expect(
+      computeRiskCalculation({ ...fixture, lot: 0.002 }).lotSizeRounded,
+    ).toBe(0.002);
   });
+
+  it('refuses automatic zero lots, while preserving zero recommendation with a valid manual override', () => {
+    const fixture = { ...standardFixture, accountBalance: 400 };
+    expect(() => computeRiskCalculation(fixture)).toThrow(
+      'No position fits the risk allowance at the minimum lot size.',
+    );
+    const manual = computeRiskCalculation({ ...fixture, lot: 0.01 });
+    expect(manual.recommendedLotSizeRounded).toBe(0);
+    expect(manual.lotSizeRounded).toBe(0.01);
+    expect(manual.actualCapitalExposure).toBeCloseTo(5, 8);
+    expect(manual.capitalExposurePct).toBeCloseTo(1.25, 8);
+  });
+
+  it.each([0.001, 0.009, 0.019])(
+    'does not resize an active legacy held lot of %s, including break-even stops',
+    (lot) => {
+      const calc = computeRiskCalculation(
+        { ...standardFixture, lot },
+        { context: 'active' },
+      );
+      expect(calc.lotSizeRounded).toBe(lot);
+      expect(calc.actualCapitalExposure).toBeCloseTo(500 * lot, 8);
+      const protectedCalc = computeRiskCalculation(
+        { ...standardFixture, lot, stopPrice: standardFixture.entryPrice },
+        { context: 'active' },
+      );
+      expect(protectedCalc.lotSizeRounded).toBe(lot);
+      expect(protectedCalc.actualCapitalExposure).toBe(0);
+    },
+  );
 
   it('leaves reward null when no target is given', () => {
     const calc = computeRiskCalculation({

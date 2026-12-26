@@ -13,6 +13,7 @@ import { SearchTradeDto } from './dto/search-trade.dto';
 import { PrismaService } from '../prisma/prisma.service';
 import { Prisma, trade } from '../../prisma/generated/prisma/client';
 import { RiskCalculationService } from '../risk/risk-calculation.service';
+import { RiskCalculationError, validateManualLotSize } from '../risk/engine';
 import { isRiskTracked } from '../risk/risk.mapper';
 import { SETTLED_STATUSES, TradeLogService } from '../risk/trade-log.service';
 import { assertTradeNoteHasNoTable } from '../journal/journal-tables.util';
@@ -313,6 +314,26 @@ export class TradeService {
     // close still flows through the plain update below (no settlement, by design).
     const finalStatus = updateTradeDto.status ?? existing.status;
 
+    // New/changed position quantities must respect the instrument step; an
+    // unchanged historical quantity (including a fractional legacy lot) must
+    // remain untouched even when the old client re-sends the full trade.
+    const nextLot = updateTradeDto.lot ?? existing.lot;
+    const nextSymbol = updateTradeDto.symbol ?? existing.symbol;
+    if (
+      (existing.status === 'open' || finalStatus === 'open') &&
+      (nextLot !== existing.lot ||
+        nextSymbol.toUpperCase() !== existing.symbol.toUpperCase())
+    ) {
+      try {
+        validateManualLotSize(nextSymbol, nextLot);
+      } catch (error) {
+        if (error instanceof RiskCalculationError) {
+          throw new BadRequestException(error.message);
+        }
+        throw error;
+      }
+    }
+
     // Reject attempts to reopen a trade that has already settled PnL. Allowing
     // this would let the same trade be closed again and settle PnL twice.
     if (
@@ -416,7 +437,7 @@ export class TradeService {
         entry,
         stopPrice,
         targetPrice,
-        lot: lot > 0 ? lot : undefined,
+        lot,
       },
     );
 

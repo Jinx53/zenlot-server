@@ -54,7 +54,7 @@ export interface RiskCalculation {
   maxCapitalExposure: number;
   lotSize: number; // raw, before rounding
   recommendedLotSizeRounded: number; // engine's own rounded recommendation — never overridden by user lot
-  lotSizeRounded: number; // rounded DOWN to the instrument lot step; equals recommendedLotSizeRounded unless the user supplied a manual lot
+  lotSizeRounded: number; // actual held/manual lot (exact) or the engine's rounded-down recommendation
   actualCapitalExposure: number;
   capitalExposurePct: number;
 
