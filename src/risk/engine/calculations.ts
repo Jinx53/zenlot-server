@@ -40,6 +40,23 @@ export function floorToStep(value: number, step: number): number {
   return Math.floor(value * inv + 1e-9) / inv;
 }
 
+/** Validate a trader-entered lot without ever silently changing it. */
+export function validateManualLotSize(symbol: string, lot: number): void {
+  const step = getLotStep(symbol);
+  const units = lot / step;
+  const count = Math.round(units);
+  if (
+    !Number.isFinite(lot) ||
+    !Number.isSafeInteger(count) ||
+    count < 1 ||
+    Math.abs(units - count) > 1e-8
+  ) {
+    throw new RiskCalculationError(
+      `Lot size must be at least ${step} and a multiple of ${step}.`,
+    );
+  }
+}
+
 export interface PositionSizeInput {
   accountBalance: number;
   maxRiskPct: number;
@@ -97,7 +114,7 @@ export function calculatePositionSize(
   }
 
   const valuePerLot = contractSize * exchangeRate;
-  if (valuePerLot <= 0) {
+  if (!Number.isFinite(valuePerLot) || valuePerLot <= 0) {
     throw new RiskCalculationError(
       'contractSize × exchangeRate must be positive',
     );
@@ -212,7 +229,7 @@ export interface RiskCalculationInput {
    * Optional user-chosen lot. When provided (> 0) it overrides the engine's
    * computed size: `lotSizeRounded` and capital exposure are derived from this
    * value instead, while `lotSize` still reports the engine's recommendation.
-   * Floored to the instrument lot step.
+   * Prospective values must match the lot step; active held values stay exact.
    */
   lot?: number | null;
 }
@@ -342,6 +359,19 @@ export function computeRiskCalculation(
   const pipSize = getPipSize(pair);
   const contractSize = getContractSize(pair);
   const lotStep = getLotStep(pair);
+  const hasManualLot = lot !== undefined && lot !== null;
+  if (hasManualLot) {
+    if (options.context === 'active') {
+      // A position is already held: changing the quantity on a stop edit would
+      // corrupt its exposure and eventual PnL. Changed lots are validated at
+      // the trade-update boundary, where the original quantity is available.
+      if (!Number.isFinite(lot) || lot <= 0) {
+        throw new RiskCalculationError('Held lot size must be positive');
+      }
+    } else {
+      validateManualLotSize(pair, lot);
+    }
+  }
 
   const protectsProfit =
     options.context === 'active' &&
@@ -375,10 +405,19 @@ export function computeRiskCalculation(
   let lotSizeRounded = sizing.lotSizeRounded;
   let actualCapitalExposure = sizing.actualCapitalExposure;
   let capitalExposurePct = sizing.capitalExposurePct;
-  if (!protectsProfit && lot !== undefined && lot !== null && lot > 0) {
+  if (
+    options.context !== 'active' &&
+    !hasManualLot &&
+    sizing.lotSizeRounded <= 0
+  ) {
+    throw new RiskCalculationError(
+      'No position fits the risk allowance at the minimum lot size.',
+    );
+  }
+  if (!protectsProfit && hasManualLot) {
     const priceDistance = Math.abs(entryPrice - stopPrice);
     const valuePerLot = contractSize * exchangeRate;
-    lotSizeRounded = floorToStep(lot, lotStep);
+    lotSizeRounded = lot;
     actualCapitalExposure = lotSizeRounded * priceDistance * valuePerLot;
     capitalExposurePct = (actualCapitalExposure / accountBalance) * 100;
   }
@@ -421,7 +460,6 @@ function calculateProtectedPosition({
   pipSize,
   contractSize,
   exchangeRate,
-  lotStep = 0.01,
   lot,
 }: PositionSizeInput & { lot?: number | null }): PositionSizeResult {
   if (accountBalance <= 0)
@@ -433,7 +471,7 @@ function calculateProtectedPosition({
   if (pipSize <= 0) throw new RiskCalculationError('pipSize must be positive');
 
   const valuePerLot = contractSize * exchangeRate;
-  if (valuePerLot <= 0) {
+  if (!Number.isFinite(valuePerLot) || valuePerLot <= 0) {
     throw new RiskCalculationError(
       'contractSize × exchangeRate must be positive',
     );
@@ -444,7 +482,7 @@ function calculateProtectedPosition({
     );
   }
 
-  const lotSizeRounded = floorToStep(lot, lotStep);
+  const lotSizeRounded = lot;
   return {
     stopDistancePips: Math.abs(entryPrice - stopPrice) / pipSize,
     pipValue: pipSize * valuePerLot,

@@ -399,7 +399,7 @@ export class TradeAutoCloseService implements OnModuleInit {
     }
 
     try {
-      const { price } = await this.quoteService.fxRate({
+      const { price } = await this.quoteService.fetchConversionRate({
         base: quoteCurrency,
         quote: accountCurrency,
       });

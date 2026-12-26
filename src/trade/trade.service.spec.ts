@@ -286,6 +286,51 @@ describe('TradeService', () => {
       },
     );
 
+    it('refuses a changed off-step held lot before recalculation or settlement', async () => {
+      await expect(
+        service.updateForUser('t1', 'u1', {
+          id: 't1',
+          lot: 0.019,
+        } as UpdateTradeDto),
+      ).rejects.toMatchObject({ status: 400 });
+      await expect(
+        service.updateForUser('t1', 'u1', {
+          id: 't1',
+          lot: 0.009,
+          status: 'closed_in_profit',
+        } as UpdateTradeDto),
+      ).rejects.toMatchObject({ status: 400 });
+      expect(calculate).not.toHaveBeenCalled();
+      expect(settleManualClose).not.toHaveBeenCalled();
+      expect(update).not.toHaveBeenCalled();
+    });
+
+    it('allows an unchanged legacy held lot when an old client sends the whole form', async () => {
+      findFirst.mockResolvedValue({ ...openTracked, lot: 0.019 });
+      calculate.mockResolvedValue({
+        actualCapitalExposure: 9.5,
+        capitalExposurePct: 0.095,
+        rewardPips: 200,
+        pipValue: 10,
+        stopPrice: 1.095,
+        stopDistancePips: 50,
+        targetPrice: 1.12,
+        lotSizeRounded: 0.019,
+        exchangeRate: 1,
+      });
+      await service.updateForUser('t1', 'u1', {
+        id: 't1',
+        lot: 0.019,
+        stopLoss: { value: 1.095, pips: 50 },
+      } as UpdateTradeDto);
+      expect(calculate).toHaveBeenCalledWith(
+        'u1',
+        'USD',
+        expect.objectContaining({ lot: 0.019 }),
+      );
+      expect(dataOf(update)).toMatchObject({ lot: 0.019, risk: 9.5 });
+    });
+
     it('does not recompute when no risk-affecting field changed', async () => {
       await service.updateForUser('t1', 'u1', {
         id: 't1',

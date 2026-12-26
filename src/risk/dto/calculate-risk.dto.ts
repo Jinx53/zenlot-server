@@ -48,7 +48,7 @@ export class CalculateRiskDto {
   @IsPositive()
   @ApiPropertyOptional({
     description:
-      'Optional user-chosen lot size. Overrides the engine recommendation; exposure is computed from this value.',
+      'Optional user-chosen lot size, at least one instrument lot step and an exact multiple. Overrides the engine recommendation without rounding.',
   })
   lot?: number;
 

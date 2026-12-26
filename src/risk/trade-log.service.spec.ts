@@ -6,6 +6,7 @@ import {
 import { Queue } from 'bullmq';
 import { TradeLogService } from './trade-log.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { PortfolioService } from './portfolio.service';
 import { RiskCalculationService } from './risk-calculation.service';
 import { RateResolverService } from './rate-resolver.service';
 import { DrawdownService } from './drawdown.service';
@@ -250,6 +251,64 @@ const dataOf = (mock: jest.Mock, call = 0): Record<string, unknown> => {
 };
 
 describe('TradeLogService.logTrade', () => {
+  it('enforces the actual risk calculation at the persistence boundary and never rounds submitted lots', async () => {
+    const realCalc = new RiskCalculationService(
+      {
+        resolveExchangeRate: jest.fn().mockResolvedValue(1),
+      } as unknown as RateResolverService,
+      {
+        getProfile: jest.fn().mockResolvedValue({
+          accountBalance: 10000,
+          accountCurrency: 'USD',
+          maxRiskPerTradePct: 1,
+          maxPortfolioExposurePct: 3,
+          maxOpenTrades: 5,
+          maxDailyDrawdownPct: 5,
+          maxWeeklyDrawdownPct: 8,
+          maxMonthlyDrawdownPct: 10,
+          maxCorrelatedExposure: 6,
+        }),
+      } as unknown as RiskProfileService,
+      {
+        getSnapshot: jest.fn().mockResolvedValue({
+          openTrades: [],
+          openTradeCount: 0,
+          totalCapitalExposurePct: 0,
+        }),
+      } as unknown as PortfolioService,
+      {
+        getState: jest.fn().mockResolvedValue({
+          drawdownPct: { daily: 0, weekly: 0, monthly: 0 },
+          circuitBreakers: {
+            dailyBreached: false,
+            weeklyBreached: false,
+            monthlyBreached: false,
+          },
+        }),
+      } as unknown as DrawdownService,
+    );
+    const { service, transaction, tradeCreate, govCreate } = makeService({
+      calculate: jest.fn(
+        (...args: Parameters<RiskCalculationService['calculate']>) =>
+          realCalc.calculate(...args),
+      ),
+    });
+    for (const lot of [0.001, 0.009, 0.019]) {
+      await expect(
+        service.logTrade('u1', 'USD', { ...setup, lot, acknowledged: true }),
+      ).rejects.toMatchObject({ status: 400 });
+    }
+    expect(transaction).not.toHaveBeenCalled();
+    expect(tradeCreate).not.toHaveBeenCalled();
+    expect(govCreate).not.toHaveBeenCalled();
+    await service.logTrade('u1', 'USD', { ...setup, lot: 0.03 });
+    expect(dataOf(tradeCreate)).toMatchObject({
+      lot: 0.03,
+      suggestedLot: 0.2,
+    });
+    expect(dataOf(tradeCreate).risk).toBeCloseTo(15, 8);
+  });
+
   it('does not persist a trade if the account currency changed after sizing', async () => {
     const tradeCreate = jest.fn();
     const govCreate = jest.fn();
