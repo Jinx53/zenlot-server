@@ -1,5 +1,6 @@
 import {
   Controller,
+  ForbiddenException,
   Get,
   Post,
   Body,
@@ -14,6 +15,7 @@ import { assertAdminManagementAccess } from '../admin/admin-management.guard';
 import { UserService } from './user.service';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
+import { TradePreferencesDto } from './dto/trade-preferences.dto';
 import { UserPasswordDto } from './dto/user-password.dto';
 import { AuthenticatedRequest } from './interfaces/authenticated-request.interface';
 import {
@@ -105,6 +107,27 @@ export class UserController {
   ) {
     this.assertSelfOrAdmin(id, req);
     return this.userService.update(id, dto, req.ip, req.headers['user-agent']);
+  }
+
+  @Put(':id/trade-preferences')
+  @ApiOperation({ summary: 'Save only the signed-in user’s trade preferences' })
+  @ApiResponse({
+    status: 409,
+    description: 'Profile changed since the editor was opened.',
+  })
+  updateTradePreferences(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: TradePreferencesDto,
+    @Request() req: AuthenticatedRequest,
+  ) {
+    // Unlike generic admin profile management, this is a self-service setting.
+    if (req.user.id !== id) throw new ForbiddenException();
+    return this.userService.updateTradePreferences(
+      id,
+      dto,
+      req.ip,
+      req.headers['user-agent'],
+    );
   }
 
   @Delete(':id/initiate')
