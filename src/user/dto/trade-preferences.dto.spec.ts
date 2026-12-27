@@ -1,23 +1,34 @@
-import { plainToInstance } from 'class-transformer';
-import { validate } from 'class-validator';
+import { ValidationPipe } from '@nestjs/common';
 import { TradePreferencesDto } from './trade-preferences.dto';
 
+// Match the actual API global ValidationPipe (main.ts), including implicit conversion.
+const pipe = new ValidationPipe({
+  transform: true,
+  transformOptions: { enableImplicitConversion: true },
+  whitelist: true,
+  forbidNonWhitelisted: true,
+});
 const check = (value: object) =>
-  validate(plainToInstance(TradePreferencesDto, value), {
-    whitelist: true,
-    forbidNonWhitelisted: true,
-  });
+  pipe.transform(value, {
+    type: 'body',
+    metatype: TradePreferencesDto,
+  }) as Promise<TradePreferencesDto>;
 
 describe('TradePreferencesDto', () => {
   it('accepts explicit false, empty arrays, and positive fractional distances', async () => {
-    expect(
-      await check({
+    await expect(
+      check({
         expectedProfileRevision: 0,
         togglePipValue: false,
         stopLoss: [],
         takeProfit: [1.25, 5],
       }),
-    ).toEqual([]);
+    ).resolves.toMatchObject({
+      expectedProfileRevision: 0,
+      togglePipValue: false,
+      stopLoss: [],
+      takeProfit: [1.25, 5],
+    });
   });
   it.each([
     { stopLoss: [0] },
@@ -30,13 +41,22 @@ describe('TradePreferencesDto', () => {
     { takeProfit: [1, 2, 3, 4, 5, 6] },
     { togglePipValue: null },
     { togglePipValue: 'true' },
+    { togglePipValue: 'false' },
+    { togglePipValue: 0 },
+    { togglePipValue: 1 },
+    { expectedProfileRevision: '0' },
+    { expectedProfileRevision: true },
+    { expectedProfileRevision: false },
+    { expectedProfileRevision: null },
+    { stopLoss: 1 },
+    { takeProfit: ['1'] },
     { expectedProfileRevision: -1 },
     { expectedProfileRevision: 1.5 },
     { expectedProfileRevision: undefined },
     { accountCurrency: 'EUR' },
   ])('rejects invalid or unrelated fields %j', async (patch) => {
-    expect(
-      await check({ expectedProfileRevision: 0, stopLoss: [2], ...patch }),
-    ).not.toEqual([]);
+    await expect(
+      check({ expectedProfileRevision: 0, stopLoss: [2], ...patch }),
+    ).rejects.toThrow();
   });
 });
