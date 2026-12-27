@@ -157,6 +157,7 @@ export async function prepareTradeDeletion(
         userId: trade.userId,
         symbol: trade.symbol,
         tags: trade.tags,
+        isFavorite: trade.journalIsFavorite,
         ...keptTradeNote(trade, owner?.language),
       },
       select: { id: true },

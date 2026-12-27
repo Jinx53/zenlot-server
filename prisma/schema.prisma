@@ -35,6 +35,7 @@ model trade {
   reflection          String?
   reflectionPlainText String?
   reflectedAt         DateTime?
+  journalIsFavorite   Boolean              @default(false)
   status              String               @default("open")
   closedAt            DateTime?
   closedPrice         Float?
@@ -154,6 +155,7 @@ model journal {
   author      user     @relation("UserJournal", fields: [userId], references: [id], onDelete: Cascade)
   isPinned    Boolean? @default(false)
   isArchived  Boolean? @default(false)
+  isFavorite  Boolean  @default(false)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
   attachments journalAttachment[]

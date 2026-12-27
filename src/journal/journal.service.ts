@@ -20,6 +20,7 @@ import {
 import { TagLibraryService } from '../tags/tag-library.service';
 import { validatedTags } from '../tags/tag-values';
 import { parseInclusiveDateRangeEnd } from '../utils/date-range.util';
+import { CLOSED_REFLECTION_STATUSES } from '../trade/trade-reflection.service';
 import {
   JOURNAL_TABLE_MAX_COLUMNS,
   JOURNAL_TABLE_MAX_ROWS,
@@ -47,6 +48,110 @@ const SAFE_JOURNAL_AUTHOR_AND_TRADE_INCLUDE = {
   ...SAFE_JOURNAL_AUTHOR_INCLUDE,
   trade: true,
 } satisfies Prisma.journalInclude;
+
+const JOURNAL_TRADE_PROJECTION = {
+  id: true,
+  status: true,
+  execution: true,
+  pnl: true,
+} satisfies Prisma.tradeSelect;
+
+const JOURNAL_DETAIL_INCLUDE = {
+  ...SAFE_JOURNAL_AUTHOR_INCLUDE,
+  ...READY_ATTACHMENT_COUNT,
+  trade: { select: JOURNAL_TRADE_PROJECTION },
+} satisfies Prisma.journalInclude;
+
+const TRADE_NOTE_SELECT = {
+  ...JOURNAL_TRADE_PROJECTION,
+  userId: true,
+  symbol: true,
+  plainText: true,
+  editorState: true,
+  tags: true,
+  createdAt: true,
+  updatedAt: true,
+  reflection: true,
+  reflectionPlainText: true,
+  reflectedAt: true,
+  journalIsFavorite: true,
+  ...READY_ATTACHMENT_COUNT,
+} satisfies Prisma.tradeSelect;
+
+type TradeNote = Prisma.tradeGetPayload<{ select: typeof TRADE_NOTE_SELECT }>;
+
+function asTradeJournal(trade: TradeNote): IJournal {
+  return {
+    id: trade.id,
+    tradeId: trade.id,
+    userId: trade.userId,
+    symbol: trade.symbol,
+    plainText: trade.plainText ?? undefined,
+    editorState: trade.editorState ?? undefined,
+    reflection: trade.reflection,
+    reflectionPlainText: trade.reflectionPlainText,
+    reflectedAt: trade.reflectedAt,
+    tags: trade.tags,
+    attachmentCount: trade._count?.attachments ?? 0,
+    createdAt: trade.createdAt,
+    updatedAt: trade.updatedAt,
+    isFavorite: trade.journalIsFavorite,
+    trade: {
+      id: trade.id,
+      status: trade.status,
+      execution: trade.execution,
+      pnl: trade.pnl,
+    },
+  };
+}
+
+// Sort the joined list once, not each individual source independently. An id
+// tie-breaker makes paging the complete client-side array deterministic.
+function sortedJournals(
+  rows: IJournal[],
+  sort?: SearchJournalDto['sort'],
+  outcome?: SearchJournalDto['outcome'],
+) {
+  const finite = outcome
+    ? rows.filter(
+        (row) =>
+          typeof row.trade?.pnl === 'number' && Number.isFinite(row.trade.pnl),
+      )
+    : rows;
+  return finite.sort((a, b) => {
+    const time = a.createdAt.getTime() - b.createdAt.getTime();
+    if (time) return sort === 'oldest' ? time : -time;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+}
+
+function journalTradeFilter(
+  dto: SearchJournalDto,
+): Prisma.tradeWhereInput | null {
+  const predicates: Prisma.tradeWhereInput[] = [];
+  if (dto.tradeStatus) {
+    predicates.push({
+      status: {
+        in:
+          dto.tradeStatus === 'open'
+            ? ['open', 'pending']
+            : CLOSED_REFLECTION_STATUSES,
+      },
+    });
+  }
+  if (dto.outcome) {
+    // Only a persisted finite realized result on an explicitly closed trade
+    // qualifies. A planned TP/SL, a missing PnL or a break-even is not a win/loss.
+    predicates.push({
+      status: { in: CLOSED_REFLECTION_STATUSES },
+      pnl: dto.outcome === 'win' ? { gt: 0 } : { lt: 0 },
+    });
+  }
+  if (dto.direction) predicates.push({ execution: dto.direction });
+  if (!predicates.length) return null;
+  if (dto.userId !== undefined) predicates.push({ userId: dto.userId });
+  return { AND: predicates };
+}
 
 /** Error codes the app reads to explain a refused save (SCRUM-85). */
 export const JOURNAL_SAVE_ERROR_CODES = {
@@ -236,39 +341,12 @@ export class JournalService {
         ...TRADE_HAS_OWN_CONTENT,
       },
       orderBy: { createdAt: 'desc' },
-      select: {
-        id: true,
-        userId: true,
-        symbol: true,
-        plainText: true,
-        editorState: true,
-        tags: true,
-        createdAt: true,
-        updatedAt: true,
-        reflection: true,
-        reflectionPlainText: true,
-        reflectedAt: true,
-        ...READY_ATTACHMENT_COUNT,
-      },
+      select: TRADE_NOTE_SELECT,
     });
 
     const mappedTradeJournals: IJournal[] = tradeJournals
       .filter((trade) => hasTradeOwnedNote(trade) || trade._count?.attachments)
-      .map((trade) => ({
-        id: trade.id,
-        tradeId: trade.id,
-        userId: trade.userId,
-        symbol: trade.symbol,
-        plainText: trade.plainText ?? undefined,
-        editorState: trade.editorState ?? undefined,
-        reflection: trade.reflection,
-        reflectionPlainText: trade.reflectionPlainText,
-        reflectedAt: trade.reflectedAt,
-        tags: trade.tags,
-        attachmentCount: trade._count?.attachments ?? 0,
-        createdAt: trade.createdAt,
-        updatedAt: trade.updatedAt,
-      }));
+      .map(asTradeJournal);
 
     const journals = (
       await this.prisma.journal.findMany({
@@ -278,9 +356,7 @@ export class JournalService {
       })
     ).map(withAttachmentCount) as unknown as IJournal[];
 
-    return [...journals, ...mappedTradeJournals].sort(
-      (a, b) => b.createdAt.getTime() - a.createdAt.getTime(),
-    );
+    return sortedJournals([...journals, ...mappedTradeJournals]);
   }
 
   async findOne(id: string) {
@@ -295,29 +371,16 @@ export class JournalService {
   async findOneByUser(id: string, userId: string) {
     const entry = await this.prisma.journal.findFirst({
       where: { id, userId },
-      include: { ...SAFE_JOURNAL_AUTHOR_INCLUDE, ...READY_ATTACHMENT_COUNT },
+      include: JOURNAL_DETAIL_INCLUDE,
     });
     if (entry) return withAttachmentCount(entry);
     const trade = await this.prisma.trade.findFirst({
       where: { id, userId, ...TRADE_HAS_OWN_CONTENT },
-      select: {
-        id: true,
-        userId: true,
-        symbol: true,
-        plainText: true,
-        editorState: true,
-        tags: true,
-        createdAt: true,
-        updatedAt: true,
-        reflection: true,
-        reflectionPlainText: true,
-        reflectedAt: true,
-        ...READY_ATTACHMENT_COUNT,
-      },
+      select: TRADE_NOTE_SELECT,
     });
     if (!trade || (!hasTradeOwnedNote(trade) && !trade._count.attachments))
       throw new NotFoundException('Journal not found');
-    return { ...withAttachmentCount(trade), tradeId: trade.id };
+    return asTradeJournal(trade);
   }
 
   async search(searchDto: SearchJournalDto): Promise<IJournal[]> {
@@ -348,8 +411,19 @@ export class JournalService {
       };
     }
 
-    // Date range filter
-    if (searchDto.start || searchDto.end) {
+    // Date range filter: existing end is inclusive; new day picker can send
+    // the following local midnight as an exclusive instant.
+    if (searchDto.end && searchDto.endExclusive) {
+      throw new BadRequestException('Use either end or endExclusive, not both');
+    }
+    if (
+      searchDto.start &&
+      searchDto.endExclusive &&
+      new Date(searchDto.start) >= new Date(searchDto.endExclusive)
+    ) {
+      throw new BadRequestException('Start must be before endExclusive');
+    }
+    if (searchDto.start || searchDto.end || searchDto.endExclusive) {
       where.createdAt = {};
       tradeWhere.createdAt = {};
       if (searchDto.start) {
@@ -361,6 +435,21 @@ export class JournalService {
         where.createdAt.lte = endDate;
         tradeWhere.createdAt.lte = endDate;
       }
+      if (searchDto.endExclusive) {
+        where.createdAt.lt = new Date(searchDto.endExclusive);
+        tradeWhere.createdAt.lt = new Date(searchDto.endExclusive);
+      }
+    }
+
+    if (searchDto.isFavorite !== undefined) {
+      where.isFavorite = searchDto.isFavorite;
+      tradeWhere.journalIsFavorite = searchDto.isFavorite;
+    }
+    const tradeFilter = journalTradeFilter(searchDto);
+    if (tradeFilter) {
+      // A standalone note has no linked trade and cannot match these filters.
+      where.trade = { is: tradeFilter };
+      tradeWhere.AND = [TRADE_HAS_OWN_CONTENT, tradeFilter];
     }
 
     // Pinned filter
@@ -429,7 +518,7 @@ export class JournalService {
     const journals = (
       await this.prisma.journal.findMany({
         where,
-        include: { ...SAFE_JOURNAL_AUTHOR_INCLUDE, ...READY_ATTACHMENT_COUNT },
+        include: JOURNAL_DETAIL_INCLUDE,
         orderBy: { createdAt: 'desc' },
       })
     ).map(withAttachmentCount) as unknown as IJournal[];
@@ -438,49 +527,51 @@ export class JournalService {
       searchDto.isPinned === undefined && searchDto.isArchived === undefined;
 
     if (!shouldIncludeTradeJournals) {
-      return journals;
+      return sortedJournals(journals, searchDto.sort, searchDto.outcome);
     }
 
     const tradeJournals = await this.prisma.trade.findMany({
       where: tradeWhere,
       orderBy: { createdAt: 'desc' },
-      select: {
-        id: true,
-        userId: true,
-        symbol: true,
-        plainText: true,
-        editorState: true,
-        tags: true,
-        createdAt: true,
-        updatedAt: true,
-        reflection: true,
-        reflectionPlainText: true,
-        reflectedAt: true,
-        ...READY_ATTACHMENT_COUNT,
-      },
+      select: TRADE_NOTE_SELECT,
     });
 
     const mappedTradeJournals: IJournal[] = tradeJournals
       .filter((trade) => hasTradeOwnedNote(trade) || trade._count?.attachments)
-      .map((trade) => ({
-        id: trade.id,
-        tradeId: trade.id,
-        userId: trade.userId,
-        symbol: trade.symbol,
-        plainText: trade.plainText ?? undefined,
-        editorState: trade.editorState ?? undefined,
-        reflection: trade.reflection,
-        reflectionPlainText: trade.reflectionPlainText,
-        reflectedAt: trade.reflectedAt,
-        tags: trade.tags,
-        attachmentCount: trade._count?.attachments ?? 0,
-        createdAt: trade.createdAt,
-        updatedAt: trade.updatedAt,
-      }));
+      .map(asTradeJournal);
 
-    return [...journals, ...mappedTradeJournals].sort(
-      (a, b) => b.createdAt.getTime() - a.createdAt.getTime(),
+    return sortedJournals(
+      [...journals, ...mappedTradeJournals],
+      searchDto.sort,
+      searchDto.outcome,
     );
+  }
+
+  async setFavoriteByUser(id: string, userId: string, isFavorite: boolean) {
+    // This metadata must not bump updatedAt: it is a content revision used
+    // by journal table saves and trade workflows. An idempotent explicit
+    // setting must not overwrite a concurrent note, attachments, or PnL.
+    return this.prisma.$transaction(async (tx) => {
+      const journals = await tx.$queryRaw<{ id: string }[]>`
+        UPDATE "journal" SET "isFavorite" = ${isFavorite}
+        WHERE id = ${id} AND "userId" = ${userId} RETURNING id`;
+      if (journals.length) return { id, isFavorite };
+
+      // Legacy trade-owned notes use the trade id, but a bare trade with no
+      // journal content cannot be favorited by this journal endpoint.
+      const locked = await tx.$queryRaw<{ id: string }[]>`
+        SELECT id FROM "trade" WHERE id = ${id} AND "userId" = ${userId} FOR UPDATE`;
+      if (!locked.length) throw new NotFoundException('Journal not found');
+      const trade = await tx.trade.findFirst({
+        where: { id, userId, ...TRADE_HAS_OWN_CONTENT },
+        select: TRADE_NOTE_SELECT,
+      });
+      if (!trade || (!hasTradeOwnedNote(trade) && !trade._count.attachments)) {
+        throw new NotFoundException('Journal not found');
+      }
+      await tx.$executeRaw`UPDATE "trade" SET "journalIsFavorite" = ${isFavorite} WHERE id = ${id} AND "userId" = ${userId}`;
+      return { id, isFavorite };
+    });
   }
 
   async updateByUser(id: string, userId: string, dto: UpdateJournalDto) {
@@ -575,9 +666,11 @@ export class JournalService {
           editorState: true,
           createdAt: true,
           updatedAt: true,
+          journalIsFavorite: true,
         },
       });
-      return { ...note, tradeId: note.id };
+      const { journalIsFavorite, ...content } = note;
+      return { ...content, tradeId: note.id, isFavorite: journalIsFavorite };
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
