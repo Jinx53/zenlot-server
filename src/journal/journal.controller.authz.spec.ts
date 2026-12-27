@@ -45,8 +45,8 @@ describe('JournalController authorization', () => {
     expect(journalService.search).toHaveBeenCalledWith(searchDto);
   });
 
-  it('passes the authenticated owner and explicit favorite state to the narrow mutation', () => {
-    controller.setFavorite(
+  it('passes the authenticated owner and explicit favorite state to the narrow mutation', async () => {
+    await controller.setFavorite(
       'entry',
       { isFavorite: false },
       request('owner-1', 'trader'),
