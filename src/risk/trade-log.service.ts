@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   Injectable,
+  Optional,
   Logger,
   NotFoundException,
   UnprocessableEntityException,
@@ -22,6 +23,8 @@ import {
   prepareTradeDeletion,
   JournalDisposition,
 } from '../attachments/keep-trade-note';
+import { TagLibraryService } from '../tags/tag-library.service';
+import { validatedTags } from '../tags/tag-values';
 import { assertTradeNoteHasNoTable } from '../journal/journal-tables.util';
 import {
   COACHING_QUEUE,
@@ -69,6 +72,7 @@ export class TradeLogService {
     private readonly postTradeGrading: PostTradeGradingService,
     private readonly quoteGateway: QuoteGateway,
     @InjectQueue(COACHING_QUEUE) private readonly coachingQueue: Queue,
+    @Optional() private readonly tagLibrary?: TagLibraryService,
   ) {}
 
   /**
@@ -91,6 +95,7 @@ export class TradeLogService {
   ): Promise<trade> {
     // Trade notes can't hold tables (SCRUM-85); refuse before any write.
     assertTradeNoteHasNoTable(dto.editorState);
+    const tags = validatedTags(dto.tags ?? []);
     const { calculation, governance } =
       await this.riskCalculationService.calculate(
         userId,
@@ -150,7 +155,7 @@ export class TradeLogService {
     // both creates inside the same transaction prevents an orphaned trade when
     // governance persistence fails, and prevents retries from duplicating the
     // journal entry without its audit trail.
-    const { created, log } = await this.prisma.$transaction(async (tx) => {
+    const write = async (tx: Prisma.TransactionClient) => {
       const current = await lockAccountCurrency(tx, userId);
       assertAccountCurrencyMatches(current.accountCurrency, accountCurrency);
       const created = await tx.trade.create({
@@ -182,7 +187,7 @@ export class TradeLogService {
           overridden,
           plainText: dto.plainText ?? null,
           editorState: dto.editorState ?? null,
-          tags: dto.tags ?? [],
+          tags,
         },
       });
 
@@ -204,7 +209,11 @@ export class TradeLogService {
       });
 
       return { created, log };
-    });
+    };
+    const { created, log } =
+      this.tagLibrary && tags.length
+        ? await this.tagLibrary.mutate(userId, tags, write)
+        : await this.prisma.$transaction(write);
 
     // Phase 2 soft-gate (decision #2 — warn, never block). If the client passed
     // a pre-trade checklistId, link that checklist + its evaluation to this

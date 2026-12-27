@@ -1,5 +1,6 @@
 import {
   IsArray,
+  ArrayMaxSize,
   IsISO8601,
   IsOptional,
   IsString,
@@ -36,6 +37,20 @@ export class SearchTradeDto {
     type: [String],
   })
   queryTerms?: string[];
+
+  @IsArray()
+  @ArrayMaxSize(32)
+  @IsString({ each: true })
+  @IsOptional()
+  @Transform(({ value }) =>
+    value === undefined ? undefined : Array.isArray(value) ? value : [value],
+  )
+  @ApiProperty({
+    description: 'Canonical tag keys for translated search labels',
+    type: [String],
+    required: false,
+  })
+  tagAliases?: string[];
 
   @IsString()
   @IsOptional()

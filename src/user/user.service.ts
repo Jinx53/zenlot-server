@@ -1,4 +1,6 @@
+import { TagLibraryService } from '../tags/tag-library.service';
 import {
+  Optional,
   Injectable,
   Logger,
   NotFoundException,
@@ -57,6 +59,7 @@ export class UserService {
     private readonly analytics: AnalyticsService,
     private readonly socketSessions: SocketSessionRegistry,
     @InjectQueue('deletion') private deletionQueue: Queue,
+    @Optional() private readonly tagLibrary?: TagLibraryService,
   ) {}
 
   /**
@@ -709,6 +712,7 @@ export class UserService {
       return;
     }
 
+    await this.tagLibrary?.deleteAccount(id);
     await this.auditService.log({
       action: 'ACCOUNT_DELETED',
       resource: 'user',

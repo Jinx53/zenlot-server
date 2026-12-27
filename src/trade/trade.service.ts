@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   Injectable,
+  Optional,
   NotFoundException,
 } from '@nestjs/common';
 import { CreateTradeDto } from './dto/create-trade.dto';
@@ -21,6 +22,8 @@ import {
   TRADE_HAS_OWN_CONTENT,
   withTradeJournalCount,
 } from '../attachments/attachment-projections';
+import { TagLibraryService } from '../tags/tag-library.service';
+import { validatedTags } from '../tags/tag-values';
 import { assertTradeNoteHasNoTable } from '../journal/journal-tables.util';
 
 /**
@@ -53,11 +56,13 @@ export class TradeService {
     private readonly prisma: PrismaService,
     private readonly riskCalculation: RiskCalculationService,
     private readonly tradeLog: TradeLogService,
+    @Optional() private readonly tagLibrary?: TagLibraryService,
   ) {}
 
   async create(createTradeDto: CreateTradeDto) {
     const data = {
       ...createTradeDto,
+      tags: validatedTags(createTradeDto.tags ?? []),
       stopLoss: JSON.parse(
         JSON.stringify(createTradeDto.stopLoss),
       ) as Prisma.InputJsonValue,
@@ -69,6 +74,10 @@ export class TradeService {
       // here so a client cannot create an already-auto-closed trade.
       isAutoClosed: false,
     };
+    if (this.tagLibrary && data.tags.length)
+      return this.tagLibrary.mutate(createTradeDto.userId, data.tags, (tx) =>
+        tx.trade.create({ data }),
+      );
     return this.prisma.trade.create({ data });
   }
 
@@ -249,9 +258,29 @@ export class TradeService {
         { plainText: { contains: term, mode: 'insensitive' } },
         { execution: { contains: term, mode: 'insensitive' } },
         { status: { contains: term, mode: 'insensitive' } },
+        {
+          tags: {
+            hasSome: [
+              term,
+              term.toLowerCase(),
+              'emotion:custom:' + term,
+              'emotion:custom:' + term.toLowerCase(),
+            ],
+          },
+        },
       ]);
     }
 
+    if (dto.tagAliases?.length) {
+      where.OR = [...(where.OR ?? []), { tags: { hasSome: dto.tagAliases } }];
+    }
+    if (uniqueSearchTerms.length && dto.userId && this.tagLibrary) {
+      const matching = await this.tagLibrary.searchSpellings(
+        dto.userId,
+        uniqueSearchTerms,
+      );
+      if (matching.length) where.OR?.push({ tags: { hasSome: matching } });
+    }
     return (
       await this.prisma.trade.findMany({
         include: TRADE_JOURNAL_COUNT,
@@ -280,6 +309,7 @@ export class TradeService {
       userId,
       accountCurrency: _accountCurrency,
       isAutoClosed: _isAutoClosed,
+      tags: _legacyTags,
       ...updateData
     } = updateTradeDto;
     const { rr: _clientRr, ...updateDataWithoutRr } = updateData;

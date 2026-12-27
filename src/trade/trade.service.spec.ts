@@ -342,6 +342,7 @@ describe('TradeService', () => {
       expect(calculate).not.toHaveBeenCalled();
       expect(dataOf(update)).not.toHaveProperty('capitalExposure');
       expect(dataOf(update)).not.toHaveProperty('rr');
+      expect(dataOf(update)).not.toHaveProperty('tags');
     });
 
     it('does not recompute a legacy trade with no tracked exposure', async () => {
@@ -481,8 +482,8 @@ describe('TradeService', () => {
       } as unknown as UpdateTradeDto);
       expect(dataOf(update)).toMatchObject({
         plainText: 'Held to target',
-        tags: ['plan'],
       });
+      expect(dataOf(update)).not.toHaveProperty('tags');
     });
   });
 

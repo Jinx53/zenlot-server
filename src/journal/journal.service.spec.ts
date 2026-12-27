@@ -234,7 +234,12 @@ describe('JournalService', () => {
 
       expect(prisma.journal.findFirst).toHaveBeenCalledWith({
         where: { id: 'journal-1', userId: owner },
-        select: { tradeId: true, editorState: true, updatedAt: true },
+        select: {
+          tradeId: true,
+          editorState: true,
+          updatedAt: true,
+          tags: true,
+        },
       });
       // Every write lands on the note as read and moves its revision forward.
       expect(prisma.journal.update).toHaveBeenCalledWith({
@@ -359,26 +364,34 @@ describe('JournalService', () => {
     });
 
     it.each([{ tags: ['breakout', 'reviewed'] }, { tags: [] }])(
-      'updates only the owned trade tags to $tags when editing its note',
+      'ignores legacy $tags full-array changes while saving the owned trade note',
       async ({ tags }) => {
         prisma.journal.findFirst.mockResolvedValueOnce(null);
         prisma.trade.findFirst.mockResolvedValueOnce({
           symbol: 'EURUSD',
           tags: ['plan'],
         });
-        prisma.trade.update.mockResolvedValueOnce({ id: 'trade-1', tags });
+        prisma.trade.update.mockResolvedValueOnce({
+          id: 'trade-1',
+          tags: ['plan'],
+        });
 
         await expect(
           service.updateByUser('trade-1', owner, {
             tradeId: 'trade-1',
             tags,
+            plainText: 'Updated note',
           }),
-        ).resolves.toEqual({ id: 'trade-1', tradeId: 'trade-1', tags });
+        ).resolves.toEqual({
+          id: 'trade-1',
+          tradeId: 'trade-1',
+          tags: ['plan'],
+        });
 
         expect(prisma.trade.update).toHaveBeenCalledWith(
           expect.objectContaining({
             where: { id: 'trade-1', userId: owner, ...TRADE_HAS_OWN_CONTENT },
-            data: { tags },
+            data: { plainText: 'Updated note' },
           }),
         );
         expect(prisma.journal.update).not.toHaveBeenCalled();

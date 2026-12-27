@@ -1,11 +1,13 @@
 import {
   IsOptional,
+  ArrayMaxSize,
   IsISO8601,
   IsString,
   IsBoolean,
   IsArray,
   IsUUID,
 } from 'class-validator';
+import { Transform } from 'class-transformer';
 import { ApiProperty } from '@nestjs/swagger';
 
 export class SearchJournalDto {
@@ -24,6 +26,20 @@ export class SearchJournalDto {
     required: false,
   })
   query?: string;
+
+  @IsArray()
+  @ArrayMaxSize(32)
+  @IsString({ each: true })
+  @IsOptional()
+  @Transform(({ value }) =>
+    value === undefined ? undefined : Array.isArray(value) ? value : [value],
+  )
+  @ApiProperty({
+    description: 'Canonical tag keys corresponding to translated search labels',
+    required: false,
+    type: [String],
+  })
+  tagAliases?: string[];
 
   @IsString()
   @IsOptional()

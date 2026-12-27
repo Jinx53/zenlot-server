@@ -28,6 +28,7 @@ import { SentryModule, SentryGlobalFilter } from '@sentry/nestjs/setup';
 import { APP_FILTER } from '@nestjs/core';
 import { AdminModule } from './admin/admin.module';
 import { AttachmentsModule } from './attachments/attachments.module';
+import { TagsModule } from './tags/tags.module';
 import { CalendarModule } from './calendar/calendar.module';
 
 // Run every @Processor on the shared worker connection (see
@@ -106,6 +107,7 @@ function getEnvFilePath(): string[] {
     QuoteModule,
     AdminModule,
     CalendarModule,
+    TagsModule,
   ],
   controllers: [AppController],
   providers: [
