@@ -102,6 +102,29 @@ describe('Keep trade journal', () => {
     expect(kept.editorState).toContain('"format":1');
     expect(kept.editorState).toContain('Reflection text');
   });
+  it.each([
+    ['fr-CA', 'Réflexion'],
+    ['es_MX', 'Reflexión'],
+    ['hi-IN', 'समीक्षा'],
+    ['unknown', 'Reflection'],
+  ])(
+    'keeps the original note and reflection with %s localized heading',
+    (language, heading) => {
+      const kept = keptTradeNote(
+        {
+          ...base,
+          plainText: 'Entry',
+          reflectionPlainText: 'Review',
+          reflectedAt: new Date(),
+        },
+        language,
+      );
+      expect(kept.plainText).toBe('Entry\n\n' + heading + '\n\nReview');
+      expect(kept.editorState).toContain(heading);
+      expect(kept.editorState).toContain('Entry');
+      expect(kept.editorState).toContain('Review');
+    },
+  );
   it('does not delete content unparseable for safe keep', () => {
     expect(() =>
       keptTradeNote({

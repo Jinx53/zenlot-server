@@ -304,6 +304,47 @@ integration('SCRUM-88 actual PostgreSQL / Redis', () => {
       service.save(u, open.id, { ...request(), addTags: ['rule:followed'] }),
     ).rejects.toMatchObject({ status: 409 });
   });
+  it('does not retain empty no-op UUIDs but protects explicit redundant deltas from delayed replay', async () => {
+    const t = await makeTrade(u, 'closed', new Date(), null);
+    await Promise.all(
+      Array.from({ length: 10 }, () => service.save(u, t.id, request())),
+    );
+    await service.save(u, t.id, { ...request(), ...note(' ') });
+    expect(
+      await db.tradeReflectionReceipt.count({ where: { tradeId: t.id } }),
+    ).toBe(0);
+    expect(
+      (await db.trade.findUniqueOrThrow({ where: { id: t.id } })).reflectedAt,
+    ).toBeNull();
+    const original = await service.save(u, t.id, {
+      ...request(),
+      ...note('Review'),
+      addTags: ['emotion:calm'],
+    });
+    await service.save(u, t.id, {
+      ...request(),
+      ...note('Review', original.reflectedAt!.toISOString()),
+    });
+    expect(
+      await db.tradeReflectionReceipt.count({ where: { tradeId: t.id } }),
+    ).toBe(1);
+    const redundant = { ...request(), addTags: ['emotion:calm'] };
+    expect(await service.save(u, t.id, redundant)).toMatchObject({
+      changed: false,
+    });
+    expect(
+      await db.tradeReflectionReceipt.count({ where: { tradeId: t.id } }),
+    ).toBe(2);
+    await tags.updateTrade(u, t.id, [], ['emotion:calm']);
+    expect(await service.save(u, t.id, redundant)).toMatchObject({
+      changed: false,
+      replayed: true,
+      tags: ['legacy'],
+    });
+    expect(
+      (await db.trade.findUniqueOrThrow({ where: { id: t.id } })).tags,
+    ).toEqual(['legacy']);
+  });
   it('filters and counts exactly 20 days with stable ties, excludes future/open/missing close, recognizes older closed', async () => {
     const now = new Date('2026-12-27T00:00:00Z');
     const boundary = new Date(now.getTime() - 20 * 86400000);
@@ -382,6 +423,7 @@ integration('SCRUM-88 actual PostgreSQL / Redis', () => {
     await expect(
       db.$transaction((tx) => prepareTradeDeletion(tx, snapshot)),
     ).rejects.toMatchObject({ status: 409 });
+    await db.user.update({ where: { id: u }, data: { language: 'fr-CA' } });
     const kept = await db.$transaction(async (tx) => {
       const id = await prepareTradeDeletion(tx, snapshot, 'keep_note');
       await tx.trade.delete({ where: { id: t.id } });
@@ -389,7 +431,7 @@ integration('SCRUM-88 actual PostgreSQL / Redis', () => {
     });
     const saved = await db.journal.findUniqueOrThrow({ where: { id: kept } });
     expect(saved.plainText).toContain(
-      'Reflection\n\nUnique reflection searchable',
+      'Réflexion\n\nUnique reflection searchable',
     );
     expect(saved.tags).toEqual(['legacy', 'rule:followed']);
     expect(

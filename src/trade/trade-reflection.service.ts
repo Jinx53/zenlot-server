@@ -273,6 +273,13 @@ export class TradeReflectionService {
         !current.reflectedAt &&
         (add.length > 0 || remove.length > 0 || Boolean(note?.reflection));
       const changed = tagsChanged || noteChanged || firstIntent;
+      // Empty/unchanged note-only requests cannot mutate a trade on replay
+      // (the note revision still guards against intervening edits). Do not
+      // create durable receipt rows merely for arbitrary no-op UUIDs.
+      // An explicit tag delta, even a redundant one, must retain its receipt:
+      // otherwise a later History edit followed by retry could reapply it.
+      if (!changed && !add.length && !remove.length)
+        return response(current, false);
       const row = changed
         ? await tx.trade.update({
             where: { id, userId },
