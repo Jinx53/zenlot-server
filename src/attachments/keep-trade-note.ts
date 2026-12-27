@@ -1,6 +1,18 @@
 import { ConflictException } from '@nestjs/common';
 import type { Prisma, trade } from '../../prisma/generated/prisma/client';
 import { hasTradeOwnedNote } from './attachment-projections';
+import {
+  resolveSupportedLanguage,
+  SupportedLanguage,
+} from '../utils/locale.util';
+
+// Match the localized reflection section title used by the V3 client.
+const REFLECTION_HEADING: Record<SupportedLanguage, string> = {
+  en: 'Reflection',
+  fr: 'Réflexion',
+  es: 'Reflexión',
+  hi: 'समीक्षा',
+};
 
 type ContentNode = Record<string, unknown>;
 type SavedEditor = { root: ContentNode & { children: ContentNode[] } };
@@ -68,27 +80,24 @@ export function keptTradeNote(
     | 'reflectionPlainText'
     | 'reflectedAt'
   >,
+  language?: string | null,
 ) {
   if (!trade.reflection && !trade.reflectionPlainText && !trade.reflectedAt) {
     return { plainText: trade.plainText ?? '', editorState: trade.editorState };
   }
+  const heading = REFLECTION_HEADING[resolveSupportedLanguage(language)];
   const note = editor(trade.editorState, trade.plainText);
   const reflection = editor(trade.reflection, trade.reflectionPlainText);
   const children = [
     ...note.root.children,
     {
-      type: 'heading',
-      version: 1,
-      tag: 'h2',
-      children: [textNode('Reflection')],
-      direction: null,
-      format: '',
-      indent: 0,
+      ...paragraph(heading),
+      children: [{ ...textNode(heading), format: 1 }],
     },
     ...reflection.root.children,
   ];
   return {
-    plainText: [trade.plainText, 'Reflection', trade.reflectionPlainText]
+    plainText: [trade.plainText, heading, trade.reflectionPlainText]
       .filter(Boolean)
       .join('\n\n'),
     editorState: JSON.stringify({ ...note, root: { ...note.root, children } }),
@@ -134,12 +143,21 @@ export async function prepareTradeDeletion(
     trade._count.attachments ||
     trade.reflectionPlainText
   ) {
+    // The user lock acquired by the deletion transaction also stabilizes
+    // profile language. Only query it if actually adding a reflection section.
+    const owner =
+      trade.reflection || trade.reflectionPlainText || trade.reflectedAt
+        ? await tx.user.findUniqueOrThrow({
+            where: { id: trade.userId },
+            select: { language: true },
+          })
+        : null;
     const kept = await tx.journal.create({
       data: {
         userId: trade.userId,
         symbol: trade.symbol,
         tags: trade.tags,
-        ...keptTradeNote(trade),
+        ...keptTradeNote(trade, owner?.language),
       },
       select: { id: true },
     });

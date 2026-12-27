@@ -68,9 +68,11 @@ model trade {
   executionGrades     executionGrade[]
   tradeVerdicts       tradeVerdict[]
   setupPatternUsages  setupPatternUsage[]
+  reflectionReceipts  tradeReflectionReceipt[]
 
   @@index([userId])
   @@index([status, symbol])
+  @@index([userId, reflectedAt, closedAt, id])
 }
 
 model riskProfile {
@@ -766,4 +768,16 @@ model tagLibraryRevision {
   userId   String @id
   user     user   @relation(fields: [userId], references: [id], onDelete: Cascade)
   revision Int    @default(0)
+}
+
+/// Idempotency metadata only, never copies reflection content or tag values.
+model tradeReflectionReceipt {
+  tradeId   String
+  trade     trade    @relation(fields: [tradeId], references: [id], onDelete: Cascade)
+  requestId String
+  digest    String
+  changed   Boolean
+  createdAt DateTime @default(now())
+
+  @@id([tradeId, requestId])
 }
