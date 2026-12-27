@@ -15,4 +15,11 @@ export interface IJournal {
   updatedAt: Date;
   isPinned?: boolean;
   isArchived?: boolean;
+  isFavorite?: boolean;
+  trade?: {
+    id: string;
+    status: string;
+    execution: string;
+    pnl: number | null;
+  } | null;
 }

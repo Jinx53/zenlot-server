@@ -108,7 +108,13 @@ describe('JournalService', () => {
     });
     expect(prisma.journal.findFirst).toHaveBeenCalledWith({
       where: { id: 'journal-1', userId: createDto.userId },
-      include: { ...SAFE_AUTHOR_INCLUDE, ...READY_ATTACHMENT_COUNT },
+      include: {
+        ...SAFE_AUTHOR_INCLUDE,
+        ...READY_ATTACHMENT_COUNT,
+        trade: {
+          select: { id: true, status: true, execution: true, pnl: true },
+        },
+      },
     });
   });
 
@@ -144,7 +150,13 @@ describe('JournalService', () => {
 
       expect(prisma.journal.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
-          include: { ...SAFE_AUTHOR_INCLUDE, ...READY_ATTACHMENT_COUNT },
+          include: {
+            ...SAFE_AUTHOR_INCLUDE,
+            ...READY_ATTACHMENT_COUNT,
+            trade: {
+              select: { id: true, status: true, execution: true, pnl: true },
+            },
+          },
         }),
       );
       if (expectsTradeSearch) {

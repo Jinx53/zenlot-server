@@ -18,6 +18,7 @@ import { JournalService } from './journal.service';
 import { CreateJournalDto } from './dto/create-journal.dto';
 import { UpdateJournalDto } from './dto/update-journal.dto';
 import { SearchJournalDto } from './dto/search-journal.dto';
+import { FavoriteJournalDto } from './dto/favorite-journal.dto';
 import { IJournal } from './interfaces/journal.interface';
 import { AuthenticatedRequest } from '../user/interfaces/authenticated-request.interface';
 import {
@@ -101,6 +102,20 @@ export class JournalController {
     required: false,
     description: 'Archived status',
   })
+  @ApiQuery({
+    name: 'isFavorite',
+    required: false,
+    description: 'Favorite state',
+  })
+  @ApiQuery({ name: 'tradeStatus', required: false, enum: ['open', 'closed'] })
+  @ApiQuery({ name: 'outcome', required: false, enum: ['win', 'loss'] })
+  @ApiQuery({ name: 'direction', required: false, enum: ['buy', 'sell'] })
+  @ApiQuery({ name: 'sort', required: false, enum: ['newest', 'oldest'] })
+  @ApiQuery({
+    name: 'endExclusive',
+    required: false,
+    description: 'Exclusive end instant including UTC offset',
+  })
   @ApiResponse({
     status: 200,
     description: 'Journal entries fetched successfully.',
@@ -158,6 +173,22 @@ export class JournalController {
     @Request() req: AuthenticatedRequest,
   ) {
     return this.journalService.findOneByUser(id, req.user.id);
+  }
+
+  @Put(':id/favorite')
+  @ApiOperation({
+    summary: 'Set the favorite state of an owned journal or trade note',
+  })
+  setFavorite(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: FavoriteJournalDto,
+    @Request() req: AuthenticatedRequest,
+  ) {
+    return this.journalService.setFavoriteByUser(
+      id,
+      req.user.id,
+      dto.isFavorite,
+    );
   }
 
   @Put(':id')
