@@ -261,6 +261,9 @@ export class JournalService {
         symbol: trade.symbol,
         plainText: trade.plainText ?? undefined,
         editorState: trade.editorState ?? undefined,
+        reflection: trade.reflection,
+        reflectionPlainText: trade.reflectionPlainText,
+        reflectedAt: trade.reflectedAt,
         tags: trade.tags,
         attachmentCount: trade._count?.attachments ?? 0,
         createdAt: trade.createdAt,
@@ -400,6 +403,12 @@ export class JournalService {
         ...(query
           ? [
               { plainText: { contains: query, mode: 'insensitive' as const } },
+              {
+                reflectionPlainText: {
+                  contains: query,
+                  mode: 'insensitive' as const,
+                },
+              },
               { symbol: { contains: query, mode: 'insensitive' as const } },
             ]
           : []),
@@ -460,6 +469,9 @@ export class JournalService {
         symbol: trade.symbol,
         plainText: trade.plainText ?? undefined,
         editorState: trade.editorState ?? undefined,
+        reflection: trade.reflection,
+        reflectionPlainText: trade.reflectionPlainText,
+        reflectedAt: trade.reflectedAt,
         tags: trade.tags,
         attachmentCount: trade._count?.attachments ?? 0,
         createdAt: trade.createdAt,

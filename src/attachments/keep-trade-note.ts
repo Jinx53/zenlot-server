@@ -77,13 +77,8 @@ export function keptTradeNote(
   const children = [
     ...note.root.children,
     {
-      type: 'heading',
-      version: 1,
-      tag: 'h2',
-      children: [textNode('Reflection')],
-      direction: null,
-      format: '',
-      indent: 0,
+      ...paragraph('Reflection'),
+      children: [{ ...textNode('Reflection'), format: 1 }],
     },
     ...reflection.root.children,
   ];

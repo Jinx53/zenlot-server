@@ -97,7 +97,9 @@ describe('Keep trade journal', () => {
       reflectedAt: new Date(),
     });
     expect(kept.plainText).toBe('Entry note\n\nReflection\n\nReflection text');
-    expect(kept.editorState).toContain('"tag":"h2"');
+    expect(kept.editorState).toContain('"type":"paragraph"');
+    expect(kept.editorState).not.toContain('"type":"heading"');
+    expect(kept.editorState).toContain('"format":1');
     expect(kept.editorState).toContain('Reflection text');
   });
   it('does not delete content unparseable for safe keep', () => {

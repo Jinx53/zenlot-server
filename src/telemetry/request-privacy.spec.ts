@@ -247,6 +247,7 @@ describe('structured tag telemetry', () => {
     '/journal',
     '/journal/synthetic',
     '/trade/synthetic/tags',
+    '/trade/synthetic/reflection',
     '/trade/synthetic',
     '/risk/trades',
   ])('never captures a body with private journal tags on %s', (url) => {

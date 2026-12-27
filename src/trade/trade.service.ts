@@ -256,6 +256,7 @@ export class TradeService {
       where.OR = uniqueSearchTerms.flatMap((term) => [
         { symbol: { contains: term, mode: 'insensitive' } },
         { plainText: { contains: term, mode: 'insensitive' } },
+        { reflectionPlainText: { contains: term, mode: 'insensitive' } },
         { execution: { contains: term, mode: 'insensitive' } },
         { status: { contains: term, mode: 'insensitive' } },
         {
@@ -412,7 +413,9 @@ export class TradeService {
     return this.update(
       id,
       updateTradeDto,
-      riskPatch ?? undefined,
+      existing.status === 'open' && ['close', 'closed'].includes(finalStatus)
+        ? { ...(riskPatch ?? {}), closedAt: new Date() }
+        : (riskPatch ?? undefined),
       preservePlannedRr,
     );
   }

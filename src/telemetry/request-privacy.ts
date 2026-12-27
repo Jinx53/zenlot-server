@@ -132,7 +132,7 @@ export function isPrivateAttachmentStorageUrl(url: string): boolean {
 export function isJournalTagWriteUrl(url: string): boolean {
   try {
     const path = decodeURIComponent(new URL(url, 'http://localhost').pathname);
-    return /^\/(?:journal(?:\/[^/]+)?|trade(?:\/[^/]+(?:\/tags)?)?|risk\/trades)\/?$/.test(
+    return /^\/(?:journal(?:\/[^/]+)?|trade(?:\/[^/]+(?:\/(?:tags|reflection))?)?|risk\/trades)\/?$/.test(
       path,
     );
   } catch {

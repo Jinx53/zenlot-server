@@ -4,6 +4,9 @@ export interface IJournal {
   symbol: string;
   plainText?: string;
   editorState?: string;
+  reflection?: string | null;
+  reflectionPlainText?: string | null;
+  reflectedAt?: Date | null;
   author?: object;
   tradeId?: string;
   tags: string[];

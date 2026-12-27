@@ -543,15 +543,26 @@ describe('TradeService', () => {
       expect(data).not.toHaveProperty('accountCurrency');
     });
 
-    it('does NOT settle a neutral close (by design)', async () => {
-      await service.updateForUser('t1', 'u1', {
-        id: 't1',
-        status: 'closed',
-        closedPrice: 1.105,
-      } as unknown as UpdateTradeDto);
-      expect(settleManualClose).not.toHaveBeenCalled();
-      expect(update).toHaveBeenCalledTimes(1);
-    });
+    it.each(['close', 'closed'])(
+      'records a server timestamp, but does NOT settle a neutral %s (by design)',
+      async (status) => {
+        const before = Date.now();
+        await service.updateForUser('t1', 'u1', {
+          id: 't1',
+          status,
+          closedAt: new Date('2020-01-01'),
+          closedPrice: 1.105,
+        } as unknown as UpdateTradeDto);
+        expect(settleManualClose).not.toHaveBeenCalled();
+        expect(update).toHaveBeenCalledTimes(1);
+        expect(
+          (dataOf(update).closedAt as Date).getTime(),
+        ).toBeGreaterThanOrEqual(before);
+        expect((dataOf(update).closedAt as Date).getTime()).toBeLessThanOrEqual(
+          Date.now(),
+        );
+      },
+    );
 
     it('does NOT settle when the trade was already closed', async () => {
       findFirst.mockResolvedValue({
