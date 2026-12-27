@@ -69,16 +69,18 @@ export class SearchJournalDto {
   })
   tags?: string[];
 
-  @IsISO8601()
-  @IsOptional()
+  @Transform(rawQuery, { toClassOnly: true })
+  @ValidateIf((_, value) => value !== undefined)
+  @IsISO8601({ strict: true })
   @ApiProperty({
     description: 'Start date for date range filter',
     required: false,
   })
   start?: string;
 
-  @IsISO8601()
-  @IsOptional()
+  @Transform(rawQuery, { toClassOnly: true })
+  @ValidateIf((_, value) => value !== undefined)
+  @IsISO8601({ strict: true })
   @ApiProperty({
     description: 'End date for date range filter',
     required: false,

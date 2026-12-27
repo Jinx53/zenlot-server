@@ -291,6 +291,28 @@ integration('Journal filters and favorites (HTTP / PostgreSQL)', () => {
     });
   });
 
+  it('preserves concurrent revision-checked journal content edits and explicit favorite writes', async () => {
+    const entry = await makeJournal(owner, new Date());
+    const [favorite] = await Promise.all([
+      service.setFavoriteByUser(entry.id, owner, true),
+      service.updateByUser(entry.id, owner, {
+        plainText: 'concurrent content edit',
+        baseUpdatedAt: entry.updatedAt.toISOString(),
+      }),
+    ]);
+    expect(favorite).toEqual({ id: entry.id, isFavorite: true });
+    const saved = await db.journal.findUniqueOrThrow({
+      where: { id: entry.id },
+    });
+    expect(saved).toMatchObject({
+      isFavorite: true,
+      plainText: 'concurrent content edit',
+    });
+    expect(saved.updatedAt.getTime()).toBeGreaterThan(
+      entry.updatedAt.getTime(),
+    );
+  });
+
   it('enforces HTTP auth, ownership, strict favorite boolean, query enum and exclusive day invariants under the real global ValidationPipe', async () => {
     const entry = await makeJournal(owner, new Date());
     const otherEntry = await makeJournal(other, new Date());
@@ -375,6 +397,11 @@ integration('Journal filters and favorites (HTTP / PostgreSQL)', () => {
         'direction=short',
         'sort=desc',
         'endExclusive=2026-12-11',
+        'start=2026-W52',
+        'end=2026-W52',
+        'start=2026-02-31',
+        'end=2026-02-31',
+        'start=2026-12-10&start=2026-12-11',
         'end=2026-12-10&endExclusive=2026-12-11T05%3A00%3A00Z',
         'start=2026-12-12&endExclusive=2026-12-11T05%3A00%3A00Z',
       ])

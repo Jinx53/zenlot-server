@@ -416,28 +416,37 @@ export class JournalService {
     if (searchDto.end && searchDto.endExclusive) {
       throw new BadRequestException('Use either end or endExclusive, not both');
     }
+    const start = searchDto.start ? new Date(searchDto.start) : undefined;
+    const end = searchDto.end
+      ? parseInclusiveDateRangeEnd(searchDto.end)
+      : undefined;
+    const endExclusive = searchDto.endExclusive
+      ? new Date(searchDto.endExclusive)
+      : undefined;
     if (
-      searchDto.start &&
-      searchDto.endExclusive &&
-      new Date(searchDto.start) >= new Date(searchDto.endExclusive)
+      [start, end, endExclusive].some(
+        (date) => date !== undefined && !Number.isFinite(date.getTime()),
+      )
     ) {
+      throw new BadRequestException('Invalid date range');
+    }
+    if (start && endExclusive && start >= endExclusive) {
       throw new BadRequestException('Start must be before endExclusive');
     }
     if (searchDto.start || searchDto.end || searchDto.endExclusive) {
       where.createdAt = {};
       tradeWhere.createdAt = {};
-      if (searchDto.start) {
-        where.createdAt.gte = new Date(searchDto.start);
-        tradeWhere.createdAt.gte = new Date(searchDto.start);
+      if (start) {
+        where.createdAt.gte = start;
+        tradeWhere.createdAt.gte = start;
       }
-      if (searchDto.end) {
-        const endDate = parseInclusiveDateRangeEnd(searchDto.end);
-        where.createdAt.lte = endDate;
-        tradeWhere.createdAt.lte = endDate;
+      if (end) {
+        where.createdAt.lte = end;
+        tradeWhere.createdAt.lte = end;
       }
-      if (searchDto.endExclusive) {
-        where.createdAt.lt = new Date(searchDto.endExclusive);
-        tradeWhere.createdAt.lt = new Date(searchDto.endExclusive);
+      if (endExclusive) {
+        where.createdAt.lt = endExclusive;
+        tradeWhere.createdAt.lt = endExclusive;
       }
     }
 
