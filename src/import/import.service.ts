@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Prisma, importReceipt } from '../../prisma/generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { isValidClockRule } from './domain/clock';
-import type { Decision } from './domain/reconcile';
+import { MATCH_CURRENCY_DIFFERS, type Decision } from './domain/reconcile';
 import {
   classifyRows,
   countItems,
@@ -538,7 +538,9 @@ export class ImportService {
             const partial = item.reasonCode === 'partial_close';
             if (
               !allowed.includes(d.decision) ||
-              (item.disposition === 'held' && !partial)
+              (item.disposition === 'held' && !partial) ||
+              (d.decision === 'link' &&
+                item.reasonCode === MATCH_CURRENCY_DIFFERS)
             ) {
               throw new ImportError(
                 HttpStatus.UNPROCESSABLE_ENTITY,
@@ -597,11 +599,20 @@ export class ImportService {
           // A link approval names one manual trade: if the candidate changed
           // (new clock rule, trade deleted), the new target needs approval.
           const linkTargetChanged =
-            decision === 'link' && c.candidateTradeId !== item.candidateTradeId;
+            decision === 'link' &&
+            (c.candidateTradeId !== item.candidateTradeId ||
+              c.reasonCode === MATCH_CURRENCY_DIFFERS);
+          // An approved partial close that now resembles a manual trade keeps
+          // its approval while the trader decides the match.
+          const partialApproval =
+            decision === 'import' &&
+            n.holdReason === 'partial_close' &&
+            c.disposition === 'possible_match';
           const kept =
             decision &&
             !linkTargetChanged &&
-            (ALLOWED_DECISIONS[c.disposition]?.includes(decision) ?? false)
+            (partialApproval ||
+              (ALLOWED_DECISIONS[c.disposition]?.includes(decision) ?? false))
               ? decision
               : null;
           await tx.importItem.update({

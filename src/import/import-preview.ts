@@ -119,6 +119,7 @@ export async function loadReconcileContext(
           entry: true,
           closedPrice: true,
           status: true,
+          accountCurrency: true,
           createdAt: true,
           updatedAt: true,
         },
@@ -153,6 +154,8 @@ export function classifyRows(
 
 export const parseClockRule = (value: unknown): ClockRule | null =>
   isValidClockRule(value) ? value : null;
+
+const MATCH_DECISIONS = new Set(['link', 'keep_both', 'skip']);
 
 export function countItems(
   items: { disposition: string; decision: string | null }[],
@@ -190,7 +193,9 @@ export function countItems(
         break;
       case 'possible_match':
         counts.possibleMatch++;
-        if (!item.decision) counts.awaitingDecision++;
+        // An approved partial close still waits for its match decision.
+        if (!MATCH_DECISIONS.has(item.decision ?? ''))
+          counts.awaitingDecision++;
         break;
       case 'held':
         counts.held++;

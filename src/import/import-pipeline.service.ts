@@ -552,7 +552,8 @@ export class ImportPipelineService {
       });
       if (
         !target ||
-        target.updatedAt.getTime() !== item.expectedTradeRevision?.getTime()
+        target.updatedAt.getTime() !== item.expectedTradeRevision?.getTime() ||
+        target.accountCurrency.toUpperCase() !== n.currency.toUpperCase()
       ) {
         await tx.importItem.update({
           where: { id: item.id },

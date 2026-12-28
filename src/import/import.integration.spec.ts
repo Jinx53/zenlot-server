@@ -558,6 +558,120 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
     ).toMatchObject({ status: 'PARSING', storageKey: before.storageKey });
   });
 
+  const closedRow = (ticket: string, title = '') =>
+    `<tr><td title="${title}">${ticket}</td>${[
+      '2024.03.10 01:30:00',
+      'buy',
+      '0.10',
+      'eurusd',
+      '1.10000',
+      '1.09500',
+      '0.00000',
+      '2024.03.11 09:00:00',
+      '1.10500',
+      '0.00',
+      '0.00',
+      '0.00',
+      '50.00',
+    ]
+      .map((c) => `<td>${c}</td>`)
+      .join('')}</tr>`;
+  const manualTrade = (userId: string, accountCurrency: string) =>
+    db.trade.create({
+      data: {
+        userId,
+        symbol: 'EURUSD',
+        entry: 1.1,
+        lot: 0.1,
+        pips: 0.0001,
+        execution: 'buy',
+        accountCurrency,
+        exchangeRate: 1,
+        rr: 1,
+        risk: 50,
+        reward: 50,
+        tags: [],
+        stopLoss: { value: 1.095, pips: 50 },
+        takeProfit: { value: 1.105, pips: 50 },
+        status: 'closed_in_profit',
+        closedPrice: 1.105,
+        closedAt: new Date('2024-03-11T09:00:00Z'),
+        pnl: 50,
+        createdAt: new Date('2024-03-10T01:30:00Z'),
+      },
+    });
+  const reviewed = async (userId: string, html: string) => {
+    const p = await parsed(userId, html);
+    return imports.review(userId, p.receiptId, {
+      expectedVersion: p.version,
+      clockRule: { kind: 'fixed', offsetMinutes: 0 },
+      confirmClock: true,
+      confirmAccount: true,
+    });
+  };
+
+  it('lets an approved partial close that resembles a manual trade be linked', async () => {
+    const userId = await newUser();
+    await manualTrade(userId, 'USD');
+    const { html } = buildMt4Statement({
+      closedTrades: 2,
+      extraClosedRows: [closedRow('990', 'to #991')],
+    });
+    const first = await reviewed(userId, html);
+    const held = await imports.listItems(userId, first.receiptId, {
+      disposition: 'held',
+    });
+    const partial = held.items.find((i) => i.reasonCode === 'partial_close')!;
+    const approved = await imports.review(userId, first.receiptId, {
+      expectedVersion: first.version,
+      decisions: [{ itemId: partial.id, decision: 'import' }],
+    });
+    expect(approved.counts).toMatchObject({
+      possibleMatch: 1,
+      awaitingDecision: 1,
+    });
+    // Another review keeps the approval instead of holding the row again.
+    const again = await imports.review(userId, first.receiptId, {
+      expectedVersion: approved.version,
+      confirmAccount: true,
+    });
+    expect(again.counts).toMatchObject({ possibleMatch: 1, held: 0 });
+    const linked = await imports.review(userId, first.receiptId, {
+      expectedVersion: again.version,
+      decisions: [{ itemId: partial.id, decision: 'link' }],
+    });
+    expect(linked.counts).toMatchObject({
+      possibleMatch: 1,
+      awaitingDecision: 0,
+      held: 0,
+    });
+  });
+
+  it('never links a match logged in another currency', async () => {
+    const userId = await newUser();
+    await manualTrade(userId, 'EUR');
+    const { html } = buildMt4Statement({
+      closedTrades: 2,
+      extraClosedRows: [closedRow('992')],
+    });
+    const r = await reviewed(userId, html);
+    const matches = await imports.listItems(userId, r.receiptId, {
+      disposition: 'possible_match',
+    });
+    expect(matches.items[0].reasonCode).toBe('match_currency_differs');
+    await expect(
+      imports.review(userId, r.receiptId, {
+        expectedVersion: r.version,
+        decisions: [{ itemId: matches.items[0].id, decision: 'link' }],
+      }),
+    ).rejects.toMatchObject({ response: { code: 'decision_not_allowed' } });
+    const kept = await imports.review(userId, r.receiptId, {
+      expectedVersion: r.version,
+      decisions: [{ itemId: matches.items[0].id, decision: 'keep_both' }],
+    });
+    expect(kept.counts).toMatchObject({ awaitingDecision: 0 });
+  });
+
   it('resolves a skipped previously removed execution on commit', async () => {
     const userId = await newUser();
     const { html } = buildMt4Statement({ closedTrades: 3 });

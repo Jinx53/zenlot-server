@@ -16,6 +16,9 @@ export type Disposition =
 
 export type Decision = 'import' | 'link' | 'keep_both' | 'skip';
 
+/** A possible match logged in another currency: keep or skip, never link. */
+export const MATCH_CURRENCY_DIFFERS = 'match_currency_differs';
+
 export interface ManualTradeLite {
   id: string;
   symbol: string;
@@ -24,6 +27,7 @@ export interface ManualTradeLite {
   entry: number;
   closedPrice: number | null;
   status: string;
+  accountCurrency: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -89,8 +93,9 @@ export function classifyTrade(
     candidateTradeId: null,
     expectedTradeRevision: null,
   });
-  if (n.holdReason === 'partial_close' && decision === 'import') {
-    // The trader confirmed this partial close is its own complete execution.
+  if (n.holdReason === 'partial_close' && decision !== null) {
+    // The trader confirmed this partial close is its own complete execution
+    // ('import'), or did so and then decided its match (link, keep, skip).
   } else if (n.holdReason) {
     return plain('held', n.holdReason);
   }
@@ -124,9 +129,15 @@ export function classifyTrade(
     ctx.manualTrades.filter((t) => t.status !== 'open'),
   );
   if (closed) {
+    // A trade logged in another currency can be kept or skipped, never
+    // linked: its P/L would be stored in the wrong currency.
+    const sameCurrency =
+      closed.accountCurrency.toUpperCase() === n.currency.toUpperCase();
     return {
       disposition: 'possible_match',
-      reasonCode: 'resembles_manual_trade',
+      reasonCode: sameCurrency
+        ? 'resembles_manual_trade'
+        : MATCH_CURRENCY_DIFFERS,
       candidateTradeId: closed.id,
       expectedTradeRevision: closed.updatedAt,
     };
