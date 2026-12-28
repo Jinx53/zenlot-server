@@ -817,7 +817,8 @@ export class TradeLogService {
         await tx.importItem.updateMany({
           where: {
             tradeId: deleted.id,
-            disposition: { in: ['created', 'linked'] },
+            // A trade Undo left in place (undo_conflict) is still the import's.
+            disposition: { in: ['created', 'linked', 'undo_conflict'] },
           },
           data: { disposition: 'removed_by_user' },
         });

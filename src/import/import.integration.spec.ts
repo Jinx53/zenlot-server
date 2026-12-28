@@ -484,6 +484,12 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
     });
     const again = await undo.undo(userId, first.receiptId, current.version);
     expect(again).toMatchObject({ status: 'PARTIALLY_UNDONE', conflicts: 1 });
+
+    // Deleting the trade Undo kept is still remembered as a deliberate removal.
+    await tradeLog.deleteTrade(userId, target.tradeId!);
+    expect(
+      await db.importItem.findUniqueOrThrow({ where: { id: target.id } }),
+    ).toMatchObject({ disposition: 'removed_by_user' });
   });
 
   it('keeps a receipt cancelled while its file was still uploading', async () => {
