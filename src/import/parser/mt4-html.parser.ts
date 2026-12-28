@@ -80,6 +80,12 @@ export interface Mt4ParseResult {
     reportedClosedTradePl: string | null;
     /** Exact sum of every closed-trade row's profit (held rows included). */
     closedTradeProfit: string;
+    /**
+     * Commission, taxes and swap column of the same rows, so the report's
+     * total can be checked against the net result. Null when a counted row's
+     * charges were unreadable.
+     */
+    closedTradeCharges: string | null;
     commission: string;
     taxes: string;
     swapColumn: string;
@@ -264,6 +270,7 @@ export function parseMt4Statement(
     totals: {
       reportedClosedTradePl: null,
       closedTradeProfit: '0',
+      closedTradeCharges: '0',
       commission: '0',
       taxes: '0',
       swapColumn: '0',
@@ -382,12 +389,25 @@ export function parseMt4Statement(
       nums;
     const hold = (reasonCode: string) =>
       result.held.push({ rowNumber: row.rowNumber, ticket, reasonCode });
+    const addCharges = (sign: 1 | -1) => {
+      const current = result.totals.closedTradeCharges;
+      if (current === null) return;
+      if (commission === null || taxes === null || swapCol === null) {
+        result.totals.closedTradeCharges = null;
+        return;
+      }
+      const charges = toDecimal(commission).plus(taxes).plus(swapCol);
+      result.totals.closedTradeCharges = toDecimal(current)
+        .plus(sign === 1 ? charges : charges.negated())
+        .toFixed();
+    };
     if (nums.some((n) => n === null)) {
       if (profit !== null) {
         result.totals.closedTradeProfit = sumDecimals([
           result.totals.closedTradeProfit,
           profit,
         ]);
+        addCharges(1);
       }
       hold('invalid_number');
       continue;
@@ -396,6 +416,7 @@ export function parseMt4Statement(
       result.totals.closedTradeProfit,
       profit!,
     ]);
+    addCharges(1);
     if (!TIME_RE.test(openTime) || !TIME_RE.test(closeTime)) {
       hold('invalid_time');
       continue;
@@ -440,6 +461,7 @@ export function parseMt4Statement(
         )
           .minus(profit!)
           .toFixed();
+        addCharges(-1);
       } else {
         conflicted.add(ticket);
         hold('conflicting_ticket');
@@ -508,4 +530,22 @@ function sameEconomics(a: Mt4ClosedTrade, b: Mt4ClosedTrade): boolean {
     'profit',
   ];
   return keys.every((k) => a[k] === b[k]);
+}
+
+/**
+ * MT4's summary "Closed Trade P/L" is the net result on most servers (profit
+ * plus commission, taxes and swap) and the plain profit on others, so the
+ * report reconciles when it matches either, exactly.
+ */
+export function reportReconciles(totals: Mt4ParseResult['totals']): boolean {
+  const reported = totals.reportedClosedTradePl;
+  if (reported === null) return false;
+  const value = toDecimal(reported);
+  if (value.eq(totals.closedTradeProfit)) return true;
+  return (
+    totals.closedTradeCharges !== null &&
+    value.eq(
+      toDecimal(totals.closedTradeProfit).plus(totals.closedTradeCharges),
+    )
+  );
 }

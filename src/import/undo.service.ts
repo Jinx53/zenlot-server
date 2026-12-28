@@ -275,6 +275,11 @@ export class ImportUndoService {
           scannedRows?: number;
           ignored?: Record<string, number>;
         };
+        // Conflicts left by an earlier attempt still keep the import in place,
+        // so the status counts every outstanding one, not just this run's.
+        conflicts = items.filter(
+          (i) => i.disposition === 'undo_conflict',
+        ).length;
         await tx.importReceipt.update({
           where: { id: receiptId },
           data: {

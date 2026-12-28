@@ -476,5 +476,68 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
       await db.trade.findUniqueOrThrow({ where: { id: target.tradeId! } }),
     ).toMatchObject({ plainText: 'saved while undoing' });
     planSpy.mockRestore();
+
+    // Repeating Undo keeps reporting the conflict still in place.
+    const current = await db.importReceipt.findUniqueOrThrow({
+      where: { id: first.receiptId },
+    });
+    const again = await undo.undo(userId, first.receiptId, current.version);
+    expect(again).toMatchObject({ status: 'PARTIALLY_UNDONE', conflicts: 1 });
+  });
+
+  it('keeps a receipt cancelled while its file was still uploading', async () => {
+    const userId = await newUser();
+    const key = randomUUID();
+    const before = jobs.length;
+    const session = await imports.createSession(userId, {
+      surface: 'app',
+      idempotencyKey: key,
+      read: async () => {
+        const pending = await db.importReceipt.findFirstOrThrow({
+          where: { userId, idempotencyKey: key },
+        });
+        await imports.cancel(userId, pending.id);
+        return { bytes: Buffer.from('<html></html>'), truncated: false };
+      },
+    });
+    expect(session.status).toBe('CANCELLED');
+    expect(jobs.length).toBe(before);
+  });
+
+  it('resolves a skipped previously removed execution on commit', async () => {
+    const userId = await newUser();
+    const { html } = buildMt4Statement({ closedTrades: 3 });
+    const importAll = async () => {
+      const p = await parsed(userId, html);
+      return imports.review(userId, p.receiptId, {
+        expectedVersion: p.version,
+        clockRule: { kind: 'fixed', offsetMinutes: 0 },
+        confirmClock: true,
+        confirmAccount: true,
+      });
+    };
+    const first = await importAll();
+    await imports.confirm(userId, first.receiptId, first.version);
+    await pipeline.commit(first.receiptId);
+    const victim = await db.trade.findFirstOrThrow({
+      where: { userId, source: 'file_import' },
+    });
+    await tradeLog.deleteTrade(userId, victim.id);
+
+    const second = await importAll();
+    const removed = await imports.listItems(userId, second.receiptId, {
+      disposition: 'previously_removed',
+    });
+    const skipped = await imports.review(userId, second.receiptId, {
+      expectedVersion: second.version,
+      decisions: [{ itemId: removed.items[0].id, decision: 'skip' }],
+    });
+    await imports.confirm(userId, second.receiptId, skipped.version);
+    await pipeline.commit(second.receiptId);
+    const receipt = await db.importReceipt.findUniqueOrThrow({
+      where: { id: second.receiptId },
+    });
+    expect(receipt.status).toBe('COMPLETED');
+    expect(receipt.counts).toMatchObject({ skipped: 1, previouslyRemoved: 0 });
   });
 });

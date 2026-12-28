@@ -18,7 +18,11 @@ import {
 } from './import-preview';
 import type { ImportConfig } from './import.config';
 import { IMPORTED_SOURCE, RECEIPT_STATUS as S } from './import.constants';
-import { MT4_PARSER_VERSION, Mt4ParseResult } from './parser/mt4-html.parser';
+import {
+  MT4_PARSER_VERSION,
+  Mt4ParseResult,
+  reportReconciles,
+} from './parser/mt4-html.parser';
 import { runParser } from './parser/parse-runner';
 import { ImportStorage } from './storage/import-storage';
 
@@ -214,9 +218,7 @@ export class ImportPipelineService {
     if (link && link.accountKeyHmac !== hmac) blockers.push('account_mismatch');
     if (link && link.currency.toUpperCase() !== header.currency)
       blockers.push('link_currency_mismatch');
-    const reconciles =
-      result.totals.reportedClosedTradePl !== null &&
-      result.totals.reportedClosedTradePl === result.totals.closedTradeProfit;
+    const reconciles = reportReconciles(result.totals);
     if (!reconciles) blockers.push('report_totals_mismatch');
     if (user.accountCurrency.toUpperCase() !== header.currency)
       warnings.push('currency_differs_from_profile');
@@ -378,6 +380,8 @@ export class ImportPipelineService {
             disposition: 'possible_match',
             decision: { in: ['link', 'keep_both', 'skip'] },
           },
+          // A skipped previously removed row is resolved, not left for review.
+          { disposition: 'previously_removed', decision: 'skip' },
         ],
       },
       orderBy: { ordinal: 'asc' },
@@ -569,14 +573,32 @@ export class ImportPipelineService {
       };
       // Keeps the journal, tags, plan and settlement evidence; only the broker
       // result and identity change. settledPnl is never touched (PRD §8.2).
-      const updated = await tx.trade.update({
-        where: { id: target.id },
+      // Lands only on the revision checked above: a manual edit saved in
+      // between makes the row a conflict instead of being overwritten.
+      const written = await tx.trade.updateMany({
+        where: {
+          id: target.id,
+          userId,
+          source: 'manual',
+          brokerExecutionKey: null,
+          updatedAt: target.updatedAt,
+        },
         data: {
           ...broker,
           pnl: applied.pnl,
           closedPrice: applied.closedPrice,
           closedAt: new Date(applied.closedAt),
         },
+      });
+      if (written.count !== 1) {
+        await tx.importItem.update({
+          where: { id: item.id },
+          data: { disposition: 'conflict', reasonCode: 'candidate_changed' },
+        });
+        return;
+      }
+      const updated = await tx.trade.findUniqueOrThrow({
+        where: { id: target.id },
       });
       await tx.importItem.update({
         where: { id: item.id },

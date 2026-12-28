@@ -1,6 +1,10 @@
 import { buildMt4Statement } from '../../../test/fixtures/import/mt4-statement.fixture';
 import { decodeStatement, sniffUnsupportedSignature } from './decode';
-import { Mt4ParseError, parseMt4Statement } from './mt4-html.parser';
+import {
+  Mt4ParseError,
+  parseMt4Statement,
+  reportReconciles,
+} from './mt4-html.parser';
 import { parseReportDecimal } from './numbers';
 
 describe('parseMt4Statement (native MT4 report)', () => {
@@ -163,6 +167,23 @@ describe('parseMt4Statement edge cases', () => {
     ]);
   });
 
+  it('adds up the commission, taxes and swap of the counted rows', () => {
+    const base = parseMt4Statement(buildMt4Statement({ closedTrades: 3 }).html);
+    const r = parseMt4Statement(
+      buildMt4Statement({
+        closedTrades: 3,
+        extraClosedRows: [
+          closed('970', { comm: '-7.00', tax: '-0.50', swap: '-1.25' }),
+          closed('971', { comm: '-3.00', entry: 'abc' }),
+        ],
+      }).html,
+    );
+    expect(Number(r.totals.closedTradeCharges)).toBeCloseTo(
+      Number(base.totals.closedTradeCharges) - 11.75,
+      8,
+    );
+  });
+
   it('flags partial closes from the order comment', () => {
     const { html } = buildMt4Statement({
       closedTrades: 1,
@@ -258,5 +279,47 @@ describe('parseReportDecimal', () => {
     ['', null],
   ])('%s → %s', (raw, out) => {
     expect(parseReportDecimal(raw)).toBe(out);
+  });
+});
+
+describe('reportReconciles', () => {
+  const totals = (over: Partial<Parameters<typeof reportReconciles>[0]>) => ({
+    reportedClosedTradePl: '100.00',
+    closedTradeProfit: '100',
+    closedTradeCharges: '0',
+    commission: '0',
+    taxes: '0',
+    swapColumn: '0',
+    attributedSwaps: '0',
+    unresolvedSwaps: '0',
+    ...over,
+  });
+
+  it('accepts a report whose total is the plain profit', () => {
+    expect(reportReconciles(totals({ closedTradeCharges: '-7.5' }))).toBe(true);
+  });
+
+  it('accepts a report whose total includes commission, taxes and swap', () => {
+    expect(
+      reportReconciles(
+        totals({ reportedClosedTradePl: '92.50', closedTradeCharges: '-7.5' }),
+      ),
+    ).toBe(true);
+  });
+
+  it('refuses a total that matches neither, or charges it could not read', () => {
+    expect(
+      reportReconciles(
+        totals({ reportedClosedTradePl: '92.49', closedTradeCharges: '-7.5' }),
+      ),
+    ).toBe(false);
+    expect(
+      reportReconciles(
+        totals({ reportedClosedTradePl: '92.50', closedTradeCharges: null }),
+      ),
+    ).toBe(false);
+    expect(reportReconciles(totals({ reportedClosedTradePl: null }))).toBe(
+      false,
+    );
   });
 });

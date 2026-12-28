@@ -228,8 +228,10 @@ export class ImportService {
         'import_storage_unavailable',
       );
     }
-    const queuedReceipt = await this.prisma.importReceipt.update({
-      where: { id: receipt.id },
+    // Only an upload still in progress moves on: a receipt cancelled or
+    // expired while the file was read or stored stays as it is.
+    const moved = await this.prisma.importReceipt.updateMany({
+      where: { id: receipt.id, status: S.uploading },
       data: {
         status: S.queued,
         storageKey,
@@ -239,6 +241,17 @@ export class ImportService {
         version: { increment: 1 },
       },
     });
+    const queuedReceipt = await this.prisma.importReceipt.findUniqueOrThrow({
+      where: { id: receipt.id },
+    });
+    if (moved.count !== 1) {
+      await this.storage.delete(storageKey).catch((error: unknown) => {
+        this.logger.warn(
+          `Could not delete an upload for a stopped receipt: ${String(error)}`,
+        );
+      });
+      return this.view(queuedReceipt);
+    }
     await this.enqueue(IMPORT_PARSE_JOB, queuedReceipt.id);
     return this.view(queuedReceipt);
   }
