@@ -647,6 +647,72 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
     });
   });
 
+  it('lets an approved re-import that resembles a manual trade be linked', async () => {
+    const userId = await newUser();
+    const { html } = buildMt4Statement({ closedTrades: 3 });
+    const first = await reviewed(userId, html);
+    await imports.confirm(userId, first.receiptId, first.version);
+    await pipeline.commit(first.receiptId);
+    const victim = await db.trade.findFirstOrThrow({
+      where: { userId, source: 'file_import' },
+    });
+    await tradeLog.deleteTrade(userId, victim.id);
+    // The trader logged the same trade by hand after removing the import.
+    await db.trade.create({
+      data: {
+        userId,
+        symbol: victim.symbol,
+        entry: victim.entry,
+        lot: victim.lot,
+        pips: 0.0001,
+        execution: victim.execution,
+        accountCurrency: victim.accountCurrency,
+        exchangeRate: 1,
+        rr: 1,
+        risk: 10,
+        reward: 10,
+        tags: [],
+        stopLoss: { value: victim.entry, pips: 0 },
+        takeProfit: { value: victim.entry, pips: 0 },
+        status: victim.status,
+        closedPrice: victim.closedPrice,
+        closedAt: victim.closedAt,
+        pnl: victim.pnl,
+        createdAt: victim.createdAt,
+      },
+    });
+
+    const second = await reviewed(userId, html);
+    const removed = await imports.listItems(userId, second.receiptId, {
+      disposition: 'previously_removed',
+    });
+    const approved = await imports.review(userId, second.receiptId, {
+      expectedVersion: second.version,
+      decisions: [{ itemId: removed.items[0].id, decision: 'import' }],
+    });
+    expect(approved.counts).toMatchObject({
+      possibleMatch: 1,
+      previouslyRemoved: 0,
+    });
+    const again = await imports.review(userId, second.receiptId, {
+      expectedVersion: approved.version,
+      confirmAccount: true,
+    });
+    expect(again.counts).toMatchObject({
+      possibleMatch: 1,
+      previouslyRemoved: 0,
+    });
+    const linked = await imports.review(userId, second.receiptId, {
+      expectedVersion: again.version,
+      decisions: [{ itemId: removed.items[0].id, decision: 'link' }],
+    });
+    expect(linked.counts).toMatchObject({
+      possibleMatch: 1,
+      previouslyRemoved: 0,
+      awaitingDecision: 0,
+    });
+  });
+
   it('never links a match logged in another currency', async () => {
     const userId = await newUser();
     await manualTrade(userId, 'EUR');

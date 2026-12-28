@@ -602,16 +602,15 @@ export class ImportService {
             decision === 'link' &&
             (c.candidateTradeId !== item.candidateTradeId ||
               c.reasonCode === MATCH_CURRENCY_DIFFERS);
-          // An approved partial close that now resembles a manual trade keeps
-          // its approval while the trader decides the match.
-          const partialApproval =
-            decision === 'import' &&
-            n.holdReason === 'partial_close' &&
-            c.disposition === 'possible_match';
+          // An approved partial close or re-import that now resembles a
+          // manual trade keeps its approval while the trader decides the match
+          // ('import' is never chosen on a possible match directly).
+          const approvalPending =
+            decision === 'import' && c.disposition === 'possible_match';
           const kept =
             decision &&
             !linkTargetChanged &&
-            (partialApproval ||
+            (approvalPending ||
               (ALLOWED_DECISIONS[c.disposition]?.includes(decision) ?? false))
               ? decision
               : null;

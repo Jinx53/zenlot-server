@@ -108,7 +108,9 @@ export function classifyTrade(
       ? plain('duplicate', 'already_imported')
       : plain('conflict', 'changed_since_last_import');
   }
-  if (ctx.removedByUser.has(n.executionKey) && decision !== 'import') {
+  // Any explicit decision means the trader saw it: 'import' approves the
+  // re-import, and a later link, keep or skip decides its match.
+  if (ctx.removedByUser.has(n.executionKey) && decision === null) {
     return plain('previously_removed', 'removed_by_user');
   }
   const open = candidateFor(
