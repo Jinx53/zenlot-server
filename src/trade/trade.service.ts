@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -299,10 +300,28 @@ export class TradeService {
     userId: string,
     updateTradeDto: UpdateTradeDto,
     language: string = 'en',
+    supportsImported = false,
   ) {
     // Refused before the risk recompute or any settlement runs (SCRUM-85).
     assertTradeNoteHasNoTable(updateTradeDto.editorState);
     const existing = await this.findOneForUser(id, userId);
+    if (existing.brokerExecutionKey) {
+      assertBrokerTradeEdit(existing.source, updateTradeDto, supportsImported);
+      return this.prisma.trade.update({
+        where: { id },
+        data: {
+          ...(updateTradeDto.tags !== undefined && {
+            tags: updateTradeDto.tags,
+          }),
+          ...(updateTradeDto.plainText !== undefined && {
+            plainText: updateTradeDto.plainText,
+          }),
+          ...(updateTradeDto.editorState !== undefined && {
+            editorState: updateTradeDto.editorState,
+          }),
+        },
+      });
+    }
     const preservePlannedRr =
       existing.status === 'open' && isRiskTracked(existing);
 
@@ -481,5 +500,43 @@ export class TradeService {
       throw new NotFoundException('Trade not found');
     }
     return { deleted: true };
+  }
+}
+
+/** Fields a client may still edit on a trade that carries a broker execution. */
+const BROKER_TRADE_EDITABLE = new Set([
+  'id',
+  'tags',
+  'plainText',
+  'editorState',
+]);
+
+/**
+ * A trade created or linked by an MT4 import keeps the broker's execution and
+ * P&L (SCRUM-94): notes and tags stay editable, the result does not, and a
+ * client that predates imports gets an explicit upgrade-required error.
+ */
+function assertBrokerTradeEdit(
+  source: string,
+  dto: UpdateTradeDto,
+  supportsImported: boolean,
+): void {
+  if (source !== 'manual' && !supportsImported) {
+    throw new ConflictException({
+      code: 'TRADE_CONTRACT_UPGRADE_REQUIRED',
+      message: 'Update Zenlot to edit trades imported from MetaTrader.',
+    });
+  }
+  const changed = Object.entries(dto)
+    .filter(([, value]) => value !== undefined)
+    .map(([key]) => key)
+    .filter((key) => !BROKER_TRADE_EDITABLE.has(key));
+  if (changed.length) {
+    throw new ConflictException({
+      code: 'BROKER_TRADE_READ_ONLY',
+      message:
+        'This trade comes from your MetaTrader history. You can edit its notes and tags.',
+      fields: changed,
+    });
   }
 }

@@ -1,0 +1,816 @@
+import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
+import { InjectQueue } from '@nestjs/bullmq';
+import { Queue } from 'bullmq';
+import { createHash, randomUUID } from 'node:crypto';
+import { Prisma, importReceipt } from '../../prisma/generated/prisma/client';
+import { PrismaService } from '../prisma/prisma.service';
+import { isValidClockRule } from './domain/clock';
+import type { Decision } from './domain/reconcile';
+import {
+  classifyRows,
+  countItems,
+  loadReconcileContext,
+  normalizeRow,
+  parseClockRule,
+  PreviewInputs,
+  StoredTradeRow,
+} from './import-preview';
+import { IMPORT_CONFIG, ReceiptReport } from './import-pipeline.service';
+import type { ImportConfig } from './import.config';
+import {
+  ACTIVE_STATUSES,
+  IMPORT_COMMIT_JOB,
+  IMPORT_PARSE_JOB,
+  IMPORT_QUEUE,
+  ImportError,
+  RECEIPT_STATUS as S,
+  REVIEWABLE_STATUSES,
+} from './import.constants';
+import { ImportStorage } from './storage/import-storage';
+
+export interface UploadedReport {
+  bytes: Buffer;
+  /** True when the stream exceeded the size limit and was cut. */
+  truncated: boolean;
+}
+
+export interface ReviewInput {
+  expectedVersion: number;
+  clockRule?: unknown;
+  confirmClock?: boolean;
+  confirmAccount?: boolean;
+  symbolMappings?: Record<string, string | null>;
+  decisions?: { itemId: string; decision: Decision | null }[];
+}
+
+const PUBLIC_ITEM_FIELDS = {
+  id: true,
+  ordinal: true,
+  sourceRowNumber: true,
+  brokerTicket: true,
+  disposition: true,
+  decision: true,
+  reasonCode: true,
+  candidateTradeId: true,
+  tradeId: true,
+  normalized: true,
+  openedAt: true,
+  closedAt: true,
+} satisfies Prisma.importItemSelect;
+
+const ALLOWED_DECISIONS: Record<string, Decision[]> = {
+  ready: ['import', 'skip'],
+  possible_match: ['link', 'keep_both', 'skip'],
+  previously_removed: ['import', 'skip'],
+  held: ['import'], // only partial closes, checked below
+};
+
+@Injectable()
+export class ImportService {
+  private readonly logger = new Logger(ImportService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly storage: ImportStorage,
+    @InjectQueue(IMPORT_QUEUE) private readonly queue: Queue,
+    @Inject(IMPORT_CONFIG) private readonly config: ImportConfig,
+  ) {}
+
+  async capabilities() {
+    const storageHealthy = this.config.enabled
+      ? await this.storage.healthy()
+      : false;
+    return {
+      apiVersion: 1,
+      enabled:
+        this.config.enabled && storageHealthy && !!this.config.accountKeySecret,
+      commitEnabled: this.config.commitEnabled,
+      webEnabled: this.config.webEnabled,
+      formats: [
+        {
+          platform: 'mt4',
+          kind: 'desktop_history_report',
+          extensions: ['htm', 'html'],
+        },
+      ],
+      maxFileBytes: this.config.maxFileBytes,
+      maxRows: this.config.maxRows,
+    };
+  }
+
+  private async assertUploadsAllowed() {
+    if (!this.config.enabled || !this.config.accountKeySecret) {
+      throw new ImportError(HttpStatus.FORBIDDEN, 'import_disabled');
+    }
+    if (!(await this.storage.healthy())) {
+      throw new ImportError(
+        HttpStatus.SERVICE_UNAVAILABLE,
+        'import_storage_unavailable',
+      );
+    }
+  }
+
+  private async owned(
+    userId: string,
+    receiptId: string,
+  ): Promise<importReceipt> {
+    const receipt = await this.prisma.importReceipt.findFirst({
+      where: { id: receiptId, userId },
+    });
+    // 404 for unknown and other users' receipts alike.
+    if (!receipt)
+      throw new ImportError(HttpStatus.NOT_FOUND, 'receipt_not_found');
+    return receipt;
+  }
+
+  /**
+   * POST /import/v1/sessions. Exactly one report per receipt. The same
+   * idempotency key with the same file returns the same receipt; with a
+   * different file it is refused.
+   */
+  async createSession(
+    userId: string,
+    input: {
+      surface: 'app' | 'web';
+      idempotencyKey: string;
+      read: () => Promise<UploadedReport>;
+    },
+  ) {
+    await this.assertUploadsAllowed();
+    const replay = await this.prisma.importReceipt.findUnique({
+      where: {
+        userId_idempotencyKey: { userId, idempotencyKey: input.idempotencyKey },
+      },
+    });
+    if (replay) return this.replay(replay, await input.read());
+
+    const hourAgo = new Date(Date.now() - 3_600_000);
+    const [active, recent, queued] = await Promise.all([
+      this.prisma.importReceipt.count({
+        where: { userId, status: { in: ACTIVE_STATUSES } },
+      }),
+      this.prisma.importReceipt.count({
+        where: { userId, createdAt: { gte: hourAgo } },
+      }),
+      this.prisma.importReceipt.count({
+        where: { status: { in: [S.queued, S.parsing] } },
+      }),
+    ]);
+    if (active > 0)
+      throw new ImportError(HttpStatus.CONFLICT, 'import_in_progress');
+    if (recent >= this.config.uploadsPerHour) {
+      throw new ImportError(
+        HttpStatus.TOO_MANY_REQUESTS,
+        'import_rate_limited',
+        { retryAfterSeconds: 3600 },
+      );
+    }
+    if (queued >= this.config.maxQueuedReceipts) {
+      throw new ImportError(HttpStatus.TOO_MANY_REQUESTS, 'import_capacity', {
+        retryAfterSeconds: 120,
+      });
+    }
+
+    let receipt: importReceipt;
+    try {
+      receipt = await this.prisma.importReceipt.create({
+        data: {
+          userId,
+          surface: input.surface,
+          status: S.uploading,
+          idempotencyKey: input.idempotencyKey,
+          expiresAt: new Date(Date.now() + this.config.uploadTtlMs),
+        },
+      });
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        const raced = await this.prisma.importReceipt.findUniqueOrThrow({
+          where: {
+            userId_idempotencyKey: {
+              userId,
+              idempotencyKey: input.idempotencyKey,
+            },
+          },
+        });
+        return this.replay(raced, await input.read());
+      }
+      throw error;
+    }
+
+    let upload: UploadedReport;
+    try {
+      upload = await input.read();
+    } catch {
+      await this.markUploadFailed(receipt.id, 'upload_interrupted');
+      throw new ImportError(HttpStatus.BAD_REQUEST, 'upload_interrupted');
+    }
+    if (upload.truncated || upload.bytes.length > this.config.maxFileBytes) {
+      await this.markUploadFailed(receipt.id, 'file_too_large');
+      throw new ImportError(HttpStatus.PAYLOAD_TOO_LARGE, 'file_too_large', {
+        maxFileBytes: this.config.maxFileBytes,
+      });
+    }
+    if (upload.bytes.length === 0) {
+      await this.markUploadFailed(receipt.id, 'empty_file');
+      throw new ImportError(HttpStatus.BAD_REQUEST, 'empty_file');
+    }
+    const storageKey = `imports/${randomUUID()}`;
+    try {
+      await this.storage.put(storageKey, upload.bytes);
+    } catch {
+      await this.markUploadFailed(receipt.id, 'import_storage_unavailable');
+      throw new ImportError(
+        HttpStatus.SERVICE_UNAVAILABLE,
+        'import_storage_unavailable',
+      );
+    }
+    const queuedReceipt = await this.prisma.importReceipt.update({
+      where: { id: receipt.id },
+      data: {
+        status: S.queued,
+        storageKey,
+        bytes: upload.bytes.length,
+        fileDigest: createHash('sha256').update(upload.bytes).digest('hex'),
+        expiresAt: new Date(Date.now() + this.config.previewTtlMs),
+        version: { increment: 1 },
+      },
+    });
+    await this.enqueue(IMPORT_PARSE_JOB, queuedReceipt.id);
+    return this.view(queuedReceipt);
+  }
+
+  private async replay(receipt: importReceipt, upload: UploadedReport) {
+    const digest = createHash('sha256').update(upload.bytes).digest('hex');
+    if (receipt.fileDigest && receipt.fileDigest !== digest) {
+      throw new ImportError(HttpStatus.CONFLICT, 'idempotency_key_reused');
+    }
+    return this.view(receipt);
+  }
+
+  private async markUploadFailed(receiptId: string, code: string) {
+    await this.prisma.importReceipt.updateMany({
+      where: { id: receiptId, status: S.uploading },
+      data: {
+        status: S.failedTerminal,
+        lastErrorCode: code,
+        version: { increment: 1 },
+      },
+    });
+  }
+
+  /** Deterministic job ids: a repeated dispatch never queues the work twice. */
+  async enqueue(job: string, receiptId: string) {
+    try {
+      await this.queue.add(
+        job,
+        { receiptId },
+        {
+          jobId: `${receiptId}:${job}`,
+          attempts: 3,
+          backoff: { type: 'exponential', delay: 5000 },
+        },
+      );
+    } catch (error) {
+      // Postgres stays authoritative; the dispatcher re-queues it.
+      this.logger.warn(
+        `Queue unavailable for ${job} of ${receiptId}: ${(error as Error).name}`,
+      );
+    }
+  }
+
+  async getSession(userId: string, receiptId: string) {
+    const receipt = await this.owned(userId, receiptId);
+    const items = await this.prisma.importItem.findMany({
+      where: { receiptId, normalized: { not: Prisma.DbNull } },
+      orderBy: { ordinal: 'asc' },
+      select: { normalized: true, disposition: true },
+    });
+    const mappings = (receipt.symbolMappings ?? {}) as Record<
+      string,
+      string | null
+    >;
+    const symbols = new Map<
+      string,
+      {
+        brokerSymbol: string;
+        instrument: string | null;
+        status: string;
+        decision: string | null | undefined;
+        trades: number;
+      }
+    >();
+    const samples: unknown[] = [];
+    for (const item of items) {
+      const { n } = item.normalized as unknown as StoredTradeRow;
+      const entry = symbols.get(n.brokerSymbol) ?? {
+        brokerSymbol: n.brokerSymbol,
+        instrument: n.instrument,
+        status: n.symbolStatus,
+        decision: mappings[n.brokerSymbol],
+        trades: 0,
+      };
+      entry.trades++;
+      symbols.set(n.brokerSymbol, entry);
+      if (samples.length < 5 && item.disposition === 'ready') {
+        samples.push({
+          ticket: n.ticket,
+          symbol: n.instrument,
+          side: n.side,
+          openBrokerTime: n.openBrokerTime,
+          closeBrokerTime: n.closeBrokerTime,
+          openedAt: n.openedAt,
+          closedAt: n.closedAt,
+          profit: n.profit,
+          currency: n.currency,
+        });
+      }
+    }
+    return {
+      ...this.view(receipt),
+      symbols: [...symbols.values()].sort((a, b) =>
+        a.brokerSymbol.localeCompare(b.brokerSymbol),
+      ),
+      samples,
+    };
+  }
+
+  async listItems(
+    userId: string,
+    receiptId: string,
+    query: { disposition?: string; cursor?: string; limit?: number },
+  ) {
+    await this.owned(userId, receiptId);
+    const limit = Math.min(Math.max(query.limit ?? 50, 1), 100);
+    const after = query.cursor
+      ? Number(Buffer.from(query.cursor, 'base64url').toString())
+      : -1;
+    if (!Number.isInteger(after))
+      throw new ImportError(HttpStatus.BAD_REQUEST, 'invalid_cursor');
+    const dispositions = query.disposition?.split(',').filter(Boolean);
+    const rows = await this.prisma.importItem.findMany({
+      where: {
+        receiptId,
+        ordinal: { gt: after },
+        ...(dispositions?.length ? { disposition: { in: dispositions } } : {}),
+      },
+      orderBy: { ordinal: 'asc' },
+      take: limit + 1,
+      select: PUBLIC_ITEM_FIELDS,
+    });
+    const page = rows.slice(0, limit);
+    const candidates = await this.prisma.trade.findMany({
+      where: {
+        userId,
+        id: {
+          in: page
+            .map((r) => r.candidateTradeId)
+            .filter((x): x is string => !!x),
+        },
+      },
+      select: {
+        id: true,
+        symbol: true,
+        execution: true,
+        lot: true,
+        entry: true,
+        closedPrice: true,
+        createdAt: true,
+        closedAt: true,
+        pnl: true,
+        status: true,
+        accountCurrency: true,
+      },
+    });
+    const byId = new Map(candidates.map((c) => [c.id, c]));
+    return {
+      items: page.map((r) => {
+        const stored = r.normalized as StoredTradeRow | null;
+        return {
+          id: r.id,
+          ordinal: r.ordinal,
+          rowNumber: r.sourceRowNumber,
+          ticket: r.brokerTicket,
+          disposition: r.disposition,
+          decision: r.decision,
+          reasonCode: r.reasonCode,
+          tradeId: r.tradeId,
+          trade: stored?.n ?? null,
+          candidate: r.candidateTradeId
+            ? (byId.get(r.candidateTradeId) ?? null)
+            : null,
+        };
+      }),
+      nextCursor:
+        rows.length > limit
+          ? Buffer.from(String(page[page.length - 1].ordinal)).toString(
+              'base64url',
+            )
+          : null,
+    };
+  }
+
+  /**
+   * PATCH /sessions/:id/review: clock rule, symbol decisions, account link
+   * confirmation and per-row choices. Recomputes the preview atomically and
+   * bumps the version; a stale expectedVersion gets 409.
+   */
+  async review(userId: string, receiptId: string, input: ReviewInput) {
+    const receipt = await this.owned(userId, receiptId);
+    if (
+      !REVIEWABLE_STATUSES.includes(
+        receipt.status as (typeof REVIEWABLE_STATUSES)[number],
+      )
+    ) {
+      throw new ImportError(HttpStatus.CONFLICT, 'receipt_not_reviewable', {
+        status: receipt.status,
+      });
+    }
+    if (receipt.version !== input.expectedVersion) {
+      throw new ImportError(HttpStatus.CONFLICT, 'stale_preview', {
+        version: receipt.version,
+      });
+    }
+    if (input.clockRule !== undefined && !isValidClockRule(input.clockRule)) {
+      throw new ImportError(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'invalid_clock_rule',
+      );
+    }
+    for (const value of Object.values(input.symbolMappings ?? {})) {
+      if (value !== null && !/^[A-Z]{6}$/.test(value)) {
+        throw new ImportError(
+          HttpStatus.UNPROCESSABLE_ENTITY,
+          'invalid_symbol_mapping',
+        );
+      }
+    }
+    const report = receipt.report as unknown as ReceiptReport;
+    const clockRule =
+      input.clockRule !== undefined
+        ? parseClockRule(input.clockRule)
+        : parseClockRule(receipt.clockRule);
+    const clockConfirmed =
+      input.clockRule !== undefined || input.confirmClock === false
+        ? input.confirmClock === true
+        : report.clockConfirmed || input.confirmClock === true;
+    if (clockConfirmed && !clockRule) {
+      throw new ImportError(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'clock_rule_required',
+      );
+    }
+    const symbolMappings = {
+      ...((receipt.symbolMappings ?? {}) as Record<string, string | null>),
+      ...(input.symbolMappings ?? {}),
+    };
+
+    await this.prisma.$transaction(
+      async (tx) => {
+        const bumped = await tx.importReceipt.updateMany({
+          where: {
+            id: receiptId,
+            userId,
+            version: input.expectedVersion,
+            status: { in: REVIEWABLE_STATUSES },
+          },
+          data: {
+            version: { increment: 1 },
+            clockRule: clockRule ?? Prisma.DbNull,
+            symbolMappings,
+            accountConfirmed: input.confirmAccount ?? receipt.accountConfirmed,
+            report: {
+              ...report,
+              clockConfirmed,
+            } as unknown as Prisma.InputJsonValue,
+          },
+        });
+        if (bumped.count !== 1)
+          throw new ImportError(HttpStatus.CONFLICT, 'stale_preview');
+
+        const items = await tx.importItem.findMany({
+          where: { receiptId, normalized: { not: Prisma.DbNull } },
+          orderBy: { ordinal: 'asc' },
+        });
+        const decisions = new Map(
+          items.map((i) => [i.id, i.decision as Decision | null]),
+        );
+        for (const d of input.decisions ?? []) {
+          const item = items.find((i) => i.id === d.itemId);
+          if (!item)
+            throw new ImportError(
+              HttpStatus.UNPROCESSABLE_ENTITY,
+              'unknown_item',
+              { itemId: d.itemId },
+            );
+          if (
+            [
+              'created',
+              'linked',
+              'skipped',
+              'undone',
+              'undo_conflict',
+              'removed_by_user',
+            ].includes(item.disposition)
+          ) {
+            throw new ImportError(HttpStatus.CONFLICT, 'item_already_applied', {
+              itemId: d.itemId,
+            });
+          }
+          if (d.decision !== null) {
+            const allowed = ALLOWED_DECISIONS[item.disposition] ?? [];
+            const partial = item.reasonCode === 'partial_close';
+            if (
+              !allowed.includes(d.decision) ||
+              (item.disposition === 'held' && !partial)
+            ) {
+              throw new ImportError(
+                HttpStatus.UNPROCESSABLE_ENTITY,
+                'decision_not_allowed',
+                { itemId: d.itemId },
+              );
+            }
+          }
+          decisions.set(item.id, d.decision);
+        }
+        const open = items.filter(
+          (i) =>
+            ![
+              'created',
+              'linked',
+              'skipped',
+              'undone',
+              'undo_conflict',
+              'removed_by_user',
+            ].includes(i.disposition),
+        );
+        const inputs: PreviewInputs = {
+          userId,
+          brokerLinkId: report.blockers.includes('account_mismatch')
+            ? null
+            : receipt.brokerLinkId,
+          currency: report.currency,
+          clockRule,
+          symbolMappings,
+          attributedSwaps: report.attributedSwaps,
+        };
+        const rows = open.map((i) => ({
+          item: i,
+          n: normalizeRow(
+            (i.normalized as unknown as StoredTradeRow).raw,
+            inputs,
+          ),
+        }));
+        const ctx = await loadReconcileContext(
+          tx,
+          inputs,
+          rows.map((r) => r.n),
+        );
+        const classes = classifyRows(
+          rows.map((r) => ({
+            n: r.n,
+            decision: decisions.get(r.item.id) ?? null,
+          })),
+          ctx,
+        );
+        for (let i = 0; i < rows.length; i++) {
+          const { item, n } = rows[i];
+          const c = classes[i];
+          const decision = decisions.get(item.id) ?? null;
+          // A decision only survives while it still fits the row's state.
+          const kept =
+            decision &&
+            (ALLOWED_DECISIONS[c.disposition]?.includes(decision) ?? false)
+              ? decision
+              : null;
+          await tx.importItem.update({
+            where: { id: item.id },
+            data: {
+              normalized: {
+                raw: (item.normalized as unknown as StoredTradeRow).raw,
+                n,
+              } as unknown as Prisma.InputJsonValue,
+              fingerprint: n.fingerprint,
+              disposition: c.disposition,
+              reasonCode: c.reasonCode,
+              candidateTradeId: c.candidateTradeId,
+              expectedTradeRevision: c.expectedTradeRevision,
+              decision:
+                c.disposition === 'ready' && decision === 'import'
+                  ? null
+                  : kept,
+              openedAt: n.openedAt ? new Date(n.openedAt) : null,
+              closedAt: n.closedAt ? new Date(n.closedAt) : null,
+            },
+          });
+        }
+        const all = await tx.importItem.findMany({
+          where: { receiptId },
+          select: { disposition: true, decision: true },
+        });
+        await tx.importReceipt.update({
+          where: { id: receiptId },
+          data: {
+            counts: countItems(all, {
+              scannedRows: report.scannedRows,
+              ignored: report.ignored,
+            }) as unknown as Prisma.InputJsonValue,
+          },
+        });
+      },
+      { timeout: 60_000 },
+    );
+    return this.getSession(userId, receiptId);
+  }
+
+  /** POST /sessions/:id/confirm. Nothing is written to History before this. */
+  async confirm(userId: string, receiptId: string, expectedVersion: number) {
+    if (!this.config.commitEnabled)
+      throw new ImportError(HttpStatus.FORBIDDEN, 'import_commit_disabled');
+    const receipt = await this.owned(userId, receiptId);
+    if (
+      [S.confirming, S.importing, S.completed].includes(
+        receipt.status as never,
+      ) &&
+      receipt.version === expectedVersion + 1
+    ) {
+      return this.view(receipt); // repeated confirm returns the same result
+    }
+    if (
+      !REVIEWABLE_STATUSES.includes(
+        receipt.status as (typeof REVIEWABLE_STATUSES)[number],
+      )
+    ) {
+      throw new ImportError(HttpStatus.CONFLICT, 'receipt_not_confirmable', {
+        status: receipt.status,
+      });
+    }
+    if (receipt.version !== expectedVersion) {
+      throw new ImportError(HttpStatus.CONFLICT, 'stale_preview', {
+        version: receipt.version,
+      });
+    }
+    const report = receipt.report as unknown as ReceiptReport;
+    if (report.blockers.length) {
+      throw new ImportError(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        report.blockers[0],
+        { blockers: report.blockers },
+      );
+    }
+    if (!report.clockConfirmed || !parseClockRule(receipt.clockRule)) {
+      throw new ImportError(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'clock_confirmation_required',
+      );
+    }
+    if (!receipt.brokerLinkId && !receipt.accountConfirmed) {
+      throw new ImportError(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'account_confirmation_required',
+      );
+    }
+    const { count } = await this.prisma.importReceipt.updateMany({
+      where: {
+        id: receiptId,
+        userId,
+        version: expectedVersion,
+        status: { in: REVIEWABLE_STATUSES },
+      },
+      data: {
+        status: S.confirming,
+        confirmedAt: new Date(),
+        version: { increment: 1 },
+      },
+    });
+    if (count !== 1)
+      throw new ImportError(HttpStatus.CONFLICT, 'stale_preview');
+    await this.enqueue(IMPORT_COMMIT_JOB, receiptId);
+    return this.getSession(userId, receiptId);
+  }
+
+  /** POST /sessions/:id/cancel: only before the commit claims the receipt. */
+  async cancel(userId: string, receiptId: string) {
+    const receipt = await this.owned(userId, receiptId);
+    if (receipt.status === S.cancelled) return this.view(receipt);
+    const { count } = await this.prisma.importReceipt.updateMany({
+      where: {
+        id: receiptId,
+        userId,
+        status: {
+          in: [S.uploading, S.queued, S.failedRetryable, S.previewReady],
+        },
+      },
+      data: {
+        status: S.cancelled,
+        version: { increment: 1 },
+        leaseOwner: null,
+        leaseExpiresAt: null,
+      },
+    });
+    if (count !== 1)
+      throw new ImportError(HttpStatus.CONFLICT, 'receipt_not_cancellable', {
+        status: receipt.status,
+      });
+    await this.prisma.importItem.deleteMany({ where: { receiptId } });
+    if (receipt.storageKey) {
+      await this.storage.delete(receipt.storageKey).catch(() => undefined);
+      await this.prisma.importReceipt.update({
+        where: { id: receiptId },
+        data: { storageKey: null, storageDeletedAt: new Date() },
+      });
+    }
+    return this.getSession(userId, receiptId);
+  }
+
+  async listReceipts(
+    userId: string,
+    query: { cursor?: string; limit?: number },
+  ) {
+    const limit = Math.min(Math.max(query.limit ?? 20, 1), 100);
+    let cursorWhere: Prisma.importReceiptWhereInput = {};
+    if (query.cursor) {
+      const [at, id] = Buffer.from(query.cursor, 'base64url')
+        .toString()
+        .split('|');
+      const date = new Date(at);
+      if (!id || Number.isNaN(date.getTime()))
+        throw new ImportError(HttpStatus.BAD_REQUEST, 'invalid_cursor');
+      cursorWhere = {
+        OR: [{ createdAt: { lt: date } }, { createdAt: date, id: { lt: id } }],
+      };
+    }
+    const rows = await this.prisma.importReceipt.findMany({
+      where: { userId, status: { notIn: [S.uploading] }, ...cursorWhere },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: limit + 1,
+    });
+    const page = rows.slice(0, limit);
+    const last = page[page.length - 1];
+    return {
+      receipts: page.map((r) => this.view(r)),
+      nextCursor:
+        rows.length > limit && last
+          ? Buffer.from(`${last.createdAt.toISOString()}|${last.id}`).toString(
+              'base64url',
+            )
+          : null,
+    };
+  }
+
+  view(r: importReceipt) {
+    const report = r.report as unknown as ReceiptReport | null;
+    const reviewable = REVIEWABLE_STATUSES.includes(
+      r.status as (typeof REVIEWABLE_STATUSES)[number],
+    );
+    return {
+      receiptId: r.id,
+      status: r.status,
+      version: r.version,
+      surface: r.surface,
+      createdAt: r.createdAt,
+      expiresAt: r.expiresAt,
+      confirmedAt: r.confirmedAt,
+      completedAt: r.completedAt,
+      undoneAt: r.undoneAt,
+      errorCode: r.lastErrorCode,
+      counts: r.counts,
+      report: report
+        ? {
+            maskedAccount: report.maskedAccount,
+            currency: report.currency,
+            broker: report.company,
+            totals: report.totals,
+            blockers: report.blockers,
+            warnings: report.warnings,
+            ignored: report.ignored,
+          }
+        : null,
+      clockRule: r.clockRule,
+      clockConfirmed: report?.clockConfirmed ?? false,
+      symbolMappings: r.symbolMappings,
+      accountConfirmed: r.accountConfirmed || !!r.brokerLinkId,
+      capabilities: {
+        canReview: reviewable,
+        canConfirm:
+          reviewable &&
+          this.config.commitEnabled &&
+          !!report &&
+          report.blockers.length === 0,
+        canCancel: [
+          S.uploading,
+          S.queued,
+          S.failedRetryable,
+          S.previewReady,
+        ].includes(r.status as never),
+        canUndo: [
+          S.completed,
+          S.completedWithReview,
+          S.partiallyUndone,
+        ].includes(r.status as never),
+      },
+    };
+  }
+}

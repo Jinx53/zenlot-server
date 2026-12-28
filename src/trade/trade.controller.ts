@@ -1,4 +1,5 @@
 import {
+  UseInterceptors,
   Query,
   Controller,
   Get,
@@ -11,6 +12,10 @@ import {
   ParseUUIDPipe,
 } from '@nestjs/common';
 import { TradeService } from './trade.service';
+import {
+  supportsImportedTrades,
+  TradeContractInterceptor,
+} from './trade-contract.interceptor';
 import { TradeLogService } from '../risk/trade-log.service';
 import { CreateTradeDto } from './dto/create-trade.dto';
 import { UpdateTradeDto } from './dto/update-trade.dto';
@@ -32,6 +37,7 @@ import {
 
 @ApiTags('Trade')
 @ApiSecurity('access-token')
+@UseInterceptors(TradeContractInterceptor)
 @Controller('trade')
 export class TradeController {
   constructor(
@@ -309,6 +315,7 @@ export class TradeController {
       req.user.id,
       updateTradeDto,
       req.user.language ?? 'en',
+      supportsImportedTrades(req.headers),
     );
   }
 

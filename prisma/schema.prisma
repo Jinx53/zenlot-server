@@ -14,71 +14,91 @@ datasource db {
 }
 
 model trade {
-  id                  String               @id @default(uuid())
-  user                user                 @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
-  symbol              String
-  userId              String
-  entry               Float
-  lot                 Float
-  pips                Float
-  execution           String
-  accountCurrency     String
-  exchangeRate        Float
-  rr                  Float
-  risk                Float
-  reward              Float
-  tags                String[]
-  stopLoss            Json
-  takeProfit          Json
-  plainText           String?
-  editorState         String?
-  status              String               @default("open")
-  closedAt            DateTime?
-  closedPrice         Float?
-  closedExchangeRate  Float?
-  closedReason        String?
-  isAutoClosed        Boolean              @default(false)
+  id                    String               @id @default(uuid())
+  user                  user                 @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  symbol                String
+  userId                String
+  entry                 Float
+  lot                   Float
+  pips                  Float?
+  execution             String
+  accountCurrency       String
+  exchangeRate          Float?
+  rr                    Float?
+  risk                  Float?
+  reward                Float?
+  tags                  String[]
+  stopLoss              Json
+  takeProfit            Json
+  plainText             String?
+  editorState           String?
+  status                String               @default("open")
+  closedAt              DateTime?
+  closedPrice           Float?
+  closedExchangeRate    Float?
+  closedReason          String?
+  isAutoClosed          Boolean              @default(false)
   // Risk Engine (Phase 1) — populated when a trade is sized/logged/closed via the risk engine.
-  capitalExposure     Float?
-  capitalExposurePct  Float?
-  governanceStatus    String?
+  capitalExposure       Float?
+  capitalExposurePct    Float?
+  governanceStatus      String?
   // True when the user knowingly logged this trade despite a blocking governance
   // rule (this is a journal, not an execution platform — rules warn, never block).
-  overridden          Boolean              @default(false)
+  overridden            Boolean              @default(false)
   // The original trade P&L was recorded but was not applied to live account balances.
-  balanceReviewRequired Boolean @default(false)
-  pnl                 Float?
+  balanceReviewRequired Boolean              @default(false)
+  pnl                   Float?
   // Settlement evidence (SCRUM-94). What a close actually applied to the live
   // balance, written in the same transaction as the balance change. Deletes
   // reverse only a verified settledPnl, never pnl.
   // settlementState: verified_applied | verified_not_applied | legacy_unknown
   // (null while the trade is open).
-  settledPnl          Decimal?             @db.Decimal(18, 2)
-  settledCurrency     String?
-  settlementState     String?
-  settledAt           DateTime?
+  settledPnl            Decimal?             @db.Decimal(18, 2)
+  settledCurrency       String?
+  settlementState       String?
+  settledAt             DateTime?
   // riskProfile.balanceEpoch at settlement; a later manual balance rebase
   // means the settled delta can no longer be reversed safely.
-  settledBalanceEpoch Int?
-  rMultiple           Float?
+  settledBalanceEpoch   Int?
+  // MetaTrader import (SCRUM-94). Manual trades keep source = manual and null
+  // broker identity, so the unique pair below never constrains them.
+  source                String               @default("manual") // manual | file_import (later ea_webhook)
+  brokerLink            brokerLink?          @relation(fields: [brokerLinkId], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  brokerLinkId          String?
+  brokerExecutionKey    String?
+  brokerTicket          String?
+  importedAt            DateTime?
+  executionFingerprint  String?
+  // Broker amounts exactly as reported, in brokerReportCurrency. pnl holds the
+  // broker profit; attributed swap rows are information only (PRD D3).
+  brokerProfit          Decimal?             @db.Decimal(18, 2)
+  brokerCommission      Decimal?             @db.Decimal(18, 2)
+  brokerTax             Decimal?             @db.Decimal(18, 2)
+  brokerSwap            Decimal?             @db.Decimal(18, 2)
+  brokerReportCurrency  String?
+  // Original broker values (times, symbol, levels at close, exit reason).
+  brokerProvenance      Json?
+  rMultiple             Float?
   // Phase 2 (Trade Evaluation) — stop adjustments logged after open. Each entry:
   // { ts: ISO8601, oldStop: number, newStop: number, reason: string }. The
   // execution grader reads this to detect widened/tightened stops.
-  stopAdjustments     Json                 @default("[]")
+  stopAdjustments       Json                 @default("[]")
   // The Risk Engine's suggested lot at log time, retained for inconsistent_sizing
   // behavioral detection (compares actual lot vs. suggestion).
-  suggestedLot        Float?
-  createdAt           DateTime             @default(now())
-  updatedAt           DateTime             @updatedAt
-  journal             journal[]
-  preTradeChecklists  preTradeChecklist[]
-  preTradeEvaluations preTradeEvaluation[]
-  executionGrades     executionGrade[]
-  tradeVerdicts       tradeVerdict[]
-  setupPatternUsages  setupPatternUsage[]
+  suggestedLot          Float?
+  createdAt             DateTime             @default(now())
+  updatedAt             DateTime             @updatedAt
+  journal               journal[]
+  preTradeChecklists    preTradeChecklist[]
+  preTradeEvaluations   preTradeEvaluation[]
+  executionGrades       executionGrade[]
+  tradeVerdicts         tradeVerdict[]
+  setupPatternUsages    setupPatternUsage[]
 
+  @@unique([brokerLinkId, brokerExecutionKey])
   @@index([userId])
   @@index([status, symbol])
+  @@index([userId, closedAt, id])
 }
 
 model riskProfile {
@@ -170,27 +190,27 @@ model journal {
 }
 
 model user {
-  id                           String                  @id @default(uuid())
-  fname                        String                  @db.VarChar(256)
-  lname                        String                  @db.VarChar(256)
-  email                        String                  @unique @db.VarChar(256)
+  id                           String                        @id @default(uuid())
+  fname                        String                        @db.VarChar(256)
+  lname                        String                        @db.VarChar(256)
+  email                        String                        @unique @db.VarChar(256)
   role                         String
   tags                         String[]
   language                     String
   password                     String
-  authVersion                  Int                     @default(0)
+  authVersion                  Int                           @default(0)
   /// Bumped on every profile write that is broadcast as `updated-user`, so
   /// clients can order a PUT response against socket updates (SCRUM-90).
-  profileRevision              Int                     @default(0)
+  profileRevision              Int                           @default(0)
   accountCurrency              String
-  theme                        String                  @default("system")
+  theme                        String                        @default("system")
   rules                        Json
-  journalEntries               journal[]               @relation("UserJournal")
-  createdAt                    DateTime                @default(now())
-  updatedAt                    DateTime                @updatedAt
+  journalEntries               journal[]                     @relation("UserJournal")
+  createdAt                    DateTime                      @default(now())
+  updatedAt                    DateTime                      @updatedAt
   trade                        trade[]
-  timezone                     String                  @default("UTC")
-  togglePipValue               Boolean                 @default(false)
+  timezone                     String                        @default("UTC")
+  togglePipValue               Boolean                       @default(false)
   refreshTokens                RefreshToken[]
   passwordResetTokens          PasswordResetToken[]
   emailChange                  AccountEmailChange?
@@ -205,11 +225,14 @@ model user {
   governanceLogs               governanceLog[]
   deletedAt                    DateTime?
   deleteScheduledFor           DateTime?
-  emailVerified                Boolean                 @default(false)
+  emailVerified                Boolean                       @default(false)
   emailVerificationToken       String?
   emailVerificationTokenExpiry DateTime?
   currentEmailVerification     CurrentEmailVerification?
   pushTokens                   pushToken[]
+  brokerLink                   brokerLink?
+  importReceipts               importReceipt[]
+  importWebCodes               importWebCode[]
   notificationPreference       notificationPreference?
   tradingPlans                 tradingPlan[]
   preTradeChecklists           preTradeChecklist[]
@@ -251,49 +274,49 @@ model pushToken {
 /// are stored as local "HH:mm" strings and evaluated against the user's IANA
 /// `timezone`, mirroring the drawdown reset's DST-safe local-date approach.
 model notificationPreference {
-  userId                String   @id
-  user                  user     @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  userId                    String    @id
+  user                      user      @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
   // Master switch — when false, no push is sent regardless of category toggles.
-  pushEnabled           Boolean  @default(true)
-  tradeClosed           Boolean  @default(true)
-  coachingReady         Boolean  @default(true)
-  drawdownAlerts        Boolean  @default(true)
-  governanceAlerts      Boolean  @default(true)
-  journalReminders      Boolean  @default(true)
+  pushEnabled               Boolean   @default(true)
+  tradeClosed               Boolean   @default(true)
+  coachingReady             Boolean   @default(true)
+  drawdownAlerts            Boolean   @default(true)
+  governanceAlerts          Boolean   @default(true)
+  journalReminders          Boolean   @default(true)
   // The instant journal reminders most recently transitioned from off to on.
   // This is the scheduling boundary used to avoid backfilling reminders that
   // became due while the category was disabled.
-  journalRemindersEnabledAt DateTime @default(now())
+  journalRemindersEnabledAt DateTime  @default(now())
   // Weekly behavioral-intelligence review push (Phase 2 Inc 3). On by default.
-  behavioralReports     Boolean  @default(true)
+  behavioralReports         Boolean   @default(true)
   // Optional quiet-hours window in the user's local time, "HH:mm" 24h. When both
   // are set, non-urgent notifications are suppressed inside the window.
-  quietHoursStart       String?
-  quietHoursEnd         String?
+  quietHoursStart           String?
+  quietHoursEnd             String?
   // The user's local hour (0-23) at which the daily journaling nudge fires.
   // Null disables it independently of the `journalReminders` toggle (which the
   // user controls); default 20:00 local is set when the row is created.
-  reminderHour          Int      @default(20)
+  reminderHour              Int       @default(20)
   // The local calendar date (YYYY-MM-DD, user's IANA tz) the journaling reminder
   // last fired. Lets the hourly job send exactly once per local day — DST-safe
   // and idempotent across retries, mirroring drawdownState.lastResetLocalDate.
-  lastReminderLocalDate String?
+  lastReminderLocalDate     String?
   // The claim date also preserves an undelivered reminder's original due date;
   // claimedAt is the short-lived worker lease. Expired claims are retryable.
-  reminderClaimLocalDate String?
-  reminderClaimedAt      DateTime?
-  createdAt             DateTime @default(now())
-  updatedAt             DateTime @updatedAt
+  reminderClaimLocalDate    String?
+  reminderClaimedAt         DateTime?
+  createdAt                 DateTime  @default(now())
+  updatedAt                 DateTime  @updatedAt
 }
 
 model RefreshToken {
-  id        String   @id @default(cuid())
-  token     String   @unique
+  id        String    @id @default(cuid())
+  token     String    @unique
   userId    String
-  user      user     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user      user      @relation(fields: [userId], references: [id], onDelete: Cascade)
   expiresAt DateTime
-  createdAt DateTime @default(now())
-  isRevoked Boolean  @default(false)
+  createdAt DateTime  @default(now())
+  isRevoked Boolean   @default(false)
   /// When the token was revoked. A token revoked by rotation stays redeemable
   /// for a short grace window (see REFRESH_TOKEN_REUSE_GRACE_MS).
   revokedAt DateTime?
@@ -338,11 +361,11 @@ model AccountEmailChange {
 
 /// Shared per-account password challenge throttle, including invalid requests.
 model AccountEmailChangeRate {
-  userId      String   @id
-  user        user     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  startsAt    DateTime
-  attempts    Int
-  expiresAt   DateTime
+  userId    String   @id
+  user      user     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  startsAt  DateTime
+  attempts  Int
+  expiresAt DateTime
 
   @@index([expiresAt])
 }
@@ -406,15 +429,15 @@ model tradingPlan {
 // the circular FK. `skipped` records a deliberately-skipped checklist as a
 // behavioral signal (product decision).
 model preTradeChecklist {
-  id          String   @id @default(uuid())
-  trade       trade?   @relation(fields: [tradeId], references: [id], onDelete: Cascade, onUpdate: NoAction)
-  tradeId     String?
-  user        user     @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
-  userId      String
-  checklist   Json
-  skipped     Boolean  @default(false)
-  submittedAt DateTime @default(now())
-  evaluation  preTradeEvaluation?
+  id           String              @id @default(uuid())
+  trade        trade?              @relation(fields: [tradeId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  tradeId      String?
+  user         user                @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  userId       String
+  checklist    Json
+  skipped      Boolean             @default(false)
+  submittedAt  DateTime            @default(now())
+  evaluation   preTradeEvaluation?
   patternUsage setupPatternUsage?
 
   @@index([userId])
@@ -475,10 +498,10 @@ model setupPatternUsage {
 // computed before the trade is logged). planAdherence* are nullable when no
 // TradingPlan exists.
 model preTradeEvaluation {
-  id                 String   @id @default(uuid())
-  trade              trade?   @relation(fields: [tradeId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  id                 String             @id @default(uuid())
+  trade              trade?             @relation(fields: [tradeId], references: [id], onDelete: Cascade, onUpdate: NoAction)
   tradeId            String?
-  user               user     @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  user               user               @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
   userId             String
   setupQualityTotal  Float
   setupQualityGrade  String
@@ -488,9 +511,9 @@ model preTradeEvaluation {
   planViolations     Json?
   recommendation     String
   aiCoaching         String?
-  evaluatedAt        DateTime @default(now())
+  evaluatedAt        DateTime           @default(now())
   checklist          preTradeChecklist? @relation(fields: [checklistId], references: [id], onDelete: SetNull, onUpdate: NoAction)
-  checklistId        String? @unique
+  checklistId        String?            @unique
 
   @@index([userId, evaluatedAt(sort: Desc)])
   @@index([tradeId])
@@ -617,22 +640,21 @@ model AccountRecoveryCode {
 }
 
 model AccountRecoveryCase {
-  id          String   @id
-  userId      String   @unique
-  user        user     @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
-  actorId     String
-  oldEmail    String   @db.VarChar(256)
-  newEmail    String   @db.VarChar(256)
-  authVersion Int
-  otpDigest   String?
+  id                    String    @id
+  userId                String    @unique
+  user                  user      @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  actorId               String
+  oldEmail              String    @db.VarChar(256)
+  newEmail              String    @db.VarChar(256)
+  authVersion           Int
+  otpDigest             String?
   otpDeliveryLeaseUntil DateTime?
-  otpDeliveredAt DateTime?
-  attempts    Int      @default(0)
-  expiresAt   DateTime
+  otpDeliveredAt        DateTime?
+  attempts              Int       @default(0)
+  expiresAt             DateTime
 
   @@index([expiresAt])
 }
-
 
 model AccountRecoveryCodeCandidate {
   userId      String   @id
@@ -659,4 +681,123 @@ model CurrentEmailVerification {
   attempts        Int       @default(0)
 
   @@index([windowExpiresAt])
+}
+
+// One MetaTrader account per Zenlot user in Phase 1 (SCRUM-94). The full
+// account number is never stored: accountKeyHmac is an HMAC over the
+// platform, broker and account number with a server secret (keyVersion).
+model brokerLink {
+  id                      String          @id @default(uuid())
+  user                    user            @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  userId                  String          @unique
+  platform                String // mt4
+  server                  String?
+  maskedAccount           String
+  accountKeyHmac          String
+  keyVersion              Int
+  currency                String
+  confirmedClockRule      Json?
+  confirmedSymbolMappings Json            @default("{}")
+  lastImportAt            DateTime?
+  createdAt               DateTime        @default(now())
+  updatedAt               DateTime        @updatedAt
+  trades                  trade[]
+  importReceipts          importReceipt[]
+
+  @@unique([userId, platform, accountKeyHmac])
+}
+
+// One uploaded report and everything decided about it. Postgres is the source
+// of truth for its lifecycle; queue jobs carry only the receipt id.
+model importReceipt {
+  id               String       @id @default(uuid())
+  user             user         @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  userId           String
+  brokerLink       brokerLink?  @relation(fields: [brokerLinkId], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  brokerLinkId     String?
+  surface          String // app | web
+  // UPLOADING → QUEUED → PARSING → PREVIEW_READY → CONFIRMING → IMPORTING →
+  // COMPLETED | COMPLETED_WITH_REVIEW; FAILED_RETRYABLE, FAILED_TERMINAL,
+  // EXPIRED, CANCELLED; UNDOING → UNDONE | PARTIALLY_UNDONE.
+  status           String
+  version          Int          @default(0)
+  idempotencyKey   String
+  fileDigest       String?
+  bytes            Int?
+  storageKey       String?
+  storageDeletedAt DateTime?
+  parserVersion    String?
+  // Masked account, currency, broker, totals; never the name or full number.
+  report           Json?
+  accountKeyHmac   String?
+  clockRule        Json?
+  symbolMappings   Json         @default("{}")
+  accountConfirmed Boolean      @default(false)
+  counts           Json         @default("{}")
+  lastErrorCode    String?
+  attempts         Int          @default(0)
+  leaseOwner       String?
+  leaseExpiresAt   DateTime?
+  expiresAt        DateTime
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+  confirmedAt      DateTime?
+  completedAt      DateTime?
+  undoneAt         DateTime?
+  items            importItem[]
+
+  @@unique([userId, idempotencyKey])
+  @@index([userId, createdAt, id])
+  @@index([status, expiresAt])
+}
+
+// One scanned row of a receipt: a trade to create or link, a duplicate, a
+// hold with its reason, or an ignored row. Keeps the values Undo restores.
+model importItem {
+  id                    String        @id @default(uuid())
+  receipt               importReceipt @relation(fields: [receiptId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  receiptId             String
+  ordinal               Int
+  sourceRowNumber       Int?
+  brokerTicket          String?
+  executionKey          String?
+  fingerprint           String?
+  // ready | duplicate | conflict | possible_match | held | previously_removed |
+  // created | linked | skipped | undone | undo_conflict
+  disposition           String
+  // import | link | keep_both | skip (user choice where one is needed)
+  decision              String?
+  normalized            Json?
+  openedAt              DateTime?
+  closedAt              DateTime?
+  candidateTradeId      String?
+  expectedTradeRevision DateTime?
+  tradeId               String?
+  priorValues           Json?
+  appliedValues         Json?
+  reasonCode            String?
+  createdAt             DateTime      @default(now())
+  updatedAt             DateTime      @updatedAt
+
+  @@unique([receiptId, ordinal])
+  @@index([receiptId, disposition])
+  @@index([candidateTradeId])
+  @@index([tradeId])
+  @@index([executionKey])
+}
+
+// Short-lived single-use code the app hands to the web uploader (SCRUM-94).
+// Only its SHA-256 is stored; it is exchanged once for an import-only
+// session cookie and never carries a session token in a URL.
+model importWebCode {
+  codeHash    String    @id
+  user        user      @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  userId      String
+  authVersion Int
+  expiresAt   DateTime
+  consumedAt  DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
 }

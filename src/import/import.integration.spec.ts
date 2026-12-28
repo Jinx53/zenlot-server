@@ -1,0 +1,396 @@
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { Queue } from 'bullmq';
+import { PrismaService } from '../prisma/prisma.service';
+import type { QuoteGateway } from '../quote/quote.gateway';
+import { DrawdownService } from '../risk/drawdown.service';
+import { TradeLogService } from '../risk/trade-log.service';
+import { buildMt4Statement } from '../../test/fixtures/import/mt4-statement.fixture';
+import { ImportPipelineService } from './import-pipeline.service';
+import type { ImportConfig } from './import.config';
+import { ImportService } from './import.service';
+import { LocalImportStorage } from './storage/import-storage';
+import { ImportUndoService } from './undo.service';
+
+// Real PostgreSQL only: IMPORT_INTEGRATION=1 and a disposable local DATABASE_URL.
+const localDb =
+  /^postgresql:\/\/postgres:local_test_only@127\.0\.0\.1:\d+\/postgres$/.test(
+    process.env.DATABASE_URL ?? '',
+  );
+const integration =
+  process.env.IMPORT_INTEGRATION === '1' && localDb ? describe : describe.skip;
+
+const config: ImportConfig = {
+  enabled: true,
+  commitEnabled: true,
+  webEnabled: false,
+  maxFileBytes: 10 * 1024 * 1024,
+  maxRows: 10_000,
+  maxColumns: 32,
+  parseTimeoutMs: 60_000,
+  parserMemoryMb: 128,
+  maxQueuedReceipts: 20,
+  uploadsPerHour: 50,
+  batchSize: 200,
+  previewTtlMs: 86_400_000,
+  uploadTtlMs: 900_000,
+  webOrigins: [],
+  accountKeySecret: 'integration-only-secret',
+  accountKeyVersion: 1,
+};
+
+integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
+  jest.setTimeout(120_000);
+  let db: PrismaService;
+  let imports: ImportService;
+  let pipeline: ImportPipelineService;
+  let undo: ImportUndoService;
+  let tradeLog: TradeLogService;
+  const jobs: { name: string; receiptId: string }[] = [];
+  const gateway = { emitHistoryRefresh: jest.fn() } as unknown as QuoteGateway;
+
+  beforeAll(() => {
+    db = new PrismaService();
+    const storage = new LocalImportStorage(
+      mkdtempSync(join(tmpdir(), 'zl-import-')),
+    );
+    const queue = {
+      add: jest.fn((name: string, data: { receiptId: string }) => {
+        jobs.push({ name, receiptId: data.receiptId });
+        return Promise.resolve({});
+      }),
+    } as unknown as Queue;
+    imports = new ImportService(db, storage, queue, config);
+    pipeline = new ImportPipelineService(db, storage, gateway, config);
+    undo = new ImportUndoService(db, gateway);
+    tradeLog = new TradeLogService(
+      db,
+      {} as never,
+      { resolveExchangeRate: jest.fn().mockResolvedValue(1) } as never,
+      new DrawdownService(db),
+      { getProfile: jest.fn() } as never,
+      { notifyDrawdownBreach: jest.fn() } as never,
+      {} as never,
+      { gradeClosedTrade: jest.fn().mockResolvedValue(undefined) } as never,
+      { emitTradeClosed: jest.fn() } as never,
+      { add: jest.fn() } as never,
+    );
+  });
+  afterAll(async () => {
+    if (db) await db.$disconnect();
+  });
+
+  async function newUser() {
+    const user = await db.user.create({
+      data: {
+        email: `${randomUUID()}@example.test`,
+        fname: 'Fixture',
+        lname: 'Test',
+        role: 'trader',
+        password: 'not-a-real-password',
+        language: 'en',
+        tags: [],
+        accountCurrency: 'USD',
+        rules: {},
+      },
+    });
+    await db.riskProfile.create({
+      data: { userId: user.id, accountBalance: 10000 },
+    });
+    await db.drawdownState.create({
+      data: {
+        userId: user.id,
+        accountBalance: 10000,
+        peakBalance: 10000,
+        dailyOpenBalance: 10000,
+        weeklyOpenBalance: 10000,
+        monthlyOpenBalance: 10000,
+      },
+    });
+    return user.id;
+  }
+
+  const upload = (userId: string, html: string, key = randomUUID()) =>
+    imports.createSession(userId, {
+      surface: 'app',
+      idempotencyKey: key,
+      read: () =>
+        Promise.resolve({ bytes: Buffer.from(html), truncated: false }),
+    });
+
+  async function parsed(userId: string, html: string) {
+    const session = await upload(userId, html);
+    await pipeline.parse(session.receiptId);
+    return imports.getSession(userId, session.receiptId);
+  }
+
+  const liveState = async (userId: string) => {
+    const [profile, dd, gov, checklists] = await Promise.all([
+      db.riskProfile.findUniqueOrThrow({ where: { userId } }),
+      db.drawdownState.findUniqueOrThrow({ where: { userId } }),
+      db.governanceLog.count({ where: { userId } }),
+      db.preTradeChecklist.count({ where: { userId } }),
+    ]);
+    return {
+      balance: profile.accountBalance.toString(),
+      drawdown: dd.accountBalance.toString(),
+      peak: dd.peakBalance.toString(),
+      breaches: [dd.dailyBreached, dd.weeklyBreached, dd.monthlyBreached],
+      gov,
+      checklists,
+    };
+  };
+
+  it('imports the full fixture end to end without touching live risk', async () => {
+    const userId = await newUser();
+    const before = await liveState(userId);
+    const { html, expected } = buildMt4Statement();
+
+    // A manual trade that resembles ticket 50000000 (eurusd, first fixture row).
+    const preview0 = await parsed(userId, html);
+    expect(preview0.status).toBe('PREVIEW_READY');
+    expect(preview0.report?.totals.reconciles).toBe(true);
+    expect(preview0.counts).toMatchObject({
+      closedTrades: 530,
+      ready: 530,
+      held: 0,
+    });
+    // Nothing is written before confirmation, and cancel writes nothing.
+    expect(await db.trade.count({ where: { userId } })).toBe(0);
+    await imports.cancel(userId, preview0.receiptId);
+    expect(await db.trade.count({ where: { userId } })).toBe(0);
+
+    const first =
+      (await db.importItem.findFirst({
+        where: { receiptId: preview0.receiptId },
+      })) ?? null;
+    expect(first).toBeNull(); // cancelled previews keep no rows
+
+    const preview = await parsed(userId, html);
+    const items = await imports.listItems(userId, preview.receiptId, {
+      limit: 1,
+    });
+    const t0 = items.items[0].trade!;
+    const manual = await db.trade.create({
+      data: {
+        userId,
+        symbol: t0.instrument!,
+        entry: t0.entry,
+        lot: t0.lot,
+        pips: 10,
+        execution: t0.side,
+        accountCurrency: 'USD',
+        exchangeRate: 1,
+        rr: 1,
+        risk: 10,
+        reward: 10,
+        tags: ['mine'],
+        plainText: 'my journal note',
+        stopLoss: { value: 1, pips: 10 },
+        takeProfit: { value: 2, pips: 10 },
+        status: 'closed_in_profit',
+        closedPrice: t0.exit,
+        closedAt: new Date('2022-12-02T00:00:00Z'),
+        pnl: 999,
+        createdAt: new Date('2022-12-01T08:30:00Z'),
+        settlementState: 'verified_applied',
+        settledPnl: 999,
+        settledCurrency: 'USD',
+        settledBalanceEpoch: 0,
+      },
+    });
+
+    await expect(
+      imports.confirm(userId, preview.receiptId, preview.version),
+    ).rejects.toMatchObject({
+      response: { code: 'clock_confirmation_required' },
+    });
+    const reviewed = await imports.review(userId, preview.receiptId, {
+      expectedVersion: preview.version,
+      clockRule: { kind: 'fixed', offsetMinutes: 120 },
+      confirmClock: true,
+      confirmAccount: true,
+    });
+    expect(reviewed.counts).toMatchObject({ ready: 529, possibleMatch: 1 });
+    // A stale version is refused.
+    await expect(
+      imports.review(userId, preview.receiptId, {
+        expectedVersion: preview.version,
+      }),
+    ).rejects.toMatchObject({ response: { code: 'stale_preview' } });
+
+    const match = await imports.listItems(userId, preview.receiptId, {
+      disposition: 'possible_match',
+    });
+    expect(match.items).toHaveLength(1);
+    expect(match.items[0].candidate?.id).toBe(manual.id);
+    const decided = await imports.review(userId, preview.receiptId, {
+      expectedVersion: reviewed.version,
+      decisions: [{ itemId: match.items[0].id, decision: 'link' }],
+    });
+
+    await imports.confirm(userId, preview.receiptId, decided.version);
+    await pipeline.commit(preview.receiptId);
+    const done = await imports.getSession(userId, preview.receiptId);
+    expect(done.status).toBe('COMPLETED');
+    expect(done.counts).toMatchObject({ created: 529, linked: 1 });
+
+    const importedTrades = await db.trade.findMany({
+      where: { userId, brokerExecutionKey: { not: null } },
+    });
+    expect(importedTrades).toHaveLength(530);
+    const sum = importedTrades.reduce(
+      (acc, t) => acc + Math.round((t.pnl ?? 0) * 100),
+      0,
+    );
+    expect((sum / 100).toFixed(2)).toBe(expected.closedTradePl);
+    const created = importedTrades.filter((t) => t.source === 'file_import');
+    expect(created.every((t) => t.settledPnl === null)).toBe(true);
+    expect(
+      created.every((t) => t.settlementState === 'verified_not_applied'),
+    ).toBe(true);
+    expect(
+      created.every(
+        (t) => t.rr === null && t.risk === null && t.exchangeRate === null,
+      ),
+    ).toBe(true);
+
+    const linked = await db.trade.findUniqueOrThrow({
+      where: { id: manual.id },
+    });
+    expect(linked.plainText).toBe('my journal note');
+    expect(linked.tags).toEqual(['mine']);
+    expect(Number(linked.settledPnl)).toBe(999); // settlement evidence untouched
+    expect(linked.pnl).toBe(Number(t0.profit));
+
+    // Live balance, drawdown, breakers: unchanged. No governance or checklist rows.
+    expect(await liveState(userId)).toEqual(before);
+
+    // Re-uploading the same report creates nothing new.
+    const again = await parsed(userId, html);
+    expect(again.counts).toMatchObject({ duplicate: 530, ready: 0 });
+
+    // Deleting an imported trade changes no balance and is remembered.
+    const victim = created[5];
+    await expect(
+      tradeLog.deleteTrade(userId, victim.id),
+    ).resolves.toMatchObject({
+      balanceReversed: false,
+      balanceReviewRequired: false,
+    });
+    expect(await liveState(userId)).toEqual(before);
+    const third = await parsed(userId, html);
+    expect(third.counts).toMatchObject({
+      duplicate: 529,
+      previouslyRemoved: 1,
+    });
+
+    // Undo: later user work wins, links are restored, nothing touches balance.
+    const noted = created[10];
+    await db.trade.update({
+      where: { id: noted.id },
+      data: { plainText: 'added later' },
+    });
+    const plan = await undo.preview(userId, preview.receiptId);
+    expect(plan).toMatchObject({ remove: 527, restore: 1, alreadyGone: 0 });
+    expect(plan.conflicts).toEqual([
+      expect.objectContaining({ tradeId: noted.id, reason: 'has_user_work' }),
+    ]);
+    const undone = await undo.undo(userId, preview.receiptId, plan.version);
+    expect(undone).toMatchObject({ status: 'PARTIALLY_UNDONE', conflicts: 1 });
+    expect(
+      await db.trade.count({ where: { userId, source: 'file_import' } }),
+    ).toBe(1);
+    const restored = await db.trade.findUniqueOrThrow({
+      where: { id: manual.id },
+    });
+    expect(restored).toMatchObject({
+      pnl: 999,
+      brokerExecutionKey: null,
+      plainText: 'my journal note',
+    });
+    expect(await liveState(userId)).toEqual(before);
+    // Repeating the Undo removes nothing twice.
+    await expect(
+      undo.undo(userId, preview.receiptId, plan.version),
+    ).resolves.toBeDefined();
+    expect(
+      await db.trade.count({ where: { userId, source: 'file_import' } }),
+    ).toBe(1);
+  });
+
+  it('stops a report from another account and refuses other users', async () => {
+    const userId = await newUser();
+    const { html } = buildMt4Statement({ closedTrades: 5 });
+    const p = await parsed(userId, html);
+    const r = await imports.review(userId, p.receiptId, {
+      expectedVersion: p.version,
+      clockRule: { kind: 'iana', zone: 'Europe/Athens' },
+      confirmClock: true,
+      confirmAccount: true,
+    });
+    await imports.confirm(userId, p.receiptId, r.version);
+    await pipeline.commit(p.receiptId);
+
+    const other = await parsed(
+      userId,
+      buildMt4Statement({ closedTrades: 5, accountNumber: '87654321' }).html,
+    );
+    expect(other.report?.blockers).toContain('account_mismatch');
+    await expect(
+      imports.confirm(userId, other.receiptId, other.version),
+    ).rejects.toMatchObject({
+      response: { code: 'account_mismatch' },
+    });
+    const eur = await parsed(
+      userId,
+      buildMt4Statement({ closedTrades: 5, currency: 'EUR' }).html,
+    );
+    expect(eur.report?.blockers).toContain('link_currency_mismatch');
+
+    const stranger = await newUser();
+    await expect(
+      imports.getSession(stranger, p.receiptId),
+    ).rejects.toMatchObject({
+      response: { code: 'receipt_not_found' },
+    });
+    await expect(undo.preview(stranger, p.receiptId)).rejects.toMatchObject({
+      response: { code: 'receipt_not_found' },
+    });
+  });
+
+  it('enforces idempotency keys, file size and unsupported formats', async () => {
+    const userId = await newUser();
+    const { html } = buildMt4Statement({ closedTrades: 3 });
+    const key = randomUUID();
+    const a = await upload(userId, html, key);
+    const b = await upload(userId, html, key);
+    expect(b.receiptId).toBe(a.receiptId);
+    await expect(upload(userId, `${html} `, key)).rejects.toMatchObject({
+      response: { code: 'idempotency_key_reused' },
+    });
+    await pipeline.parse(a.receiptId);
+
+    await expect(
+      imports.createSession(userId, {
+        surface: 'web',
+        idempotencyKey: randomUUID(),
+        read: () =>
+          Promise.resolve({ bytes: Buffer.alloc(16), truncated: true }),
+      }),
+    ).rejects.toMatchObject({ response: { code: 'file_too_large' } });
+
+    const pdf = await upload(userId, '%PDF-1.7 fake');
+    await pipeline.parse(pdf.receiptId);
+    expect(await imports.getSession(userId, pdf.receiptId)).toMatchObject({
+      status: 'FAILED_TERMINAL',
+      errorCode: 'unsupported_format',
+    });
+    const raw = await db.importReceipt.findUniqueOrThrow({
+      where: { id: pdf.receiptId },
+    });
+    expect(raw.storageKey).toBeNull(); // raw object deleted on terminal failure
+  });
+});
