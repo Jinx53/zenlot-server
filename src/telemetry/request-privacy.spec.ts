@@ -287,6 +287,29 @@ describe('marketing consent telemetry privacy', () => {
     const url = 'https://api.example.invalid/marketing/preferences';
     expect(isMarketingPreferenceUrl(url)).toBe(true);
     expect(
+      isMarketingPreferenceUrl(
+        'https://api.example.invalid/marketing/webhooks/loops',
+      ),
+    ).toBe(true);
+    expect(
+      redactSensitiveRequestData({
+        request: {
+          url: '/marketing/webhooks/loops',
+          data: { contactIdentity: { email: 'synthetic@example.invalid' } },
+          headers: {
+            'Webhook-Signature': 'synthetic-signature',
+            'webhook-id': 'synthetic-id',
+            accept: 'application/json',
+          },
+        },
+      }),
+    ).toEqual({
+      request: {
+        url: '/marketing/webhooks/loops',
+        headers: { accept: 'application/json' },
+      },
+    });
+    expect(
       redactSensitiveRequestData({
         request: {
           url,

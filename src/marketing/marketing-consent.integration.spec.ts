@@ -265,6 +265,23 @@ integration(
       expect(writes).toHaveLength(0);
     });
 
+    it('does not advertise or accept affirmative choices while provider review is required, but allows withdrawal', async () => {
+      const a = await user();
+      expect((await optIn(a.id, { productUpdates: true })).status).toBe(200);
+      await db.marketingConsent.update({
+        where: { userId: a.id },
+        data: { syncState: 'action-required', nextSyncAt: null },
+      });
+      expect((await call('GET', a.id)).body.canAddChoices).toBe(false);
+      expect((await optIn(a.id, { tradingTips: true }, 1)).status).toBe(409);
+      expect(
+        (await call('PUT', a.id, { revision: 1, productUpdates: false }))
+          .status,
+      ).toBe(200);
+      expect((await call('GET', a.id)).body.productUpdates).toBe(false);
+      expect(writes).toHaveLength(0);
+    });
+
     it('first consent creates exactly once; sends only verified identity and two list choices', async () => {
       const a = await user();
       const response = await optIn(a.id, {

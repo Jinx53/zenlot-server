@@ -870,3 +870,11 @@ model marketingConsent {
 
   @@index([nextSyncAt])
 }
+
+// Minimal signed-event replay receipt; never store a raw webhook or address.
+model marketingWebhookReceipt {
+  eventIdDigest String @id
+  receivedAt DateTime @default(now())
+
+  @@index([receivedAt])
+}

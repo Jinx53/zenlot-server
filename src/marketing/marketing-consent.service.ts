@@ -108,7 +108,9 @@ export class MarketingConsentService {
         enabled &&
         active(user) &&
         !row?.createAttemptedAt &&
-        row?.syncState !== 'blocked',
+        !row?.needsDeletion &&
+        row?.syncState !== 'blocked' &&
+        row?.syncState !== 'action-required',
     };
   }
 
@@ -147,11 +149,7 @@ export class MarketingConsentService {
           throw new BadRequestException(
             'Confirm the current marketing consent notice.',
           );
-        if (
-          row?.createAttemptedAt ||
-          row?.needsDeletion ||
-          row?.syncState === 'blocked'
-        )
+        if (!current.canAddChoices)
           throw new ConflictException(
             'Marketing re-subscription is not available yet.',
           );

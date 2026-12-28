@@ -81,16 +81,97 @@ private-list rejoin semantics with Loops and use a verified user-owned
 preference-center flow or another safe provider design. Do not change
 the private lists to public without owner approval.
 
-Provider unsubscribe works immediately in Loops. Reconciliation uses
-hourly nominal indexed due checks (five records per minute, so a large
-backlog can extend UI propagation). No inbound webhook is installed/configured
-in this draft; this is safe against **automatic re-subscription** because
-no positive updates ever occur. For responsive UI and operational confidence,
-verify the provider's signed contact unsubscribe/deleted and list-unsubscribed
-webhooks, replay handling and dedicated endpoint before launch, or explicitly
-accept the measured reconciliation lag. Loops only allows one webhook
-endpoint per account. External unsubscribe state is not immediately reflected
-in app until sync completes. User-facing UI must say pending while unsynced.
+Provider unsubscribe works immediately in Loops. A signed revocation-only
+webhook at `POST /marketing/webhooks/loops` accepts the documented
+`contact.unsubscribed`, `contact.deleted`, and
+`contact.mailingList.unsubscribed` events. The endpoint verifies the HMAC
+over the exact raw body, signed event ID and timestamp (five-minute
+tolerance, multiple signatures supported), environment-prefixed identity,
+email fingerprint, known provider contact ID, event date and exact list
+mapping. It stores only a hashed event receipt, not event bodies or addresses;
+duplicates cannot replay a preference transition. Receipts expire
+opportunistically after 30 days (longer than the provider retry window).
+Signed positive membership events are ignored: these can also be caused
+by an administrator or API and do not independently prove consent.
+Same-identity negative events within the original contact epoch are monotonic,
+even when delivered out of order. Remote deletion blocks recreation and
+does not cancel an account's already-pending remote deletion cleanup.
+
+The webhook is separately flag-gated and can receive revocations while
+outbound export is stopped. Run the provider-signed test in an isolated team
+before production. Loops only allows one webhook endpoint per account.
+Periodic reconciliation (hourly nominal indexed due checks, five contacts
+per minute) remains a fallback if provider webhook delivery fails. Large
+backlogs can delay fallback UI propagation. User-facing UI must say pending
+while unsynced. Do not run campaigns if provider revocation/backlog checks
+are stale, or if the webhook is disabled/unreachable.
+
+### Re-subscription / later-topic decision
+
+Official Loops list docs distinguish two cases:
+
+- An existing subscribed contact can join an additional list they have
+  never self-unsubscribed from. However, the API update endpoint is an
+  unconditional upsert; there is no documented atomic conditional
+  update-only or version precondition. Do not add a positive list value
+  until a controlled provider test confirms a **userId-only** request
+  (no email, no global subscribed field) against a missing/deleted contact
+  cannot create a deliverable contact, including a deletion race. Ask Loops
+  to confirm this behavior contract. Never turn global subscribed true on
+  from routine synchronization.
+- A contact that self-unsubscribed from a private list cannot be added back
+  by the team/API. They can rejoin a **public** list themselves through
+  the contact-specific Preference Center supplied in a previous marketing
+  email. Public means every existing audience contact can discover the
+  topic; it does not make the contact list or addresses public. Product
+  Updates and Trading Tips are general topics, so public visibility could
+  make sense, but it requires the owner's decision and a verified
+  user-owned rejoin flow. Do not expose a public signup form by default.
+  Loops' public forms can add an existing contact to new lists, but their
+  double-opt-in documentation covers **new** contacts via forms, not API
+  or all existing-contact changes. Existing form contacts cannot update
+  their user ID. Consequently a form is not enough to prove a current
+  Zenlot user initiated a later choice; it must not be treated as a
+  reliable re-subscription endpoint without additional verification.
+
+These paths are recommendations for provider verification, not implemented
+positive writes. The signed webhook deliberately rejects affirmative state
+changes; it cannot distinguish a user-owned Preference Center subscribe
+from an administrator/API subscribe based on the documented payload.
+If we adopt a provider-owned rejoin flow, design explicit pending app
+intent with a consent version/current email identity, a user-owned
+confirmation, provider state check, and reliable source/actor proof before
+a true app choice is recorded. The current draft intentionally blocks
+later affirmative choices and will revoke a provider membership not
+present locally. Do not manually change a contact's subscribed state to
+work around this release gate.
+
+Provider verification matrix (isolated synthetic test team only):
+
+- User-ID-only positive list update against known, nonexistent and deleted
+  contacts, including an unsubscribe/delete race; no global subscribed
+  setting and no email supplied.
+- Add never-selected topic versus rejoin self-unsubscribed topic; global
+  opt-out and hard-bounce/complaint suppression remain respected.
+- Public Preference Center link after a previous topic/global unsubscribe,
+  ability to rejoin and whether there is a supported authenticated link
+  retrieval path from the app. Confirm link cannot be guessed or shared
+  as another user's consent.
+- Existing-contact form submission, consent confirmation and webhook
+  source/actor semantics; confirm positive events can be reliably
+  attributed to the user before using them. Do not infer affirmative consent
+  merely from a provider list becoming true.
+- Confirm all actual campaign and workflow eligibility respects current
+  provider global/list unsubscribe, and any app-side send eligibility
+  gate, at send time.
+
+Official references:
+
+- https://loops.so/docs/contacts/mailing-lists
+- https://loops.so/docs/contacts/double-opt-in
+- https://loops.so/docs/forms/simple-form
+- https://loops.so/docs/api-reference/update-contact
+- https://loops.so/docs/webhooks
 
 ## Configuration and rollout
 
@@ -107,6 +188,8 @@ LOOPS_API_KEY=
 LOOPS_PRODUCT_UPDATES_LIST_ID=
 LOOPS_TRADING_TIPS_LIST_ID=
 LOOPS_MARKETING_TEST_USER_IDS=
+LOOPS_MARKETING_WEBHOOK_ENABLED=false
+LOOPS_SIGNING_SECRET=
 ```
 
 LOOPS_MARKETING_ENVIRONMENT must equal the explicit SENTRY_ENVIRONMENT;
@@ -114,7 +197,10 @@ allowed values local, staging, production. Two distinct list IDs are
 required. Staging additionally requires an explicit synthetic UUID allowlist,
 while contact userIds include the environment prefix to prevent accidental cross-environment mutation. Both flags must be true for any export or positive preference
 write; the API allows existing opt-outs while disabled, but they cannot reach
-the provider while sync is disabled.
+the provider while sync is disabled. Inbound signed revocations may remain
+enabled independently with explicit environment/list configuration and a
+server-only signing secret. Enable only the three revocation events specified
+above in the isolated provider settings; no positive events are necessary.
 
 Before release:
 

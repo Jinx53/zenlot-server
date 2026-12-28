@@ -52,19 +52,21 @@ export function redactSensitiveRequestData<T extends Event>(event: T): T {
 
   // Sentry recognizes standard Authorization headers, but Zenlot's auth
   // guard uses the custom accessToken header. Match every casing.
+  const url = request.url;
+  const privateMarketing = !!url && isMarketingPreferenceUrl(url);
+  const sensitiveHeader = (name: string) => {
+    const normalized = name.toLowerCase();
+    return (
+      normalized === 'accesstoken' ||
+      (privateMarketing && normalized.startsWith('webhook-'))
+    );
+  };
   let headers = request.headers;
-  if (
-    headers &&
-    Object.keys(headers).some((name) => name.toLowerCase() === 'accesstoken')
-  ) {
+  if (headers && Object.keys(headers).some(sensitiveHeader)) {
     headers = Object.fromEntries(
-      Object.entries(headers).filter(
-        ([name]) => name.toLowerCase() !== 'accesstoken',
-      ),
+      Object.entries(headers).filter(([name]) => !sensitiveHeader(name)),
     );
   }
-
-  const url = request.url;
   if (url && isTradeDateRangeUrl(url)) {
     const redactedRequest = { ...request, url: url.split(/[?#]/, 1)[0] };
     delete redactedRequest.query_string;
@@ -156,9 +158,8 @@ export function isPrivateMarketingProviderUrl(url: string): boolean {
 
 export function isMarketingPreferenceUrl(url: string): boolean {
   try {
-    return (
-      new URL(url, 'http://localhost').pathname.replace(/\/$/, '') ===
-      '/marketing/preferences'
+    return ['/marketing/preferences', '/marketing/webhooks/loops'].includes(
+      new URL(url, 'http://localhost').pathname.replace(/\/$/, ''),
     );
   } catch {
     return false;
