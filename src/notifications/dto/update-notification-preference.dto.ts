@@ -48,6 +48,18 @@ export class UpdateNotificationPreferenceDto {
   @IsBoolean()
   behavioralReports?: boolean;
 
+  @ApiPropertyOptional({ description: 'Service announcements in the inbox' })
+  @IsOptional()
+  @IsBoolean()
+  announcements?: boolean;
+
+  @ApiPropertyOptional({
+    description: 'Opt in to device alerts for service announcements',
+  })
+  @IsOptional()
+  @IsBoolean()
+  announcementPushEnabled?: boolean;
+
   @ApiPropertyOptional({
     description:
       'Hour of day (0–23, local time) to send the journaling reminder.',

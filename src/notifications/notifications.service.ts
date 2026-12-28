@@ -56,6 +56,12 @@ export type DispatchResult = {
   recorded: boolean;
   notificationId?: string;
   categoryDisabled?: boolean;
+  pushStatus?:
+    | 'not_requested'
+    | 'skipped'
+    | 'accepted'
+    | 'not_accepted'
+    | 'unknown';
 };
 type EventIdentity = {
   eventKey: string | ((timezone?: string | null) => string);
@@ -64,6 +70,7 @@ type EventIdentity = {
   reminderClaim?: { localDate: string; claimedAt: Date };
   onRecorded?: () => Promise<void>;
   onOutcome?: (outcome: DispatchResult) => void;
+  announcementPush?: boolean;
 };
 
 @Injectable()
@@ -236,6 +243,35 @@ export class NotificationsService {
     );
   }
 
+  /** A service announcement is always persisted first. Never push twice on a
+   * retry of its stable recipient event, even after an ambiguous provider reply. */
+  async notifyAnnouncement(
+    userId: string,
+    input: {
+      broadcastId: string;
+      title: string;
+      body: string;
+      occurredAt: Date;
+      push: boolean;
+    },
+  ): Promise<DispatchResult> {
+    return this.dispatch(
+      userId,
+      {
+        eventKey: `broadcast:${input.broadcastId}`,
+        occurredAt: input.occurredAt,
+        announcementPush: input.push,
+      },
+      () => ({
+        category: NotificationCategory.Announcement,
+        urgency: 'gentle',
+        title: input.title,
+        body: input.body,
+        data: { category: NotificationCategory.Announcement },
+      }),
+    );
+  }
+
   // ---- Core dispatch ---------------------------------------------------------
 
   /**
@@ -300,6 +336,7 @@ export class NotificationsService {
               fullText: event.fullText,
               reminderClaim: event.reminderClaim,
               timezone: user.timezone,
+              suppressHaptic: event.announcementPush === false,
               content: { ...content, data: destination },
             },
             db,
@@ -310,6 +347,13 @@ export class NotificationsService {
         outcome = {
           recorded: true,
           notificationId: record.notificationId ?? undefined,
+          ...(event.announcementPush !== undefined
+            ? {
+                pushStatus: event.announcementPush
+                  ? ('unknown' as const)
+                  : ('not_requested' as const),
+              }
+            : {}),
         };
         await this.completeSourceRecord(event);
         return outcome;
@@ -320,11 +364,34 @@ export class NotificationsService {
       }
       if (!record.created || !record.notificationId) return outcome;
       outcome = { recorded: true, notificationId: record.notificationId };
+      if (event.announcementPush !== undefined)
+        outcome.pushStatus = event.announcementPush
+          ? 'skipped'
+          : 'not_requested';
       signalOutcome();
       // Complete the owning reminder's lease before any push token lookup,
       // Expo network/receipt work or token bookkeeping.
       await this.completeSourceRecord(event);
 
+      if (event.announcementPush === false) return outcome;
+      // Recheck the latest explicit push opt-in and active status immediately
+      // before transport, rather than relying on preview or a stale preference.
+      if (event.announcementPush === true) {
+        const current = await db.user.findFirst({
+          where: { id: userId, deletedAt: null, deleteScheduledFor: null },
+          select: { notificationPreference: true },
+        });
+        if (
+          !current?.notificationPreference?.announcementPushEnabled ||
+          !this.preferences.isAllowed(
+            current.notificationPreference,
+            content.category,
+            content.urgency,
+            user.timezone,
+          )
+        )
+          return outcome;
+      }
       const pref =
         record.preference ??
         preloaded?.preference ??
@@ -367,11 +434,16 @@ export class NotificationsService {
         priority: content.urgency === 'urgent' ? 'high' : 'default',
       };
 
+      if (event.announcementPush === true) outcome.pushStatus = 'unknown';
       const result = await this.expoPush.send(
         tokens.map((t) => t.token),
         message,
       );
 
+      if (event.announcementPush === true)
+        outcome.pushStatus = result.sentTokens.length
+          ? 'accepted'
+          : 'not_accepted';
       const bookkeepingResults = await Promise.allSettled([
         this.pushTokens.markUsed(result.sentTokens, db),
         this.pushTokens.disableTokens(
