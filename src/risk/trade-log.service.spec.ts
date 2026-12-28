@@ -1372,6 +1372,26 @@ describe('TradeLogService.deleteTrade', () => {
     expect(profileUpdate).not.toHaveBeenCalled();
   });
 
+  it('flags a settled close with no evidence at all (closed by the previous release)', async () => {
+    const { service, applyBalanceDelta } = makeService({
+      findFirst: jest.fn().mockResolvedValue({
+        ...applied,
+        settlementState: null,
+        settledPnl: null,
+        settledCurrency: null,
+        settledBalanceEpoch: null,
+      }),
+      profileFindUnique: profileAtEpoch(2),
+    });
+
+    await expect(service.deleteTrade('u1', 't1')).resolves.toMatchObject({
+      balanceReversed: false,
+      balanceReviewRequired: true,
+      balanceReviewReason: 'legacy_unknown',
+    });
+    expect(applyBalanceDelta).not.toHaveBeenCalled();
+  });
+
   it('needs no review for a legacy close with no P&L', async () => {
     const { service } = makeService({
       findFirst: jest.fn().mockResolvedValue({

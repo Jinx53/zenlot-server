@@ -74,7 +74,16 @@ export type ReversalReviewReason =
   | 'currency_changed'
   | 'balance_rebased';
 
+/** Statuses whose close may have settled P&L (mirrors SETTLED_STATUSES). */
+const SETTLING_STATUSES = new Set([
+  'closed_in_profit',
+  'closed_in_loss',
+  'reached_tp',
+  'reached_sl',
+]);
+
 interface DeletedTradeEvidence {
+  status: string;
   settlementState: string | null;
   settledPnl: { toString(): string } | number | null;
   settledCurrency: string | null;
@@ -92,7 +101,13 @@ export function decideReversal(
   deleted: DeletedTradeEvidence,
   current: { accountCurrency: string; balanceEpoch: number | null },
 ): ReversalDecision {
-  if (deleted.settlementState === SETTLEMENT_STATES.legacyUnknown) {
+  // No evidence on a settled-status close: e.g. closed by a server still on
+  // the previous release after this migration ran. It may have settled, so
+  // treat it like legacy rather than as provably unapplied.
+  const unproven =
+    deleted.settlementState === SETTLEMENT_STATES.legacyUnknown ||
+    (deleted.settlementState === null && SETTLING_STATUSES.has(deleted.status));
+  if (unproven) {
     return deleted.pnl
       ? { kind: 'review', reason: 'legacy_unknown' }
       : { kind: 'none' };
