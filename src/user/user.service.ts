@@ -24,7 +24,10 @@ import { Queue } from 'bullmq';
 import { AnalyticsService } from '../analytics/analytics.service';
 import { SocketSessionRegistry } from '../auth/socket-session-registry.service';
 import { isJournalReminderClaimActive } from '../notifications/journal-reminder-lease';
-import { localDateHour } from '../notifications/journal-reminder.service';
+import {
+  latestReminderDueDate,
+  localDateHour,
+} from '../notifications/journal-reminder.service';
 import {
   assertNoMonetaryHistory,
   canonicalAccountCurrency,
@@ -387,6 +390,7 @@ export class UserService {
               where: { userId: id },
               select: {
                 reminderHour: true,
+                reminderMinute: true,
                 lastReminderLocalDate: true,
                 reminderClaimLocalDate: true,
                 reminderClaimedAt: true,
@@ -394,11 +398,11 @@ export class UserService {
             });
 
             if (preference) {
-              const oldLocal = localDateHour(basisChangedAt, existing.timezone);
               const oldDueDate = latestReminderDueDate(
-                oldLocal.date,
-                oldLocal.hour,
+                basisChangedAt,
                 preference.reminderHour,
+                preference.reminderMinute,
+                existing.timezone,
               );
               const rebasedLocalDate = localDateHour(
                 basisChangedAt,
@@ -414,11 +418,13 @@ export class UserService {
                   where: {
                     userId: id,
                     reminderHour: preference.reminderHour,
+                    reminderMinute: preference.reminderMinute,
                     lastReminderLocalDate: preference.lastReminderLocalDate,
                     reminderClaimLocalDate: preference.reminderClaimLocalDate,
                     reminderClaimedAt: preference.reminderClaimedAt,
                   },
                   data: {
+                    reminderNextCheckAt: basisChangedAt,
                     ...(preference.lastReminderLocalDate === oldDueDate
                       ? { lastReminderLocalDate: rebasedLocalDate }
                       : {}),
@@ -875,14 +881,3 @@ export class UserService {
 }
 
 class TimezoneReminderBasisConflict extends Error {}
-
-function latestReminderDueDate(
-  localDate: string,
-  localHour: number,
-  reminderHour: number,
-): string {
-  if (localHour >= reminderHour) return localDate;
-  const previousDate = new Date(`${localDate}T00:00:00.000Z`);
-  previousDate.setUTCDate(previousDate.getUTCDate() - 1);
-  return previousDate.toISOString().slice(0, 10);
-}

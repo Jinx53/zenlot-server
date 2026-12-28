@@ -338,12 +338,16 @@ model notificationPreference {
   // are set, non-urgent notifications are suppressed inside the window.
   quietHoursStart       String?
   quietHoursEnd         String?
-  // The user's local hour (0-23) at which the daily journaling nudge fires.
-  // Null disables it independently of the `journalReminders` toggle (which the
-  // user controls); default 20:00 local is set when the row is created.
+  // The user-controlled local time (00:00–23:59) for the daily journaling nudge.
+  // Existing preferences retain their hour:00; category toggle disables it.
   reminderHour          Int      @default(20)
+  // Five-minute increments, 00 through 55.
+  reminderMinute        Int      @default(0)
+  // Indexed UTC due pointer (not the user's wall-clock setting). A schedule
+  // change marks this due immediately for recomputation by the background worker.
+  reminderNextCheckAt   DateTime @default(now())
   // The local calendar date (YYYY-MM-DD, user's IANA tz) the journaling reminder
-  // last fired. Lets the hourly job send exactly once per local day — DST-safe
+  // last fired. Lets the minute job send exactly once per local day — DST-safe
   // and idempotent across retries, mirroring drawdownState.lastResetLocalDate.
   lastReminderLocalDate String?
   // The claim date also preserves an undelivered reminder's original due date;
@@ -352,6 +356,8 @@ model notificationPreference {
   reminderClaimedAt      DateTime?
   createdAt             DateTime @default(now())
   updatedAt             DateTime @updatedAt
+
+  @@index([journalReminders, reminderNextCheckAt, userId], map: "notificationPreference_journal_reminder_due_idx")
 }
 
 /// Per-user mutation watermark. Consistent read snapshots do not write this

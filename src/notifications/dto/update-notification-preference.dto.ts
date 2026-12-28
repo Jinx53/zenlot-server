@@ -3,6 +3,7 @@ import {
   IsBoolean,
   IsInt,
   IsOptional,
+  IsDivisibleBy,
   IsString,
   Matches,
   Max,
@@ -54,11 +55,25 @@ export class UpdateNotificationPreferenceDto {
     minimum: 0,
     maximum: 23,
   })
-  @IsOptional()
+  @ValidateIf((_, value) => value !== undefined)
   @IsInt()
   @Min(0)
   @Max(23)
   reminderHour?: number;
+
+  @ApiPropertyOptional({
+    description:
+      'Minute of hour (0–55 in five-minute increments, local time) for the journaling reminder.',
+    minimum: 0,
+    maximum: 55,
+    multipleOf: 5,
+  })
+  @ValidateIf((_, value) => value !== undefined)
+  @IsInt()
+  @Min(0)
+  @Max(55)
+  @IsDivisibleBy(5)
+  reminderMinute?: number;
 
   @ApiPropertyOptional({
     description:
