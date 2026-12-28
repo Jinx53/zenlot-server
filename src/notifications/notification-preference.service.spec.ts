@@ -17,10 +17,14 @@ const basePref = (
     drawdownAlerts: true,
     governanceAlerts: true,
     journalReminders: true,
+    announcements: true,
+    announcementPushEnabled: false,
     journalRemindersEnabledAt: new Date(),
     quietHoursStart: null,
     quietHoursEnd: null,
     reminderHour: 20,
+    reminderMinute: 0,
+    reminderNextCheckAt: new Date(0),
     lastReminderLocalDate: null,
     reminderClaimLocalDate: null,
     reminderClaimedAt: null,
@@ -161,6 +165,58 @@ describe('NotificationPreferenceService.update', () => {
     };
   }
 
+  it('rechecks announcement consent after concurrent opt-out in a combined reminder update', async () => {
+    const existing = basePref({
+      announcements: true,
+      announcementPushEnabled: false,
+    });
+    const { service, prisma } = setup(existing);
+    prisma.notificationPreference.updateMany.mockResolvedValueOnce({
+      count: 0,
+    });
+    prisma.notificationPreference.findUnique
+      .mockResolvedValueOnce(existing)
+      .mockResolvedValueOnce(
+        basePref({ announcements: false, announcementPushEnabled: false }),
+      );
+
+    await expect(
+      service.update('u1', {
+        reminderMinute: 35,
+        announcementPushEnabled: true,
+      }),
+    ).rejects.toThrow('Enable service announcements');
+    expect(prisma.notificationPreference.updateMany).toHaveBeenCalledTimes(1);
+    expect(prisma.notificationPreference.updateMany).toHaveBeenCalledWith({
+      where: expect.objectContaining({
+        announcements: true,
+        announcementPushEnabled: false,
+        reminderHour: 20,
+        reminderMinute: 0,
+      }),
+      data: expect.objectContaining({
+        reminderMinute: 35,
+        announcementPushEnabled: true,
+      }),
+    });
+  });
+
+  it('revalidates consent even on a consent-only save without changing reminder state', async () => {
+    const { service, prisma } = setup(
+      basePref({ reminderMinute: 35, announcementPushEnabled: true }),
+    );
+    await service.update('u1', { announcements: false });
+
+    expect(prisma.notificationPreference.updateMany).toHaveBeenCalledWith({
+      where: expect.objectContaining({
+        announcements: true,
+        announcementPushEnabled: true,
+      }),
+      data: { announcements: false, announcementPushEnabled: false },
+    });
+    expect(prisma.notificationPreference.update).not.toHaveBeenCalled();
+  });
+
   it('records the actual re-enable boundary and clears an older claim', async () => {
     jest.useFakeTimers().setSystemTime(reEnabledAt);
     const { service, prisma } = setup(
@@ -183,6 +239,7 @@ describe('NotificationPreferenceService.update', () => {
       data: {
         journalReminders: true,
         journalRemindersEnabledAt: reEnabledAt,
+        reminderNextCheckAt: reEnabledAt,
         reminderClaimLocalDate: null,
         reminderClaimedAt: null,
       },
@@ -211,12 +268,14 @@ describe('NotificationPreferenceService.update', () => {
         pushEnabled: true,
         journalReminders: true,
         reminderHour: 20,
+        reminderMinute: 0,
         reminderClaimLocalDate: '2026-06-22',
         reminderClaimedAt: new Date('2026-06-22T20:00:00.000Z'),
       },
       data: {
         journalReminders: true,
         reminderHour: 21,
+        reminderNextCheckAt: expect.any(Date),
         reminderClaimLocalDate: null,
         reminderClaimedAt: null,
       },
@@ -241,10 +300,11 @@ describe('NotificationPreferenceService.update', () => {
         pushEnabled: true,
         journalReminders: true,
         reminderHour: 20,
+        reminderMinute: 0,
         reminderClaimLocalDate: '2026-06-23',
         reminderClaimedAt: claimedAt,
       },
-      data: { reminderHour: 21 },
+      data: { reminderHour: 21, reminderNextCheckAt: expect.any(Date) },
     });
   });
 
@@ -270,11 +330,13 @@ describe('NotificationPreferenceService.update', () => {
           pushEnabled: true,
           journalReminders: true,
           reminderHour: 20,
+          reminderMinute: 0,
           reminderClaimLocalDate: '2026-06-23',
           reminderClaimedAt: claimedAt,
         },
         data: {
           reminderHour: 21,
+          reminderNextCheckAt: expect.any(Date),
           reminderClaimLocalDate: null,
           reminderClaimedAt: null,
         },
@@ -298,6 +360,7 @@ describe('NotificationPreferenceService.update', () => {
         pushEnabled: true,
         journalReminders: true,
         reminderHour: 20,
+        reminderMinute: 0,
       },
       data: { reminderHour: 20 },
     });
@@ -330,6 +393,7 @@ describe('NotificationPreferenceService.update', () => {
           pushEnabled: true,
           journalReminders: true,
           reminderHour: 20,
+          reminderMinute: 0,
         },
         data: { reminderHour: 20 },
       },
@@ -342,11 +406,13 @@ describe('NotificationPreferenceService.update', () => {
           pushEnabled: true,
           journalReminders: true,
           reminderHour: 19,
+          reminderMinute: 0,
           reminderClaimLocalDate: '2026-06-22',
           reminderClaimedAt: new Date('2026-06-22T19:00:00.000Z'),
         },
         data: {
           reminderHour: 20,
+          reminderNextCheckAt: expect.any(Date),
           reminderClaimLocalDate: null,
           reminderClaimedAt: null,
         },
@@ -382,11 +448,13 @@ describe('NotificationPreferenceService.update', () => {
           pushEnabled: true,
           journalReminders: true,
           reminderHour: 20,
+          reminderMinute: 0,
           reminderClaimLocalDate: null,
           reminderClaimedAt: null,
         },
         data: {
           reminderHour: 21,
+          reminderNextCheckAt: expect.any(Date),
           reminderClaimLocalDate: null,
           reminderClaimedAt: null,
         },
@@ -400,12 +468,63 @@ describe('NotificationPreferenceService.update', () => {
           pushEnabled: true,
           journalReminders: true,
           reminderHour: 20,
+          reminderMinute: 0,
           reminderClaimLocalDate: '2026-06-23',
           reminderClaimedAt: claimedAt,
         },
-        data: { reminderHour: 21 },
+        data: { reminderHour: 21, reminderNextCheckAt: expect.any(Date) },
       },
     );
+  });
+
+  it('keeps minutes when an older client saves the existing hour', async () => {
+    const { service, prisma } = setup(basePref({ reminderMinute: 35 }));
+    await service.update('u1', { reminderHour: 20, coachingReady: false });
+    expect(prisma.notificationPreference.updateMany).toHaveBeenCalledWith({
+      where: {
+        userId: 'u1',
+        pushEnabled: true,
+        journalReminders: true,
+        reminderHour: 20,
+        reminderMinute: 35,
+      },
+      data: { reminderHour: 20, coachingReady: false },
+    });
+  });
+
+  it('resets minutes only if an older client actually changes the hour', async () => {
+    const { service, prisma } = setup(basePref({ reminderMinute: 35 }));
+    await service.update('u1', { reminderHour: 21 });
+    expect(prisma.notificationPreference.updateMany).toHaveBeenCalledWith({
+      where: expect.objectContaining({ reminderHour: 20, reminderMinute: 35 }),
+      data: expect.objectContaining({
+        reminderHour: 21,
+        reminderMinute: 0,
+        reminderNextCheckAt: expect.any(Date),
+      }),
+    });
+  });
+
+  it('invalidates due time on a minute-only edit without erasing the live lease', async () => {
+    const claimedAt = new Date('2026-06-23T20:00:00.000Z');
+    jest.useFakeTimers().setSystemTime(new Date('2026-06-23T20:05:00.000Z'));
+    const { service, prisma } = setup(
+      basePref({
+        reminderClaimLocalDate: '2026-06-23',
+        reminderClaimedAt: claimedAt,
+      }),
+    );
+    await service.update('u1', { reminderMinute: 35 });
+    expect(prisma.notificationPreference.updateMany).toHaveBeenCalledWith({
+      where: expect.objectContaining({
+        reminderMinute: 0,
+        reminderClaimedAt: claimedAt,
+      }),
+      data: {
+        reminderMinute: 35,
+        reminderNextCheckAt: new Date('2026-06-23T20:05:00.000Z'),
+      },
+    });
   });
 
   it('does not clear a persisted claim for an unrelated preference update', async () => {
@@ -469,6 +588,7 @@ describe('NotificationPreferenceService.update', () => {
       data: {
         journalReminders: true,
         journalRemindersEnabledAt: reEnabledAt,
+        reminderNextCheckAt: reEnabledAt,
         reminderClaimLocalDate: null,
         reminderClaimedAt: null,
       },
@@ -518,6 +638,7 @@ describe('NotificationPreferenceService.update', () => {
         data: {
           journalReminders: true,
           journalRemindersEnabledAt: reEnabledAt,
+          reminderNextCheckAt: reEnabledAt,
           reminderClaimLocalDate: null,
           reminderClaimedAt: null,
         },

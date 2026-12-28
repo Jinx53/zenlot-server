@@ -60,16 +60,16 @@ export class NotificationPreferenceService {
     // opt-in. A later inbox re-enable must not silently reactivate phone alerts.
     if (dto.announcements === false)
       dto = { ...dto, announcementPushEnabled: false };
-    if (
-      dto.announcementPushEnabled === true &&
-      !(dto.announcements ?? existing.announcements)
-    ) {
-      throw new BadRequestException(
-        'Enable service announcements before opting in to phone alerts',
-      );
-    }
+    const changesAnnouncementConsent =
+      dto.announcements !== undefined ||
+      dto.announcementPushEnabled !== undefined;
 
-    if (dto.journalReminders !== true && dto.reminderHour === undefined) {
+    if (
+      !changesAnnouncementConsent &&
+      dto.journalReminders !== true &&
+      dto.reminderHour === undefined &&
+      dto.reminderMinute === undefined
+    ) {
       return this.prisma.notificationPreference.update({
         where: { userId },
         data: { ...dto },
@@ -78,8 +78,19 @@ export class NotificationPreferenceService {
 
     // Only the category controls inbox reminder eligibility/scheduling. Master
     // alert changes neither reset the claim nor move the opt-in boundary.
-    // Preserve compare-and-swap for concurrent category/hour changes.
+    // Preserve compare-and-swap for concurrent category/hour changes and
+    // service-announcement consent. Revalidate consent after every failed CAS
+    // so a concurrent opt-out cannot turn an opt-in into a database CHECK error
+    // or allow an outdated implicit opt-in to proceed.
     for (let attempt = 0; attempt < 5; attempt += 1) {
+      if (
+        dto.announcementPushEnabled === true &&
+        !(dto.announcements ?? existing.announcements)
+      ) {
+        throw new BadRequestException(
+          'Enable service announcements before opting in to phone alerts',
+        );
+      }
       const remindersWereEnabled = existing.journalReminders;
       const remindersWillBeEnabled =
         dto.journalReminders ?? existing.journalReminders;
@@ -88,21 +99,40 @@ export class NotificationPreferenceService {
       const reminderHourChanged =
         dto.reminderHour !== undefined &&
         dto.reminderHour !== existing.reminderHour;
-      const claimMustBeRevalidated = reminderHourChanged;
+      // Old clients save the hour on every settings save but do not know the
+      // minute field. Keep a saved minute on unrelated saves; if an old client
+      // really changes the hour, its displayed HH:00 is the intended time.
+      const oldClientChangedHour =
+        reminderHourChanged && dto.reminderMinute === undefined;
+      const nextMinute = oldClientChangedHour ? 0 : dto.reminderMinute;
+      const reminderMinuteChanged =
+        nextMinute !== undefined && nextMinute !== existing.reminderMinute;
+      const claimMustBeRevalidated =
+        reminderHourChanged || reminderMinuteChanged;
+      const basisChangedAt = new Date();
       const preserveActiveBasisChangeClaim =
-        reminderHourChanged &&
+        claimMustBeRevalidated &&
         isJournalReminderClaimActive(
           existing.reminderClaimLocalDate,
           existing.reminderClaimedAt,
-          new Date(),
+          basisChangedAt,
         );
       const update = await this.prisma.notificationPreference.updateMany({
         where: {
           userId,
           pushEnabled: existing.pushEnabled,
           journalReminders: existing.journalReminders,
-          ...(dto.reminderHour !== undefined
-            ? { reminderHour: existing.reminderHour }
+          ...(changesAnnouncementConsent
+            ? {
+                announcements: existing.announcements,
+                announcementPushEnabled: existing.announcementPushEnabled,
+              }
+            : {}),
+          ...(dto.reminderHour !== undefined || dto.reminderMinute !== undefined
+            ? {
+                reminderHour: existing.reminderHour,
+                reminderMinute: existing.reminderMinute,
+              }
             : {}),
           ...(claimMustBeRevalidated
             ? {
@@ -113,6 +143,12 @@ export class NotificationPreferenceService {
         },
         data: {
           ...dto,
+          ...(oldClientChangedHour && existing.reminderMinute !== 0
+            ? { reminderMinute: 0 }
+            : {}),
+          ...(journalRemindersReEnabled || claimMustBeRevalidated
+            ? { reminderNextCheckAt: basisChangedAt }
+            : {}),
           ...((journalRemindersReEnabled || claimMustBeRevalidated) &&
           !preserveActiveBasisChangeClaim
             ? {
@@ -121,7 +157,7 @@ export class NotificationPreferenceService {
               }
             : {}),
           ...(journalRemindersReEnabled
-            ? { journalRemindersEnabledAt: new Date() }
+            ? { journalRemindersEnabledAt: basisChangedAt }
             : {}),
         },
       });

@@ -509,6 +509,7 @@ integration('notification inbox (disposable PostgreSQL)', () => {
         data: {
           userId,
           reminderHour: local.hour,
+          reminderNextCheckAt: now,
           journalRemindersEnabledAt: boundary,
           ...overrides,
         },
@@ -629,6 +630,7 @@ integration('notification inbox (disposable PostgreSQL)', () => {
       data: {
         userId,
         reminderHour: local.hour,
+        reminderNextCheckAt: now,
         journalRemindersEnabledAt: new Date(Date.now() - 2 * 86400000),
         reminderClaimLocalDate: local.date,
         reminderClaimedAt: prior,
@@ -728,6 +730,7 @@ integration('notification inbox (disposable PostgreSQL)', () => {
       data: {
         userId,
         reminderHour: due.hour,
+        reminderNextCheckAt: now,
         journalRemindersEnabledAt: new Date(Date.now() - 2 * 86400000),
       },
     });
