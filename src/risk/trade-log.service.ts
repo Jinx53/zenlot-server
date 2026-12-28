@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   Injectable,
+  Optional,
   Logger,
   NotFoundException,
   UnprocessableEntityException,
@@ -17,6 +18,13 @@ import { RiskProfileService } from './risk-profile.service';
 import { calculatePnL, calculateRMultiple } from './engine';
 import { executionToDirection, isRiskTracked } from './risk.mapper';
 import { LogTradeDto } from './dto/log-trade.dto';
+import { TRADE_JOURNAL_COUNT } from '../attachments/attachment-projections';
+import {
+  prepareTradeDeletion,
+  JournalDisposition,
+} from '../attachments/keep-trade-note';
+import { TagLibraryService } from '../tags/tag-library.service';
+import { validatedTags } from '../tags/tag-values';
 import { assertTradeNoteHasNoTable } from '../journal/journal-tables.util';
 import {
   COACHING_QUEUE,
@@ -70,6 +78,7 @@ export class TradeLogService {
     private readonly postTradeGrading: PostTradeGradingService,
     private readonly quoteGateway: QuoteGateway,
     @InjectQueue(COACHING_QUEUE) private readonly coachingQueue: Queue,
+    @Optional() private readonly tagLibrary?: TagLibraryService,
   ) {}
 
   /**
@@ -92,6 +101,7 @@ export class TradeLogService {
   ): Promise<trade> {
     // Trade notes can't hold tables (SCRUM-85); refuse before any write.
     assertTradeNoteHasNoTable(dto.editorState);
+    const tags = validatedTags(dto.tags ?? []);
     const { calculation, governance } =
       await this.riskCalculationService.calculate(
         userId,
@@ -151,7 +161,7 @@ export class TradeLogService {
     // both creates inside the same transaction prevents an orphaned trade when
     // governance persistence fails, and prevents retries from duplicating the
     // journal entry without its audit trail.
-    const { created, log } = await this.prisma.$transaction(async (tx) => {
+    const write = async (tx: Prisma.TransactionClient) => {
       const current = await lockAccountCurrency(tx, userId);
       assertAccountCurrencyMatches(current.accountCurrency, accountCurrency);
       const created = await tx.trade.create({
@@ -183,7 +193,7 @@ export class TradeLogService {
           overridden,
           plainText: dto.plainText ?? null,
           editorState: dto.editorState ?? null,
-          tags: dto.tags ?? [],
+          tags,
         },
       });
 
@@ -205,7 +215,11 @@ export class TradeLogService {
       });
 
       return { created, log };
-    });
+    };
+    const { created, log } =
+      this.tagLibrary && tags.length
+        ? await this.tagLibrary.mutate(userId, tags, write)
+        : await this.prisma.$transaction(write);
 
     // Phase 2 soft-gate (decision #2 — warn, never block). If the client passed
     // a pre-trade checklistId, link that checklist + its evaluation to this
@@ -272,6 +286,7 @@ export class TradeLogService {
         tradeId: created.id,
         governanceLogId: log.id,
         symbol: calculation.symbol,
+        occurredAt: log.createdAt,
       });
     }
 
@@ -389,6 +404,8 @@ export class TradeLogService {
             dailyBreached: true,
             weeklyBreached: true,
             monthlyBreached: true,
+            lastResetLocalDate: true,
+            updatedAt: true,
           },
         });
 
@@ -402,9 +419,17 @@ export class TradeLogService {
       },
     );
 
-    // Push: drawdown circuit breaker(s) this close newly tripped. Best-effort.
+    // The breaker trips in the settlement, not at a trader-supplied historical
+    // close date. Use the timestamp persisted on the post-settlement row.
     for (const period of newlyBreachedPeriods(before, after)) {
-      void this.notifications.notifyDrawdownBreach(userId, period);
+      if (after) {
+        void this.notifications.notifyDrawdownBreach(
+          userId,
+          period,
+          after.updatedAt,
+          after.lastResetLocalDate,
+        );
+      }
     }
 
     // Emit trade-closed event so clients update trade history and analytics.
@@ -682,6 +707,8 @@ export class TradeLogService {
             dailyBreached: true,
             weeklyBreached: true,
             monthlyBreached: true,
+            lastResetLocalDate: true,
+            updatedAt: true,
           },
         });
 
@@ -695,9 +722,17 @@ export class TradeLogService {
       },
     );
 
-    // Push: drawdown circuit breaker(s) this close newly tripped. Best-effort.
+    // The breaker trips in the settlement, not at a trader-supplied historical
+    // close date. Use the timestamp persisted on the post-settlement row.
     for (const period of newlyBreachedPeriods(before, after)) {
-      void this.notifications.notifyDrawdownBreach(userId, period);
+      if (after) {
+        void this.notifications.notifyDrawdownBreach(
+          userId,
+          period,
+          after.updatedAt,
+          after.lastResetLocalDate,
+        );
+      }
     }
 
     // Emit trade-closed event so the client (TradeProvider) updates tradeHistory
@@ -732,17 +767,49 @@ export class TradeLogService {
   async deleteTrade(
     userId: string,
     tradeId: string,
+    disposition?: JournalDisposition,
+    expectedHasJournal?: false,
   ): Promise<DeleteTradeResult> {
-    const existing = await this.prisma.trade.findFirst({
-      where: { id: tradeId, userId },
-    });
-    if (!existing) {
-      throw new NotFoundException('Trade not found');
-    }
-
     return this.prisma.$transaction(async (tx) => {
       const { accountCurrency } = await lockAccountCurrency(tx, userId);
+      // Lock before reading the trade and its relations. Finalize uses the
+      // same lock order. FK inserts of separately linked journals cannot race
+      // between checking protection and deleting the parent row.
+      await tx.$queryRaw`SELECT id FROM "trade" WHERE id = ${tradeId} AND "userId" = ${userId} FOR UPDATE`;
+      const existing = await tx.trade.findFirst({
+        where: { id: tradeId, userId },
+        include: TRADE_JOURNAL_COUNT,
+      });
+      if (!existing) {
+        const receipt = disposition
+          ? await tx.tradeDeletionReceipt.findFirst({
+              where: { tradeId, userId, disposition },
+            })
+          : null;
+        if (!receipt) throw new NotFoundException('Trade not found');
+        // A retried delete: the balance step already ran (or didn't) the
+        // first time and is never repeated.
+        return {
+          deleted: true as const,
+          balanceReversed: false,
+          balanceReviewRequired: false,
+          ...(receipt.keptJournalId
+            ? { keptJournalId: receipt.keptJournalId }
+            : {}),
+        };
+      }
+      const keptJournalId = await prepareTradeDeletion(
+        tx,
+        existing,
+        disposition,
+        expectedHasJournal,
+      );
       const deleted = await tx.trade.delete({ where: { id: tradeId, userId } });
+      if (disposition) {
+        await tx.tradeDeletionReceipt.create({
+          data: { tradeId, userId, disposition, keptJournalId },
+        });
+      }
       if (deleted.brokerExecutionKey) {
         // Remember the deliberate removal so a later re-import offers this
         // execution for review instead of silently bringing it back.
@@ -761,6 +828,7 @@ export class TradeLogService {
         accountCurrency,
         balanceEpoch: profile ? (profile.balanceEpoch ?? 0) : null,
       });
+      const kept = keptJournalId ? { keptJournalId } : {};
 
       if (decision.kind === 'reverse') {
         // Inverse of settleRealizedPnL: undo the balance increment and
@@ -779,9 +847,10 @@ export class TradeLogService {
           },
         });
         return {
-          deleted: true,
+          deleted: true as const,
           balanceReversed: true,
           balanceReviewRequired: false,
+          ...kept,
         };
       }
       if (decision.kind === 'review') {
@@ -789,16 +858,18 @@ export class TradeLogService {
           `Trade ${tradeId} deleted without balance reversal (${decision.reason})`,
         );
         return {
-          deleted: true,
+          deleted: true as const,
           balanceReversed: false,
           balanceReviewRequired: true,
           balanceReviewReason: decision.reason,
+          ...kept,
         };
       }
       return {
-        deleted: true,
+        deleted: true as const,
         balanceReversed: false,
         balanceReviewRequired: false,
+        ...kept,
       };
     });
   }
@@ -812,6 +883,8 @@ export interface DeleteTradeResult {
    * balance was left unchanged and the user should check it. */
   balanceReviewRequired: boolean;
   balanceReviewReason?: ReversalReviewReason;
+  /** Set when the trade's journal was kept as a standalone note. */
+  keptJournalId?: string;
 }
 
 interface BreachFlags {

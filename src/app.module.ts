@@ -27,6 +27,10 @@ import { NotificationsModule } from './notifications/notifications.module';
 import { SentryModule, SentryGlobalFilter } from '@sentry/nestjs/setup';
 import { APP_FILTER } from '@nestjs/core';
 import { AdminModule } from './admin/admin.module';
+import { AttachmentsModule } from './attachments/attachments.module';
+import { TagsModule } from './tags/tags.module';
+import { CalendarModule } from './calendar/calendar.module';
+import { MarketingModule } from './marketing/marketing.module';
 import { ImportModule } from './import/import.module';
 
 // Run every @Processor on the shared worker connection (see
@@ -66,6 +70,7 @@ function getEnvFilePath(): string[] {
     UserModule,
     AuthModule,
     JournalModule,
+    AttachmentsModule,
     PriceFeedModule,
     JobsModule,
     PrismaModule,
@@ -103,6 +108,9 @@ function getEnvFilePath(): string[] {
     }),
     QuoteModule,
     AdminModule,
+    CalendarModule,
+    TagsModule,
+    MarketingModule,
     ImportModule,
   ],
   controllers: [AppController],

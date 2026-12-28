@@ -11,6 +11,7 @@ export enum NotificationCategory {
   GovernanceAlert = 'governanceAlerts',
   JournalReminder = 'journalReminders',
   BehavioralReport = 'behavioralReports',
+  Announcement = 'announcements',
 }
 
 /**
@@ -45,4 +46,5 @@ export const CATEGORY_PREFERENCE_KEY: Record<NotificationCategory, string> = {
   [NotificationCategory.GovernanceAlert]: 'governanceAlerts',
   [NotificationCategory.JournalReminder]: 'journalReminders',
   [NotificationCategory.BehavioralReport]: 'behavioralReports',
+  [NotificationCategory.Announcement]: 'announcements',
 };

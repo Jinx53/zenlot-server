@@ -6,9 +6,9 @@ flag defaults off.
 
 ## Order
 
-1. Deploy the settlement-evidence PR (`20261225160000_trade_settlement_evidence`)
+1. Deploy the settlement-evidence PR (`20261228180000_trade_settlement_evidence`)
    and its migration first. Nothing else depends on the import being on.
-2. Deploy this PR and run `20261225170000_mt4_import` (additive; plan fields
+2. Deploy this PR and run `20261228181000_mt4_import` (additive; plan fields
    become nullable, manual validation is unchanged). Flags stay off.
 3. Ship app builds that send `x-zenlot-trade-contract: 2`. Older builds never
    receive imported trades (they are filtered out of `/trade` responses).

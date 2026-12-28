@@ -4,6 +4,8 @@ import axios, { AxiosError } from 'axios';
 import { inspect } from 'node:util';
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
+import { RateResolverService } from '../risk/rate-resolver.service';
+import { computeRiskCalculation } from '../risk/engine';
 import { QuoteService } from './quote.service';
 import { FX_MARKET_QUOTE, FX_QUOTE } from './interface/quote.interface';
 import { fmpList } from './dto/quote-list.dto';
@@ -157,6 +159,78 @@ describe('QuoteService', () => {
     expect(fxQuote.fxRate).toHaveBeenCalledTimes(2);
 
     nowSpy.mockRestore();
+  });
+
+  it('keeps raw currency-conversion precision without changing entry quote formatting', async () => {
+    fxQuote.fxRate.mockResolvedValue({ price: 0.0064 });
+    const symbol = { base: 'JPY', quote: 'USD' };
+    await expect(service.fxRate(symbol)).resolves.toEqual({ price: 0.006 });
+    await expect(service.cachedFxRate(symbol)).resolves.toEqual({
+      price: 0.0064,
+    });
+    const rate = await new RateResolverService(service).resolveExchangeRate(
+      'EURJPY',
+      'USD',
+    );
+    const calc = computeRiskCalculation({
+      pair: 'EURJPY',
+      direction: 'long',
+      entryPrice: 160,
+      stopPrice: 159.5,
+      accountBalance: 10000,
+      maxRiskPct: 1,
+      exchangeRate: rate,
+    });
+    expect(rate).toBe(0.0064);
+    expect(calc.recommendedLotSizeRounded).toBe(0.31);
+    expect(calc.actualCapitalExposure).toBeCloseTo(99.2, 8);
+    expect(fxQuote.fxRate).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([0, -1, NaN, Infinity])(
+    'never caches an invalid provider conversion price %s',
+    async (price) => {
+      fxQuote.fxRate
+        .mockResolvedValueOnce({ price })
+        .mockResolvedValueOnce({ price: 0.0064 });
+      const symbol = { base: 'JPY', quote: 'USD' };
+      await expect(service.cachedFxRate(symbol)).rejects.toThrow(
+        'FX rate request failed',
+      );
+      await expect(service.cachedFxRate(symbol)).resolves.toEqual({
+        price: 0.0064,
+      });
+      expect(fxQuote.fxRate).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('expires a derived inverse rate at its original source age, even when derived during outage', async () => {
+    const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(0);
+    try {
+      const inverse = { base: 'USD', quote: 'JPY' };
+      const direct = { base: 'JPY', quote: 'USD' };
+      fxQuote.fxRate.mockResolvedValueOnce({ price: 156.25 });
+      await service.cachedFxRate(inverse);
+
+      // Direct and inverse refresh fail; the latter still has a bounded stale quote.
+      nowSpy.mockReturnValue(60 * 60 * 1000 - 1);
+      fxQuote.fxRate.mockRejectedValue(new Error('provider unavailable'));
+      const resolver = new RateResolverService(service);
+      expect(await resolver.resolveExchangeRate('EURJPY', 'USD')).toBeCloseTo(
+        0.0064,
+        12,
+      );
+      await expect(service.cachedFxRate(direct)).resolves.toEqual({
+        price: 0.0064,
+      });
+
+      nowSpy.mockReturnValue(60 * 60 * 1000 + 1);
+      await expect(
+        resolver.resolveExchangeRate('EURJPY', 'USD'),
+      ).rejects.toMatchObject({ status: 503 });
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 
   it('shares one in-flight cachedFxRate fetch across concurrent callers', async () => {

@@ -6,6 +6,10 @@ import { lockAccountCurrency } from '../risk/account-currency-integrity';
 import { SETTLEMENT_STATES } from '../risk/settlement-evidence';
 import { countItems } from './import-preview';
 import {
+  TRADE_JOURNAL_COUNT,
+  withTradeJournalCount,
+} from '../attachments/attachment-projections';
+import {
   IMPORTED_SOURCE,
   ImportError,
   RECEIPT_STATUS as S,
@@ -71,7 +75,12 @@ export class ImportUndoService {
         id: { in: items.map((i) => i.tradeId).filter((x): x is string => !!x) },
       },
       include: {
-        _count: { select: { journal: true, setupPatternUsages: true } },
+        _count: {
+          select: {
+            ...TRADE_JOURNAL_COUNT._count.select,
+            setupPatternUsages: true,
+          },
+        },
       },
     });
     const byId = new Map(trades.map((t) => [t.id, t]));
@@ -91,11 +100,12 @@ export class ImportUndoService {
       if (!unchanged)
         return { ...base, outcome: 'conflict', reason: 'edited_after_import' };
       if (action === 'remove') {
+        // Notes, reflections, attachments, linked journals, tags, favourites
+        // or setups added after the import are the user's work: never lost.
         const hasUserWork =
-          !!trade.plainText?.trim() ||
-          !!trade.editorState ||
+          withTradeJournalCount(trade).hasJournal ||
           trade.tags.length > 0 ||
-          trade._count.journal > 0 ||
+          trade.journalIsFavorite ||
           trade._count.setupPatternUsages > 0;
         if (hasUserWork)
           return { ...base, outcome: 'conflict', reason: 'has_user_work' };

@@ -15,6 +15,8 @@ type Row = {
   journalReminders: boolean;
   journalRemindersEnabledAt: Date;
   reminderHour: number;
+  reminderMinute: number;
+  reminderNextCheckAt: Date;
   quietHoursStart: number | null;
   quietHoursEnd: number | null;
   lastReminderLocalDate: string | null;
@@ -78,6 +80,8 @@ function setup() {
     journalReminders: true,
     journalRemindersEnabledAt: new Date('2026-06-23T00:00:00.000Z'),
     reminderHour: 20,
+    reminderMinute: 0,
+    reminderNextCheckAt: new Date(0),
     quietHoursStart: null,
     quietHoursEnd: null,
     lastReminderLocalDate: null,
@@ -93,6 +97,7 @@ function setup() {
     notificationPreference: {
       findMany: jest.fn(() => Promise.resolve([snapshot()])),
       findUnique: jest.fn(() => Promise.resolve(snapshot())),
+      findFirst: jest.fn(() => Promise.resolve(snapshot())),
       updateMany: jest.fn(
         ({ where, data }: { where: Where; data: Partial<Row> }) => {
           const kind = writeKind(data);

@@ -14,8 +14,8 @@ datasource db {
 }
 
 model trade {
-  id                    String               @id @default(uuid())
-  user                  user                 @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  id                    String                   @id @default(uuid())
+  user                  user                     @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
   symbol                String
   userId                String
   entry                 Float
@@ -32,28 +32,32 @@ model trade {
   takeProfit            Json
   plainText             String?
   editorState           String?
-  status                String               @default("open")
+  reflection            String?
+  reflectionPlainText   String?
+  reflectedAt           DateTime?
+  journalIsFavorite     Boolean                  @default(false)
+  status                String                   @default("open")
   closedAt              DateTime?
   closedPrice           Float?
   closedExchangeRate    Float?
   closedReason          String?
-  isAutoClosed          Boolean              @default(false)
+  isAutoClosed          Boolean                  @default(false)
   // Risk Engine (Phase 1) — populated when a trade is sized/logged/closed via the risk engine.
   capitalExposure       Float?
   capitalExposurePct    Float?
   governanceStatus      String?
   // True when the user knowingly logged this trade despite a blocking governance
   // rule (this is a journal, not an execution platform — rules warn, never block).
-  overridden            Boolean              @default(false)
+  overridden            Boolean                  @default(false)
   // The original trade P&L was recorded but was not applied to live account balances.
-  balanceReviewRequired Boolean              @default(false)
+  balanceReviewRequired Boolean                  @default(false)
   pnl                   Float?
   // Settlement evidence (SCRUM-94). What a close actually applied to the live
   // balance, written in the same transaction as the balance change. Deletes
   // reverse only a verified settledPnl, never pnl.
   // settlementState: verified_applied | verified_not_applied | legacy_unknown
   // (null while the trade is open).
-  settledPnl            Decimal?             @db.Decimal(18, 2)
+  settledPnl            Decimal?                 @db.Decimal(18, 2)
   settledCurrency       String?
   settlementState       String?
   settledAt             DateTime?
@@ -62,8 +66,8 @@ model trade {
   settledBalanceEpoch   Int?
   // MetaTrader import (SCRUM-94). Manual trades keep source = manual and null
   // broker identity, so the unique pair below never constrains them.
-  source                String               @default("manual") // manual | file_import (later ea_webhook)
-  brokerLink            brokerLink?          @relation(fields: [brokerLinkId], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  source                String                   @default("manual") // manual | file_import (later ea_webhook)
+  brokerLink            brokerLink?              @relation(fields: [brokerLinkId], references: [id], onDelete: SetNull, onUpdate: NoAction)
   brokerLinkId          String?
   brokerExecutionKey    String?
   brokerTicket          String?
@@ -71,10 +75,10 @@ model trade {
   executionFingerprint  String?
   // Broker amounts exactly as reported, in brokerReportCurrency. pnl holds the
   // broker profit; attributed swap rows are information only (PRD D3).
-  brokerProfit          Decimal?             @db.Decimal(18, 2)
-  brokerCommission      Decimal?             @db.Decimal(18, 2)
-  brokerTax             Decimal?             @db.Decimal(18, 2)
-  brokerSwap            Decimal?             @db.Decimal(18, 2)
+  brokerProfit          Decimal?                 @db.Decimal(18, 2)
+  brokerCommission      Decimal?                 @db.Decimal(18, 2)
+  brokerTax             Decimal?                 @db.Decimal(18, 2)
+  brokerSwap            Decimal?                 @db.Decimal(18, 2)
   brokerReportCurrency  String?
   // Original broker values (times, symbol, levels at close, exit reason).
   brokerProvenance      Json?
@@ -82,22 +86,25 @@ model trade {
   // Phase 2 (Trade Evaluation) — stop adjustments logged after open. Each entry:
   // { ts: ISO8601, oldStop: number, newStop: number, reason: string }. The
   // execution grader reads this to detect widened/tightened stops.
-  stopAdjustments       Json                 @default("[]")
+  stopAdjustments       Json                     @default("[]")
   // The Risk Engine's suggested lot at log time, retained for inconsistent_sizing
   // behavioral detection (compares actual lot vs. suggestion).
   suggestedLot          Float?
-  createdAt             DateTime             @default(now())
-  updatedAt             DateTime             @updatedAt
+  createdAt             DateTime                 @default(now())
+  updatedAt             DateTime                 @updatedAt
   journal               journal[]
+  attachments           journalAttachment[]
   preTradeChecklists    preTradeChecklist[]
   preTradeEvaluations   preTradeEvaluation[]
   executionGrades       executionGrade[]
   tradeVerdicts         tradeVerdict[]
   setupPatternUsages    setupPatternUsage[]
+  reflectionReceipts    tradeReflectionReceipt[]
 
   @@unique([brokerLinkId, brokerExecutionKey])
   @@index([userId])
   @@index([status, symbol])
+  @@index([userId, reflectedAt, closedAt, id])
   @@index([userId, closedAt, id])
 }
 
@@ -170,23 +177,93 @@ model governanceLog {
 }
 
 model journal {
-  id          String   @id @default(uuid())
-  userId      String
-  symbol      String
-  title       String?
-  tradeId     String?
-  plainText   String?
-  trade       trade?   @relation(fields: [tradeId], references: [id], onDelete: Cascade)
-  editorState String?
-  tags        String[]
-  author      user     @relation("UserJournal", fields: [userId], references: [id], onDelete: Cascade)
-  isPinned    Boolean? @default(false)
-  isArchived  Boolean? @default(false)
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  id              String              @id @default(uuid())
+  clientRequestId String?
+  userId          String
+  symbol          String
+  title           String?
+  tradeId         String?
+  plainText       String?
+  trade           trade?              @relation(fields: [tradeId], references: [id], onDelete: Cascade)
+  editorState     String?
+  tags            String[]
+  author          user                @relation("UserJournal", fields: [userId], references: [id], onDelete: Cascade)
+  isPinned        Boolean?            @default(false)
+  isArchived      Boolean?            @default(false)
+  isFavorite      Boolean             @default(false)
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+  attachments     journalAttachment[]
 
+  @@unique([userId, clientRequestId])
   @@index([userId])
   @@index([tradeId])
+}
+
+/// SCRUM-86: pending uploads have neither owner resource; ready files have exactly one.
+model journalAttachment {
+  id              String    @id
+  userId          String
+  user            user      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  journalId       String?
+  journal         journal?  @relation(fields: [journalId], references: [id], onDelete: Cascade)
+  tradeId         String?
+  trade           trade?    @relation(fields: [tradeId], references: [id], onDelete: Cascade)
+  objectKey       String    @unique
+  uploadKey       String    @unique
+  filename        String
+  contentType     String
+  byteSize        Int
+  status          String    @default("pending")
+  createdAt       DateTime  @default(now())
+  uploadExpiresAt DateTime
+  verifiedAt      DateTime?
+
+  @@index([userId, status])
+  @@index([journalId, status])
+  @@index([tradeId, status])
+  @@index([status, createdAt])
+}
+
+/// Durable storage-delete outbox: intentionally no owner FK so account cascades
+/// cannot discard object cleanup work.
+model attachmentDeletion {
+  objectKey String   @id
+  notBefore DateTime
+  attempts  Int      @default(0)
+
+  @@index([notBefore])
+}
+
+/// An opaque retired upload UUID prevents a canceled/offline retry from
+/// recreating an entry. No user or file metadata is retained.
+model retiredAttachmentAttempt {
+  id        String   @id
+  retiredAt DateTime @default(now())
+}
+
+/// Bounded, owner-local cancellation before an attempt is initialized.
+/// No global tombstone is written for an arbitrary missing ID.
+model attachmentCancellation {
+  userId    String
+  attemptId String
+  expiresAt DateTime
+  user      user     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, attemptId])
+  @@index([expiresAt])
+  @@index([userId, expiresAt])
+}
+
+model tradeDeletionReceipt {
+  tradeId       String   @id
+  userId        String
+  user          user     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  disposition   String
+  keptJournalId String?
+  createdAt     DateTime @default(now())
+
+  @@index([userId])
 }
 
 model user {
@@ -206,6 +283,9 @@ model user {
   theme                        String                        @default("system")
   rules                        Json
   journalEntries               journal[]                     @relation("UserJournal")
+  attachments                  journalAttachment[]
+  attachmentCancellations      attachmentCancellation[]
+  tradeDeletionReceipts        tradeDeletionReceipt[]
   createdAt                    DateTime                      @default(now())
   updatedAt                    DateTime                      @updatedAt
   trade                        trade[]
@@ -233,13 +313,18 @@ model user {
   brokerLink                   brokerLink?
   importReceipts               importReceipt[]
   importWebCodes               importWebCode[]
+  broadcastRecipients          adminBroadcastRecipient[]
+  testBroadcasts               adminBroadcast[]              @relation("BroadcastTestRecipient")
   notificationPreference       notificationPreference?
+  notificationInboxState       notificationInboxState?
+  notificationInboxItems       notificationInboxItem[]
   tradingPlans                 tradingPlan[]
   preTradeChecklists           preTradeChecklist[]
   preTradeEvaluations          preTradeEvaluation[]
   executionGrades              executionGrade[]
   tradeVerdicts                tradeVerdict[]
   behavioralReports            behavioralReport[]
+  tagLibraryRevision           tagLibraryRevision?
   customSetupPatterns          customSetupPattern[]
   setupPatternUsages           setupPatternUsage[]
 }
@@ -289,16 +374,23 @@ model notificationPreference {
   journalRemindersEnabledAt DateTime  @default(now())
   // Weekly behavioral-intelligence review push (Phase 2 Inc 3). On by default.
   behavioralReports         Boolean   @default(true)
+  // Service announcements are in-app by default. Device alerts require explicit opt-in.
+  announcements             Boolean   @default(true)
+  announcementPushEnabled   Boolean   @default(false)
   // Optional quiet-hours window in the user's local time, "HH:mm" 24h. When both
   // are set, non-urgent notifications are suppressed inside the window.
   quietHoursStart           String?
   quietHoursEnd             String?
-  // The user's local hour (0-23) at which the daily journaling nudge fires.
-  // Null disables it independently of the `journalReminders` toggle (which the
-  // user controls); default 20:00 local is set when the row is created.
+  // The user-controlled local time (00:00–23:59) for the daily journaling nudge.
+  // Existing preferences retain their hour:00; category toggle disables it.
   reminderHour              Int       @default(20)
+  // Five-minute increments, 00 through 55.
+  reminderMinute            Int       @default(0)
+  // Indexed UTC due pointer (not the user's wall-clock setting). A schedule
+  // change marks this due immediately for recomputation by the background worker.
+  reminderNextCheckAt       DateTime  @default(now())
   // The local calendar date (YYYY-MM-DD, user's IANA tz) the journaling reminder
-  // last fired. Lets the hourly job send exactly once per local day — DST-safe
+  // last fired. Lets the minute job send exactly once per local day — DST-safe
   // and idempotent across retries, mirroring drawdownState.lastResetLocalDate.
   lastReminderLocalDate     String?
   // The claim date also preserves an undelivered reminder's original due date;
@@ -307,6 +399,42 @@ model notificationPreference {
   reminderClaimedAt         DateTime?
   createdAt                 DateTime  @default(now())
   updatedAt                 DateTime  @updatedAt
+
+  @@index([journalReminders, reminderNextCheckAt, userId], map: "notificationPreference_journal_reminder_due_idx")
+}
+
+/// Per-user mutation watermark. Consistent read snapshots do not write this
+/// row; the client orders by version then database snapshotAt for expiry.
+model notificationInboxState {
+  userId  String @id
+  user    user   @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  version BigInt @default(0)
+}
+
+/// Durable SCRUM-89 inbox. User deletions redact the payload but keep a
+/// deduplication tombstone until the original retention deadline. The
+/// category/eventKey must identify the actual originating event, not a retry.
+model notificationInboxItem {
+  id             String    @id @default(uuid())
+  userId         String
+  user           user      @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  category       String
+  eventKey       String
+  urgency        String
+  title          String?
+  body           String?
+  fullText       String?
+  destination    Json?
+  occurredAt     DateTime
+  createdAt      DateTime  @default(now())
+  createdVersion BigInt
+  readAt         DateTime?
+  deletedAt      DateTime?
+
+  @@unique([userId, category, eventKey])
+  @@unique([userId, createdVersion])
+  @@index([userId, deletedAt, readAt, createdAt])
+  @@index([createdAt])
 }
 
 model RefreshToken {
@@ -609,19 +737,21 @@ model candleFeed {
 
 // Behavioral intelligence report across a user's evaluated trade history.
 model behavioralReport {
-  id             String   @id @default(uuid())
-  user           user     @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
-  userId         String
-  tradesAnalyzed Int
-  periodDays     Int      @default(90)
-  patterns       Json
-  stats          Json
-  topPriority    String?
-  aiSummary      String?
+  id               String   @id @default(uuid())
+  user             user     @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  userId           String
+  tradesAnalyzed   Int
+  /// Exact membership snapshot for fresh self-reported tag context (not tags).
+  analyzedTradeIds String[] @default([])
+  periodDays       Int      @default(90)
+  patterns         Json
+  stats            Json
+  topPriority      String?
+  aiSummary        String?
   /// Language the patterns' metrics and aiSummary are written in (en/fr/es/hi).
   /// Null on reports created before SCRUM-90; those are never reused.
-  language       String?
-  generatedAt    DateTime @default(now())
+  language         String?
+  generatedAt      DateTime @default(now())
 
   @@index([userId])
 }
@@ -681,6 +811,129 @@ model CurrentEmailVerification {
   attempts        Int       @default(0)
 
   @@index([windowExpiresAt])
+}
+
+/// Cache invalidation metadata only; tags are not copied into a database library.
+model tagLibraryRevision {
+  userId   String @id
+  user     user   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  revision Int    @default(0)
+}
+
+/// Idempotency metadata only, never copies reflection content or tag values.
+model tradeReflectionReceipt {
+  tradeId   String
+  trade     trade    @relation(fields: [tradeId], references: [id], onDelete: Cascade)
+  requestId String
+  digest    String
+  changed   Boolean
+  createdAt DateTime @default(now())
+
+  @@id([tradeId, requestId])
+}
+
+/// Environment-local, immutable administrative service announcement. Preview
+/// snapshots only recipient IDs; no email, push token, or notification copy is
+/// duplicated per recipient. An unconfirmed draft never sends.
+model adminBroadcast {
+  id                String                    @id
+  environment       String
+  createdBy         String
+  title             String
+  body              String
+  channel           String
+  audience          String                    @default("all")
+  testRecipientId   String?
+  testRecipient     user?                     @relation("BroadcastTestRecipient", fields: [testRecipientId], references: [id], onDelete: SetNull)
+  leaseToken        String?
+  leaseExpiresAt    DateTime?
+  scheduledAt       DateTime?
+  requestedSchedule DateTime?
+  status            String                    @default("draft")
+  recipientCount    Int
+  pushEligibleCount Int
+  previewExpiresAt  DateTime
+  confirmedAt       DateTime?
+  completedAt       DateTime?
+  createdAt         DateTime                  @default(now())
+  updatedAt         DateTime                  @updatedAt
+  recipients        adminBroadcastRecipient[]
+
+  @@index([environment, status, scheduledAt])
+  @@index([environment, createdAt])
+  @@index([testRecipientId])
+}
+
+model adminBroadcastRecipient {
+  broadcastId    String
+  userId         String
+  broadcast      adminBroadcast @relation(fields: [broadcastId], references: [id], onDelete: Cascade)
+  user           user           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  status         String         @default("pending")
+  attempts       Int            @default(0)
+  leaseToken     String?
+  leaseExpiresAt DateTime?
+  pushStatus     String?
+  pushAllowed    Boolean        @default(false)
+  updatedAt      DateTime       @updatedAt
+
+  @@id([broadcastId, userId])
+  @@index([broadcastId, status, leaseExpiresAt])
+  @@index([userId])
+}
+
+// Deliberately independent of user FK: a minimal revocation tombstone survives
+// account deletion until the remote marketing record has been removed.
+model marketingConsent {
+  userId                  String    @id
+  emailFingerprint        String?
+  productUpdates          Boolean   @default(false)
+  tradingTips             Boolean   @default(false)
+  productUpdatesAt        DateTime?
+  tradingTipsAt           DateTime?
+  productUpdatesRevokedAt DateTime?
+  tradingTipsRevokedAt    DateTime?
+  noticeVersion           String?
+  revision                Int       @default(0)
+  createAttemptedAt       DateTime?
+  providerContactId       String?
+  needsDeletion           Boolean   @default(false)
+  syncState               String    @default("pending")
+  nextSyncAt              DateTime?
+  leaseToken              String?
+  leaseUntil              DateTime?
+  failureCount            Int       @default(0)
+  updatedAt               DateTime  @updatedAt
+
+  @@index([nextSyncAt])
+}
+
+// Minimal signed-event replay receipt; never store a raw webhook or address.
+model marketingWebhookReceipt {
+  eventIdDigest String   @id
+  receivedAt    DateTime @default(now())
+
+  @@index([receivedAt])
+}
+
+// Explicit review requests are NOT marketing consent. Deletion redacts identity.
+model marketingResubscribeRequest {
+  id                      String    @id @default(uuid())
+  environment             String
+  userId                  String?
+  emailFingerprint        String?
+  topic                   String
+  status                  String    @default("pending")
+  requestedAt             DateTime  @default(now())
+  resolvedAt              DateTime?
+  resolvedBy              String?
+  notificationState       String    @default("pending")
+  notificationAttemptedAt DateTime?
+  notificationCompletedAt DateTime?
+
+  @@index([environment, userId, topic, requestedAt], map: "marketingResubscribeRequest_env_user_topic_requested_idx")
+  @@index([environment, status, requestedAt], map: "marketingResubscribeRequest_env_status_requested_idx")
+  @@index([environment, notificationState, requestedAt], map: "marketingResubscribeRequest_env_notification_requested_idx")
 }
 
 // One MetaTrader account per Zenlot user in Phase 1 (SCRUM-94). The full

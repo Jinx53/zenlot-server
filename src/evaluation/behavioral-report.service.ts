@@ -15,6 +15,7 @@ import {
   BehavioralReportStats,
   buildBehavioralReport,
   computeStats,
+  filterToWindow,
   DEFAULT_PERIOD_DAYS,
   EvaluatedTrade,
   Language,
@@ -32,6 +33,7 @@ import {
   TradeVerdict,
   TradingPlanSessionRules,
 } from './engine';
+import { isStructuredTag } from '../tags/tag-values';
 import { EvaluationCoachingEnqueueService } from './coaching/coaching-enqueue.service';
 
 /**
@@ -127,7 +129,11 @@ export class BehavioralReportService {
       };
     }
 
-    const row = await this.persist(report, resolveLanguage(language));
+    const row = await this.persist(
+      report,
+      resolveLanguage(language),
+      filterToWindow(trades, periodDays, now).map((trade) => trade.tradeId),
+    );
 
     this.enqueueSummaryIfNeeded(row, language, report);
 
@@ -349,12 +355,14 @@ export class BehavioralReportService {
   private async persist(
     report: BehavioralReport,
     language: Language,
+    analyzedTradeIds: string[],
   ): Promise<behavioralReport> {
     return this.prisma.behavioralReport.create({
       data: {
         language,
         userId: report.userId,
         tradesAnalyzed: report.tradesAnalyzed,
+        analyzedTradeIds,
         periodDays: report.periodDays,
         patterns: report.patterns as unknown as object[],
         stats: report.stats as unknown as object,
@@ -397,8 +405,37 @@ export class BehavioralReportService {
     };
   }
 
-  private toContract(row: behavioralReport): BehavioralReportContract {
+  private async toContract(
+    row: behavioralReport,
+  ): Promise<BehavioralReportContract> {
+    // Older stored reports have no exact membership. Do not infer it from the
+    // current window: those reports keep their original output and begin showing
+    // tag context only after normal regeneration.
+    const ids = row.analyzedTradeIds ?? [];
+    const tagged = ids.length
+      ? await this.prisma.trade.findMany({
+          where: { userId: row.userId, id: { in: ids } },
+          select: { id: true, tags: true, symbol: true, closedAt: true },
+        })
+      : [];
+    const byId = new Map(tagged.map((trade) => [trade.id, trade]));
+    const tagContext = ids.flatMap((tradeId) => {
+      const trade = byId.get(tradeId);
+      if (!trade) return [];
+      const tags = [...new Set(trade.tags.filter(isStructuredTag))];
+      return tags.length
+        ? [
+            {
+              tradeId,
+              tags,
+              symbol: trade.symbol,
+              closedAt: trade.closedAt?.toISOString() ?? null,
+            },
+          ]
+        : [];
+    });
     return {
+      tagContext,
       id: row.id,
       userId: row.userId,
       generatedAt: row.generatedAt.toISOString(),
@@ -423,6 +460,12 @@ export interface BehavioralReportContract {
   stats: BehavioralReportStats;
   topPriority: BehavioralPatternType | null;
   summary: string | null;
+  tagContext?: {
+    tradeId: string;
+    tags: string[];
+    symbol?: string;
+    closedAt?: string | null;
+  }[];
 }
 
 /** Returned when the user has fewer than 10 evaluated trades (spec 11 → 204). */
