@@ -241,3 +241,89 @@ additive consent table and revocation trigger (especially pending deletions);
 do not erase consent evidence or attempt markers, and do not restart marketing
 until the backlog and provider state are reconciled. No independent deployment
 or live-contact creation is authorized by this draft.
+
+## Explicit request-to-re-subscribe (support review, not consent)
+
+A verified active account that cannot directly add a topic (prior attempted
+contact creation, blocked or action-required state) may request human review
+of an OFF topic. The user is told that this does not subscribe them or
+change their marketing preferences. Identity cleanup must be complete
+before requesting review. No actual provider writes are performed by any
+request/review endpoint.
+
+- GET and PUT `/marketing/preferences` additionally return
+  `resubscribeRequestsEnabled` (per-account capability) and
+  `resubscribeRequests` (latest request per topic, if any).
+- POST `/marketing/preferences/resubscribe-requests` with literal
+  `{topic: "productUpdates" | "tradingTips", revision: number}` returns
+  `{id, topic, status, requestedAt, resolvedAt}`. HTTP 200 for both newly
+  created and idempotent duplicate pending requests. Only one pending
+  request per account/environment/topic; the user row lock and partial
+  unique index enforce this even under concurrent/replayed requests.
+  Stale revision or topic already on returns 409. Unverified, malformed
+  requests return 400; feature/config disabled returns 503. A resolved,
+  declined or cancelled request cannot be reopened for 24 hours (429).
+- The request and its audit entry are committed together. Account change,
+  verification loss, or deletion cancels pending requests atomically. Hard
+  deletion redacts the account ID/fingerprint from the request history.
+  Resolving a request does not modify consent or send any customer email.
+
+Admin queue (requires existing authenticated admin role, current DB role,
+plus explicit marketing review UUID allowlist and environment):
+
+- GET `/admin/marketing/resubscribe-requests?environment=staging&status=pending`.
+  Accepts status pending/reviewed/declined/cancelled and optional UUID cursor.
+  Returns `{environment, requests, nextCursor}`, max 50 rows oldest first.
+  Rows contain request ID, topic, status, dates, environment, account UUID
+  (or null after deletion), notification state and reviewer UUID. No
+  email address, trading data, or provider credentials.
+- POST `/admin/marketing/resubscribe-requests/:id/resolve` with
+  `{environment, status:"reviewed" | "declined"}` marks the request as
+  reviewed or declined, not approved for marketing. The exact same resolution
+  is idempotent; an already closed request cannot be changed to another status.
+  Separate admin UI is still needed if the operator wants a dashboard queue.
+  Human support must follow the safe provider verification/re-consent path
+  above rather than manually changing subscriptions.
+
+### Internal support email
+
+A dedicated minute worker reads at most five pending requests and
+atomically claims one notification attempt per request. The internal email
+uses the existing primary SES SMTP transport and includes request ID,
+topic, Zenlot account UUID and instructions to review the admin queue.
+No requester email, financial data, direct customer message, marketing
+campaign, or Loops call. The subject includes the request ID for manual
+correlation. The support route deliberately disables the normal email
+provider fallback **only for this internal alert**: SMTP has no durable
+idempotency token, so a provider error/timeout can be ambiguous.
+The app records the attempt before calling SMTP; an ambiguous or interrupted
+attempt is marked `unknown` and never automatically resent, avoiding a
+second support email. Pending review itself remains durable in the admin
+queue even if delivery was unknown. The operator should inspect the queue,
+not infer receipt from the user's API success. If the request is resolved,
+cancelled or invalidated before delivery, the unnecessary alert is cancelled.
+An already in-flight internal email may still arrive after resolution;
+support must read the latest request status. No other SES email behavior
+is changed.
+
+Feature and destination configuration (default disabled):
+
+```text
+LOOPS_MARKETING_RESUBSCRIBE_REQUESTS_ENABLED=false
+LOOPS_MARKETING_REQUEST_ADMIN_IDS=
+LOOPS_MARKETING_REQUEST_SUPPORT_EMAIL=
+```
+
+Production requires existing `SUPPORT_EMAIL=support@zenlot.net`,
+`EMAIL_PROVIDER=nodemailer` (or its default), an existing SES SMTP hostname
+and configured sender. Non-production requires an explicit local Mailpit /
+Mailhog SMTP host (or localhost), and a `.test` or `.invalid` sink
+recipient. Staging also requires the dedicated synthetic user UUID allowlist.
+Production support email cannot be used from staging/local. No runtime
+secrets or shared environment changes are part of this draft.
+
+Release checks: verify the source of truth is the admin queue, one support
+attempt per unique request, consent unaffected by every review state,
+recipient routing to the approved internal mailbox only, synthetic sink
+delivery and no marketing/customer sends. Verify production sender/SES
+configuration and admin access before separately enabling this feature.

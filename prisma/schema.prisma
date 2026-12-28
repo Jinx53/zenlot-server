@@ -878,3 +878,23 @@ model marketingWebhookReceipt {
 
   @@index([receivedAt])
 }
+
+// Explicit review requests are NOT marketing consent. Deletion redacts identity.
+model marketingResubscribeRequest {
+  id                    String @id @default(uuid())
+  environment           String
+  userId                String?
+  emailFingerprint      String?
+  topic                 String
+  status                String @default("pending")
+  requestedAt           DateTime @default(now())
+  resolvedAt            DateTime?
+  resolvedBy            String?
+  notificationState     String @default("pending")
+  notificationAttemptedAt DateTime?
+  notificationCompletedAt DateTime?
+
+  @@index([environment, userId, topic, requestedAt], map: "marketingResubscribeRequest_env_user_topic_requested_idx")
+  @@index([environment, status, requestedAt], map: "marketingResubscribeRequest_env_status_requested_idx")
+  @@index([environment, notificationState, requestedAt], map: "marketingResubscribeRequest_env_notification_requested_idx")
+}

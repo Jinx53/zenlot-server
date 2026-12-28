@@ -158,9 +158,11 @@ export function isPrivateMarketingProviderUrl(url: string): boolean {
 
 export function isMarketingPreferenceUrl(url: string): boolean {
   try {
-    return ['/marketing/preferences', '/marketing/webhooks/loops'].includes(
-      new URL(url, 'http://localhost').pathname.replace(/\/$/, ''),
-    );
+    return [
+      '/marketing/preferences',
+      '/marketing/preferences/resubscribe-requests',
+      '/marketing/webhooks/loops',
+    ].includes(new URL(url, 'http://localhost').pathname.replace(/\/$/, ''));
   } catch {
     return false;
   }

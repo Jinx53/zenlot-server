@@ -15,6 +15,8 @@ import { PrismaClient } from '../../prisma/generated/prisma/client';
 import { BACKGROUND_PRISMA } from '../prisma/background-prisma';
 import { LoopsContact, LoopsContactClient } from './loops-contact.client';
 import { MarketingController } from './marketing.controller';
+import { MarketingResubscribeService } from './marketing-resubscribe.service';
+import { EmailService } from '../email/email.service';
 import { MarketingConsentService } from './marketing-consent.service';
 
 const dbUrl = process.env.MARKETING_TEST_DB_URL ?? '';
@@ -129,6 +131,11 @@ integration(
         providers: [
           MarketingConsentService,
           LoopsContactClient,
+          MarketingResubscribeService,
+          {
+            provide: EmailService,
+            useValue: { sendMarketingResubscribeRequest: jest.fn() },
+          },
           { provide: ConfigService, useValue: config },
           { provide: BACKGROUND_PRISMA, useValue: db },
         ],

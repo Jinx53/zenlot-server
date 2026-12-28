@@ -207,6 +207,42 @@ export class EmailService {
     }
   }
 
+  /** Internal review alert, not marketing and never sent to the requester. */
+  async sendMarketingResubscribeRequest(
+    recipient: string,
+    requestId: string,
+    accountId: string,
+    topic: 'productUpdates' | 'tradingTips',
+    environment: string,
+  ): Promise<boolean> {
+    const label =
+      topic === 'productUpdates' ? 'Product Updates' : 'Trading Tips';
+    try {
+      await this.transport.send({
+        from: this.getFromEmail(),
+        to: recipient,
+        subject: `[Zenlot ${environment}] Marketing re-subscribe request ${requestId}`,
+        html: `<div style="font-family:Arial,sans-serif;background:#f7f9fc;padding:20px;border-radius:8px">
+          <h2>Marketing preference review requested</h2>
+          <p>A verified Zenlot account requested review. This is not consent to send marketing.</p>
+          <p><strong>Request:</strong> ${escapeHtml(requestId)}</p>
+          <p><strong>Account:</strong> ${escapeHtml(accountId)}</p>
+          <p><strong>Topic:</strong> ${escapeHtml(label)}</p>
+          <p>Review the pending request in the authorized Zenlot admin queue. Do not change provider subscription state or send promotional email solely because of this request.</p>
+        </div>`,
+        noFallback: true,
+      });
+      return true;
+    } catch {
+      // SMTP/provider errors can include identifiers and delivery may be
+      // ambiguous. The durable caller records unknown and never retries.
+      this.logger.warn(
+        'Marketing support notification delivery requires review',
+      );
+      return false;
+    }
+  }
+
   // Legacy sender; not wired into signup.
   async sendVerificationEmail(
     email: string,
