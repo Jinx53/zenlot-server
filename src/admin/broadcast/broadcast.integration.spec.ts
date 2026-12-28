@@ -40,12 +40,10 @@ integration(
     let inboxOnly: { id: string; role: string };
     let optedOut: { id: string; role: string };
     const ids: string[] = [];
-    const sent = jest
-      .fn()
-      .mockImplementation(async (tokens: string[]) => ({
-        sentTokens: tokens,
-        invalidTokens: [],
-      }));
+    const sent = jest.fn().mockImplementation(async (tokens: string[]) => ({
+      sentTokens: tokens,
+      invalidTokens: [],
+    }));
     const makeUser = async (role = 'trader') => {
       const user = await db.user.create({
         data: {
@@ -78,7 +76,7 @@ integration(
       });
       return {
         status: response.statusCode,
-        body: response.json() as Record<string, unknown>,
+        body: response.json<Record<string, unknown>>(),
       };
     };
     beforeAll(async () => {
@@ -141,12 +139,10 @@ integration(
       );
       app.useGlobalGuards({
         canActivate(context) {
-          const request = context
-            .switchToHttp()
-            .getRequest<{
-              headers: Record<string, string>;
-              user: { id: string; role: string };
-            }>();
+          const request = context.switchToHttp().getRequest<{
+            headers: Record<string, string>;
+            user: { id: string; role: string };
+          }>();
           request.user =
             request.headers['x-test-actor'] === admin.id ? admin : recipient;
           return true;
@@ -319,10 +315,15 @@ integration(
       const p = await call('POST', '/admin/broadcasts/preview', input);
       expect(p.status).toBe(201);
       const n = Number(p.body.recipientCount);
-      await db.notificationPreference.update({
-        where: { userId: recipient.id },
-        data: { announcements: false },
-      });
+      const prefs = new NotificationPreferenceService(
+        db as unknown as PrismaService,
+      );
+      await prefs.update(recipient.id, { announcements: false });
+      expect(
+        await db.notificationPreference.findUniqueOrThrow({
+          where: { userId: recipient.id },
+        }),
+      ).toMatchObject({ announcements: false, announcementPushEnabled: false });
       expect(
         (
           await call('POST', `/admin/broadcasts/${id}/confirm`, {
@@ -345,6 +346,307 @@ integration(
           where: { eventKey: `broadcast:${id}` },
         }),
       ).toBe(0);
+    });
+    it('test-only mode rejects all users and unapproved IDs; rechecks the allowlist at confirmation and dispatch', async () => {
+      const target = await makeUser();
+      config.set('ADMIN_BROADCAST_TEST_ONLY', 'true');
+      config.set('ADMIN_BROADCAST_TEST_USER_IDS', target.id);
+      try {
+        expect(
+          (
+            await call(
+              'GET',
+              '/admin/broadcasts/capabilities?environment=staging',
+            )
+          ).body,
+        ).toMatchObject({ testOnly: true, testAudienceAvailable: true });
+        const base = {
+          environment: 'staging',
+          requestId: randomUUID(),
+          title: 'Test-only fixture',
+          body: 'Synthetic',
+          channel: 'inbox',
+        };
+        expect(
+          (
+            await call('POST', '/admin/broadcasts/preview', {
+              ...base,
+              audience: 'all',
+            })
+          ).status,
+        ).toBe(403);
+        expect(
+          (
+            await call('POST', '/admin/broadcasts/preview', {
+              ...base,
+              audience: 'test',
+              testRecipientId: recipient.id,
+            })
+          ).status,
+        ).toBe(403);
+        const p = await call('POST', '/admin/broadcasts/preview', {
+          ...base,
+          audience: 'test',
+          testRecipientId: target.id,
+        });
+        expect(p.status).toBe(201);
+        expect(p.body).toMatchObject({
+          audience: 'test',
+          testRecipientId: target.id,
+          recipientCount: 1,
+        });
+        config.set('ADMIN_BROADCAST_TEST_USER_IDS', inboxOnly.id);
+        const confirmation = {
+          environment: 'staging',
+          expectedCount: 1,
+          confirmation: 'SEND 1 STAGING',
+        };
+        expect(
+          (
+            await call(
+              'POST',
+              `/admin/broadcasts/${base.requestId}/confirm`,
+              confirmation,
+            )
+          ).status,
+        ).toBe(403);
+        config.set('ADMIN_BROADCAST_TEST_USER_IDS', target.id);
+        expect(
+          (
+            await call(
+              'POST',
+              `/admin/broadcasts/${base.requestId}/confirm`,
+              confirmation,
+            )
+          ).status,
+        ).toBe(200);
+        config.set('ADMIN_BROADCAST_TEST_USER_IDS', '');
+        await service.processDue();
+        expect(
+          (
+            await db.adminBroadcast.findUniqueOrThrow({
+              where: { id: base.requestId },
+            })
+          ).status,
+        ).toBe('expired');
+        expect(
+          await db.notificationInboxItem.count({
+            where: { eventKey: `broadcast:${base.requestId}` },
+          }),
+        ).toBe(0);
+        config.set('ADMIN_BROADCAST_TEST_USER_IDS', target.id);
+        const id = randomUUID();
+        const next = await call('POST', '/admin/broadcasts/preview', {
+          ...base,
+          requestId: id,
+          audience: 'test',
+          testRecipientId: target.id,
+        });
+        expect(next.status).toBe(201);
+        expect(
+          (await call('POST', `/admin/broadcasts/${id}/confirm`, confirmation))
+            .status,
+        ).toBe(200);
+        await Promise.all([service.processDue(), service.processDue()]);
+        const records = await db.notificationInboxItem.findMany({
+          where: { eventKey: `broadcast:${id}` },
+          select: { userId: true },
+        });
+        expect(records).toEqual([{ userId: target.id }]);
+        const listed = (await service.list(admin, 'staging')).find(
+          (row) => row.id === id,
+        );
+        expect(listed).toMatchObject({
+          audience: 'test',
+          status: 'completed',
+          totals: { recorded: 1 },
+        });
+        expect(listed).not.toHaveProperty('testRecipientId');
+        // The campaign is still auditable after the synthetic user is erased;
+        // the recipient row and identifier must cascade/null out.
+        await db.user.delete({ where: { id: target.id } });
+        expect(
+          (await db.adminBroadcast.findUniqueOrThrow({ where: { id } }))
+            .testRecipientId,
+        ).toBeNull();
+        expect(
+          await db.adminBroadcastRecipient.count({
+            where: { broadcastId: id },
+          }),
+        ).toBe(0);
+      } finally {
+        config.set('ADMIN_BROADCAST_TEST_ONLY', 'false');
+        config.set('ADMIN_BROADCAST_TEST_USER_IDS', '');
+      }
+    });
+    it('quiet hours and explicit push revocation suppress phone alerts, not inbox delivery', async () => {
+      const target = await makeUser();
+      const prefs = new NotificationPreferenceService(
+        db as unknown as PrismaService,
+      );
+      await prefs.update(target.id, {
+        announcements: true,
+        announcementPushEnabled: true,
+      });
+      await db.pushToken.create({
+        data: {
+          userId: target.id,
+          token: `synthetic-${randomUUID()}`,
+          platform: 'ios',
+        },
+      });
+      const utc = new Date();
+      const nowMinute = utc.getUTCHours() * 60 + utc.getUTCMinutes();
+      const hhmm = (minute: number) => {
+        const m = (minute + 1440) % 1440;
+        return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+      };
+      await prefs.update(target.id, {
+        quietHoursStart: hhmm(nowMinute - 10),
+        quietHoursEnd: hhmm(nowMinute + 10),
+      });
+      config.set('ADMIN_BROADCAST_TEST_ONLY', 'true');
+      config.set('ADMIN_BROADCAST_TEST_USER_IDS', target.id);
+      try {
+        const before = sent.mock.calls.length;
+        const id = randomUUID();
+        const preview = await call('POST', '/admin/broadcasts/preview', {
+          environment: 'staging',
+          requestId: id,
+          title: 'Quiet fixture',
+          body: 'Synthetic',
+          channel: 'inboxAndPush',
+          audience: 'test',
+          testRecipientId: target.id,
+        });
+        expect(preview.body).toMatchObject({
+          recipientCount: 1,
+          pushEligibleCount: 1,
+        });
+        expect(
+          (
+            await call('POST', `/admin/broadcasts/${id}/confirm`, {
+              environment: 'staging',
+              expectedCount: 1,
+              confirmation: 'SEND 1 STAGING',
+            })
+          ).status,
+        ).toBe(200);
+        await service.processDue();
+        expect(
+          await db.notificationInboxItem.count({
+            where: { eventKey: `broadcast:${id}`, userId: target.id },
+          }),
+        ).toBe(1);
+        expect(sent.mock.calls.length).toBe(before);
+        expect(
+          await db.adminBroadcastRecipient.findFirst({
+            where: { broadcastId: id },
+          }),
+        ).toMatchObject({ status: 'recorded', pushStatus: 'skipped' });
+        await prefs.update(target.id, { announcements: false });
+        expect(
+          await db.notificationPreference.findUniqueOrThrow({
+            where: { userId: target.id },
+          }),
+        ).toMatchObject({
+          announcements: false,
+          announcementPushEnabled: false,
+        });
+        await expect(
+          prefs.update(target.id, { announcementPushEnabled: true }),
+        ).rejects.toThrow('Enable service announcements');
+        await prefs.update(target.id, { announcements: true });
+        expect(
+          (
+            await db.notificationPreference.findUniqueOrThrow({
+              where: { userId: target.id },
+            })
+          ).announcementPushEnabled,
+        ).toBe(false);
+      } finally {
+        config.set('ADMIN_BROADCAST_TEST_ONLY', 'false');
+        config.set('ADMIN_BROADCAST_TEST_USER_IDS', '');
+      }
+    });
+    it('production refuses test IDs and requires an exact typed production confirmation; no production dispatch', async () => {
+      config.set('ADMIN_BROADCAST_ENVIRONMENT', 'production');
+      config.set('SENTRY_ENVIRONMENT', 'production');
+      config.set('ADMIN_BROADCAST_PUSH_ENABLED', 'false');
+      config.set('ADMIN_BROADCAST_TEST_USER_IDS', recipient.id);
+      try {
+        const id = randomUUID();
+        const base = {
+          environment: 'production',
+          requestId: id,
+          title: 'Disposable production guard fixture',
+          body: 'Synthetic',
+          channel: 'inbox',
+        };
+        expect(
+          (
+            await call(
+              'GET',
+              '/admin/broadcasts/capabilities?environment=production',
+            )
+          ).body,
+        ).toMatchObject({ testAudienceAvailable: false, pushEnabled: false });
+        expect(
+          (
+            await call('POST', '/admin/broadcasts/preview', {
+              ...base,
+              audience: 'test',
+              testRecipientId: recipient.id,
+            })
+          ).status,
+        ).toBe(403);
+        expect(
+          (
+            await call('POST', '/admin/broadcasts/preview', {
+              ...base,
+              channel: 'inboxAndPush',
+            })
+          ).status,
+        ).toBe(403);
+        const p = await call('POST', '/admin/broadcasts/preview', base);
+        expect(p.status).toBe(201);
+        const n = Number(p.body.recipientCount);
+        expect(
+          (
+            await call('POST', `/admin/broadcasts/${id}/confirm`, {
+              environment: 'production',
+              expectedCount: n,
+              confirmation: `SEND ${n} STAGING`,
+            })
+          ).status,
+        ).toBe(400);
+        expect(
+          (
+            await call('POST', `/admin/broadcasts/${id}/confirm`, {
+              environment: 'production',
+              expectedCount: n,
+              confirmation: `SEND ${n} PRODUCTION`,
+            })
+          ).status,
+        ).toBe(200);
+        expect(
+          (
+            await call('POST', `/admin/broadcasts/${id}/cancel`, {
+              environment: 'production',
+            })
+          ).status,
+        ).toBe(200);
+        expect(
+          await db.notificationInboxItem.count({
+            where: { eventKey: `broadcast:${id}` },
+          }),
+        ).toBe(0);
+      } finally {
+        config.set('ADMIN_BROADCAST_ENVIRONMENT', 'staging');
+        config.set('SENTRY_ENVIRONMENT', 'staging');
+        config.set('ADMIN_BROADCAST_PUSH_ENABLED', 'true');
+        config.set('ADMIN_BROADCAST_TEST_USER_IDS', '');
+      }
     });
   },
 );

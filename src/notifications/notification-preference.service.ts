@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   notificationPreference,
@@ -56,6 +56,18 @@ export class NotificationPreferenceService {
   ): Promise<notificationPreference> {
     // Ensure a row exists, then patch only the provided fields.
     let existing = await this.getOrCreate(userId);
+    // Turning off service announcements also revokes the separate phone-alert
+    // opt-in. A later inbox re-enable must not silently reactivate phone alerts.
+    if (dto.announcements === false)
+      dto = { ...dto, announcementPushEnabled: false };
+    if (
+      dto.announcementPushEnabled === true &&
+      !(dto.announcements ?? existing.announcements)
+    ) {
+      throw new BadRequestException(
+        'Enable service announcements before opting in to phone alerts',
+      );
+    }
 
     if (dto.journalReminders !== true && dto.reminderHour === undefined) {
       return this.prisma.notificationPreference.update({
@@ -153,6 +165,11 @@ export class NotificationPreferenceService {
     now: Date = new Date(),
   ): boolean {
     if (!pref.pushEnabled) return false;
+    if (
+      category === NotificationCategory.Announcement &&
+      !pref.announcementPushEnabled
+    )
+      return false;
 
     const key = CATEGORY_PREFERENCE_KEY[
       category

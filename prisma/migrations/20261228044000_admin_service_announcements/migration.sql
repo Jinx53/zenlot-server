@@ -1,6 +1,7 @@
 ALTER TABLE "notificationPreference"
   ADD COLUMN "announcements" BOOLEAN NOT NULL DEFAULT true,
-  ADD COLUMN "announcementPushEnabled" BOOLEAN NOT NULL DEFAULT false;
+  ADD COLUMN "announcementPushEnabled" BOOLEAN NOT NULL DEFAULT false,
+  ADD CONSTRAINT "notificationPreference_announcement_push_optin_check" CHECK ("announcements" OR NOT "announcementPushEnabled");
 
 CREATE TABLE "adminBroadcast" (
   "id" TEXT NOT NULL,
@@ -9,6 +10,10 @@ CREATE TABLE "adminBroadcast" (
   "title" TEXT NOT NULL,
   "body" TEXT NOT NULL,
   "channel" TEXT NOT NULL,
+  "audience" TEXT NOT NULL DEFAULT 'all',
+  "testRecipientId" TEXT,
+  "leaseToken" TEXT,
+  "leaseExpiresAt" TIMESTAMP(3),
   "scheduledAt" TIMESTAMP(3),
   "requestedSchedule" TIMESTAMP(3),
   "status" TEXT NOT NULL DEFAULT 'draft',
@@ -21,12 +26,15 @@ CREATE TABLE "adminBroadcast" (
   "updatedAt" TIMESTAMP(3) NOT NULL,
   CONSTRAINT "adminBroadcast_pkey" PRIMARY KEY ("id"),
   CONSTRAINT "adminBroadcast_environment_check" CHECK ("environment" IN ('local','staging','production')),
+  CONSTRAINT "adminBroadcast_audience_check" CHECK ("audience" IN ('all','test') AND ("audience" <> 'all' OR "testRecipientId" IS NULL) AND ("environment" <> 'production' OR "audience" = 'all')),
+  CONSTRAINT "adminBroadcast_testRecipientId_fkey" FOREIGN KEY ("testRecipientId") REFERENCES "user"("id") ON DELETE SET NULL ON UPDATE CASCADE,
   CONSTRAINT "adminBroadcast_channel_check" CHECK ("channel" IN ('inbox','inboxAndPush')),
   CONSTRAINT "adminBroadcast_status_check" CHECK ("status" IN ('draft','queued','running','completed','cancelled','expired')),
   CONSTRAINT "adminBroadcast_counts_check" CHECK ("recipientCount" >= 0 AND "pushEligibleCount" >= 0 AND "pushEligibleCount" <= "recipientCount")
 );
 CREATE INDEX "adminBroadcast_environment_status_scheduledAt_idx" ON "adminBroadcast" ("environment","status","scheduledAt");
 CREATE INDEX "adminBroadcast_environment_createdAt_idx" ON "adminBroadcast" ("environment","createdAt");
+CREATE INDEX "adminBroadcast_testRecipientId_idx" ON "adminBroadcast" ("testRecipientId");
 
 CREATE TABLE "adminBroadcastRecipient" (
   "broadcastId" TEXT NOT NULL,

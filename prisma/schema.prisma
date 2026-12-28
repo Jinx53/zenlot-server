@@ -276,6 +276,7 @@ model user {
   currentEmailVerification     CurrentEmailVerification?
   pushTokens                   pushToken[]
   broadcastRecipients          adminBroadcastRecipient[]
+  testBroadcasts               adminBroadcast[] @relation("BroadcastTestRecipient")
   notificationPreference       notificationPreference?
   notificationInboxState       notificationInboxState?
   notificationInboxItems       notificationInboxItem[]
@@ -798,6 +799,11 @@ model adminBroadcast {
   title             String
   body              String
   channel           String
+  audience          String                    @default("all")
+  testRecipientId   String?
+  testRecipient     user?                     @relation("BroadcastTestRecipient", fields: [testRecipientId], references: [id], onDelete: SetNull)
+  leaseToken        String?
+  leaseExpiresAt    DateTime?
   scheduledAt       DateTime?
   requestedSchedule DateTime?
   status            String                    @default("draft")
@@ -812,6 +818,7 @@ model adminBroadcast {
 
   @@index([environment, status, scheduledAt])
   @@index([environment, createdAt])
+  @@index([testRecipientId])
 }
 
 model adminBroadcastRecipient {

@@ -18,6 +18,9 @@ import { BACKGROUND_PRISMA } from '../../prisma/background-prisma';
 import { NotificationsService } from '../../notifications/notifications.service';
 import {
   assertBroadcastAccess,
+  assertBroadcastAudience,
+  broadcastTestAudienceAvailable,
+  broadcastTestOnly,
   broadcastAdminAllowed,
   broadcastEnvironment,
   BroadcastEnvironment,
@@ -26,6 +29,7 @@ import {
 import { BroadcastConfirmDto, BroadcastPreviewDto } from './broadcast.dto';
 
 const MAX_RECIPIENTS = 5000;
+const MAX_ACTIVE_DRAFTS = 10;
 const PREVIEW_TTL_MS = 10 * 60_000;
 const MAX_SCHEDULE_MS = 30 * 24 * 60 * 60_000;
 const MAX_LATE_MS = 24 * 60 * 60_000;
@@ -57,6 +61,11 @@ export class BroadcastService {
     return {
       environment: active,
       pushEnabled: broadcastPushEnabled(this.config),
+      testOnly: broadcastTestOnly(this.config),
+      testAudienceAvailable: broadcastTestAudienceAvailable(
+        this.config,
+        active,
+      ),
       maxRecipients: MAX_RECIPIENTS,
       maxScheduleDays: 30,
     };
@@ -79,6 +88,7 @@ export class BroadcastService {
         changes: {
           environment: row.environment,
           channel: row.channel,
+          audience: row.audience,
           recipientCount: row.recipientCount,
           scheduledAt: row.scheduledAt?.toISOString() ?? null,
         },
@@ -104,13 +114,17 @@ export class BroadcastService {
     return schedule;
   }
 
-  private view(row: adminBroadcast) {
+  private view(row: adminBroadcast, includeTestRecipient = false) {
     return {
       id: row.id,
       environment: row.environment,
       title: row.title,
       body: row.body,
       channel: row.channel,
+      audience: row.audience,
+      ...(includeTestRecipient && row.audience === 'test'
+        ? { testRecipientId: row.testRecipientId }
+        : {}),
       status: row.status,
       recipientCount: row.recipientCount,
       pushEligibleCount: row.pushEligibleCount,
@@ -131,6 +145,14 @@ export class BroadcastService {
       this.config,
       dto.environment,
       actor,
+    );
+    const audienceMode = dto.audience ?? 'all';
+    const testRecipientId = dto.testRecipientId?.toLowerCase() ?? null;
+    assertBroadcastAudience(
+      this.config,
+      environment,
+      audienceMode,
+      testRecipientId,
     );
     const title = dto.title.trim(),
       body = dto.body.trim();
@@ -158,8 +180,26 @@ export class BroadcastService {
     try {
       const row = await this.db.$transaction(
         async (tx) => {
+          // Serialize draft creation by admin. A preview cannot generate an
+          // unlimited number of large audience snapshots.
+          await tx.$queryRaw`SELECT "id" FROM "user" WHERE "id" = ${actor.id} FOR UPDATE`;
+          const activeDrafts = await tx.adminBroadcast.count({
+            where: {
+              createdBy: actor.id,
+              environment,
+              status: 'draft',
+              previewExpiresAt: { gt: now },
+            },
+          });
+          if (activeDrafts >= MAX_ACTIVE_DRAFTS)
+            throw new ConflictException(
+              'Too many active previews. Cancel an old draft or wait for expiry.',
+            );
           const audience = await tx.user.findMany({
-            where: activeUsers,
+            where: {
+              ...activeUsers,
+              ...(testRecipientId ? { id: testRecipientId } : {}),
+            },
             orderBy: { id: 'asc' },
             take: MAX_RECIPIENTS + 1,
             select: {
@@ -174,6 +214,10 @@ export class BroadcastService {
               },
             },
           });
+          if (audienceMode === 'test' && audience.length !== 1)
+            throw new ForbiddenException(
+              'Approved test account is missing or no longer eligible',
+            );
           if (audience.length > MAX_RECIPIENTS)
             throw new BadRequestException(
               `Audience exceeds ${MAX_RECIPIENTS} users; narrow it before sending`,
@@ -192,6 +236,8 @@ export class BroadcastService {
               title,
               body,
               channel: dto.channel,
+              audience: audienceMode,
+              testRecipientId,
               requestedSchedule,
               recipientCount: audience.length,
               pushEligibleCount,
@@ -202,23 +248,21 @@ export class BroadcastService {
           // send to accounts created/opted-in after the preview was confirmed.
           for (let start = 0; start < audience.length; start += 500) {
             await tx.adminBroadcastRecipient.createMany({
-              data: audience
-                .slice(start, start + 500)
-                .map((user) => ({
-                  broadcastId: created.id,
-                  userId: user.id,
-                  pushAllowed: pushAllowed(user),
-                })),
+              data: audience.slice(start, start + 500).map((user) => ({
+                broadcastId: created.id,
+                userId: user.id,
+                pushAllowed: pushAllowed(user),
+              })),
             });
           }
           return created;
         },
         {
-          isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
+          isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
           timeout: 20_000,
         },
       );
-      return this.view(row);
+      return this.view(row, true);
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -257,6 +301,8 @@ export class BroadcastService {
       row.title !== title ||
       row.body !== body ||
       row.channel !== dto.channel ||
+      row.audience !== (dto.audience ?? 'all') ||
+      row.testRecipientId !== (dto.testRecipientId?.toLowerCase() ?? null) ||
       (row.requestedSchedule?.getTime() ?? null) !==
         (schedule?.getTime() ?? null)
     )
@@ -267,7 +313,7 @@ export class BroadcastService {
       throw new ConflictException(
         'Preview expired; refresh the recipient preview',
       );
-    return this.view(row);
+    return this.view(row, true);
   }
 
   async confirm(
@@ -287,6 +333,12 @@ export class BroadcastService {
         where: { id, environment, createdBy: actor.id },
       });
       if (!row) throw new NotFoundException('Broadcast preview not found');
+      assertBroadcastAudience(
+        this.config,
+        environment,
+        row.audience,
+        row.testRecipientId,
+      );
       if (
         dto.expectedCount !== row.recipientCount ||
         row.recipientCount < 1 ||
@@ -314,7 +366,11 @@ export class BroadcastService {
           'Announcement push is disabled for this environment',
         );
       const currentCount = await tx.adminBroadcastRecipient.count({
-        where: { broadcastId: id, user: activeUsers },
+        where: {
+          broadcastId: id,
+          user: activeUsers,
+          ...(row.testRecipientId ? { userId: row.testRecipientId } : {}),
+        },
       });
       if (currentCount !== row.recipientCount)
         throw new ConflictException(
@@ -447,6 +503,7 @@ export class BroadcastService {
         environment,
         status: { in: ['queued', 'running'] },
         scheduledAt: { lte: now },
+        OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { lte: now } }],
       },
       orderBy: { scheduledAt: 'asc' },
       take: 3,
@@ -467,8 +524,146 @@ export class BroadcastService {
     environment: BroadcastEnvironment,
     now: Date,
   ) {
-    // Revoked server permission or an excessively late send never broadens
-    // authority. Pending recipients are abandoned; already-recorded stay intact.
+    // One worker owns the campaign batch at a time. An expired lease is
+    // reclaimable after restart; recipient-level leases and stable inbox IDs
+    // still prevent duplicate delivery if a prior transport outlived its lease.
+    const campaignLease = randomUUID();
+    const claimed = await this.db.adminBroadcast.updateMany({
+      where: {
+        id: campaign.id,
+        environment,
+        status: { in: ['queued', 'running'] },
+        OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { lte: now } }],
+      },
+      data: {
+        status: 'running',
+        leaseToken: campaignLease,
+        leaseExpiresAt: new Date(Date.now() + LEASE_MS),
+      },
+    });
+    if (!claimed.count) return;
+    try {
+      if (!(await this.campaignAllowed(campaign, environment, now))) {
+        await this.expireCampaign(campaign.id, environment, campaignLease, now);
+        return;
+      }
+      // Expired leases can be claimed again; after three attempts, stop instead
+      // of retrying indefinitely. Inbox event identity prevents duplicate pushes.
+      await this.db.adminBroadcastRecipient.updateMany({
+        where: {
+          broadcastId: campaign.id,
+          status: 'processing',
+          leaseExpiresAt: { lte: now },
+          attempts: { gte: MAX_ATTEMPTS },
+        },
+        data: {
+          status: 'failed',
+          leaseToken: null,
+          leaseExpiresAt: null,
+          pushStatus: 'unknown',
+        },
+      });
+      const claimable: Prisma.adminBroadcastRecipientWhereInput = {
+        broadcastId: campaign.id,
+        attempts: { lt: MAX_ATTEMPTS },
+        OR: [
+          { status: 'pending' },
+          { status: 'processing', leaseExpiresAt: { lte: now } },
+        ],
+      };
+      const candidates = await this.db.adminBroadcastRecipient.findMany({
+        where: claimable,
+        orderBy: { userId: 'asc' },
+        take: BATCH_SIZE,
+        select: { userId: true },
+      });
+      for (const recipient of candidates) {
+        if (!(await this.campaignAllowed(campaign, environment, new Date()))) {
+          await this.expireCampaign(
+            campaign.id,
+            environment,
+            campaignLease,
+            new Date(),
+          );
+          break;
+        }
+        const active = await this.db.adminBroadcast.findFirst({
+          where: {
+            id: campaign.id,
+            status: 'running',
+            environment,
+            leaseToken: campaignLease,
+          },
+          select: { id: true },
+        });
+        if (!active) break;
+        const leaseToken = randomUUID();
+        const claim = await this.db.adminBroadcastRecipient.updateMany({
+          where: { ...claimable, userId: recipient.userId },
+          data: {
+            status: 'processing',
+            attempts: { increment: 1 },
+            leaseToken,
+            leaseExpiresAt: new Date(Date.now() + LEASE_MS),
+          },
+        });
+        if (!claim.count) continue;
+        await this.deliver(
+          campaign,
+          recipient.userId,
+          leaseToken,
+          environment,
+          campaignLease,
+        );
+      }
+      const remaining = await this.db.adminBroadcastRecipient.count({
+        where: {
+          broadcastId: campaign.id,
+          status: { in: ['pending', 'processing'] },
+        },
+      });
+      if (!remaining)
+        await this.db.adminBroadcast.updateMany({
+          where: {
+            id: campaign.id,
+            environment,
+            status: 'running',
+            leaseToken: campaignLease,
+          },
+          data: { status: 'completed', completedAt: new Date() },
+        });
+    } finally {
+      await this.db.adminBroadcast.updateMany({
+        where: { id: campaign.id, environment, leaseToken: campaignLease },
+        data: { leaseToken: null, leaseExpiresAt: null },
+      });
+    }
+  }
+
+  private async campaignAllowed(
+    campaign: adminBroadcast,
+    environment: BroadcastEnvironment,
+    now: Date,
+  ): Promise<boolean> {
+    if (
+      broadcastEnvironment(this.config) !== environment ||
+      !campaign.scheduledAt ||
+      !campaign.confirmedAt ||
+      now.getTime() - campaign.scheduledAt.getTime() > MAX_LATE_MS ||
+      (campaign.channel === 'inboxAndPush' &&
+        !broadcastPushEnabled(this.config))
+    )
+      return false;
+    try {
+      assertBroadcastAudience(
+        this.config,
+        environment,
+        campaign.audience,
+        campaign.testRecipientId,
+      );
+    } catch {
+      return false;
+    }
     const creator = await this.db.user.findUnique({
       where: { id: campaign.createdBy },
       select: {
@@ -478,110 +673,50 @@ export class BroadcastService {
         deleteScheduledFor: true,
       },
     });
-    if (
-      !campaign.scheduledAt ||
-      !campaign.confirmedAt ||
-      now.getTime() - campaign.scheduledAt.getTime() > MAX_LATE_MS ||
-      !creator ||
-      creator.deletedAt ||
-      creator.deleteScheduledFor ||
-      !broadcastAdminAllowed(this.config, creator) ||
-      (campaign.channel === 'inboxAndPush' &&
-        !broadcastPushEnabled(this.config))
-    ) {
-      await this.db.$transaction(async (tx) => {
-        await tx.adminBroadcast.updateMany({
-          where: {
-            id: campaign.id,
-            environment,
-            status: { in: ['queued', 'running'] },
-          },
-          data: { status: 'expired', completedAt: now },
-        });
-        await tx.adminBroadcastRecipient.updateMany({
-          where: {
-            broadcastId: campaign.id,
-            status: { in: ['pending', 'processing'] },
-          },
-          data: { status: 'skipped', leaseToken: null, leaseExpiresAt: null },
-        });
+    return Boolean(
+      creator &&
+      !creator.deletedAt &&
+      !creator.deleteScheduledFor &&
+      broadcastAdminAllowed(this.config, creator),
+    );
+  }
+
+  private async expireCampaign(
+    id: string,
+    environment: BroadcastEnvironment,
+    leaseToken: string,
+    now: Date,
+  ) {
+    await this.db.$transaction(async (tx) => {
+      const expired = await tx.adminBroadcast.updateMany({
+        where: { id, environment, status: 'running', leaseToken },
+        data: { status: 'expired', completedAt: now },
       });
-      return;
-    }
-    if (campaign.status === 'queued') {
-      const started = await this.db.adminBroadcast.updateMany({
-        where: { id: campaign.id, environment, status: 'queued' },
-        data: { status: 'running' },
+      if (!expired.count) return;
+      await tx.adminBroadcastRecipient.updateMany({
+        where: { broadcastId: id, status: 'pending' },
+        data: { status: 'skipped', leaseToken: null, leaseExpiresAt: null },
       });
-      if (!started.count) return;
-    }
-    // Expired leases can be claimed again; after three attempts, stop instead
-    // of retrying indefinitely. Inbox event identity prevents duplicate pushes.
-    await this.db.adminBroadcastRecipient.updateMany({
-      where: {
-        broadcastId: campaign.id,
-        status: 'processing',
-        leaseExpiresAt: { lte: now },
-        attempts: { gte: MAX_ATTEMPTS },
-      },
-      data: {
-        status: 'failed',
-        leaseToken: null,
-        leaseExpiresAt: null,
-        pushStatus: 'unknown',
-      },
-    });
-    const claimable: Prisma.adminBroadcastRecipientWhereInput = {
-      broadcastId: campaign.id,
-      attempts: { lt: MAX_ATTEMPTS },
-      OR: [
-        { status: 'pending' },
-        { status: 'processing', leaseExpiresAt: { lte: now } },
-      ],
-    };
-    const candidates = await this.db.adminBroadcastRecipient.findMany({
-      where: claimable,
-      orderBy: { userId: 'asc' },
-      take: BATCH_SIZE,
-      select: { userId: true },
-    });
-    for (const recipient of candidates) {
-      if (broadcastEnvironment(this.config) !== environment) break;
-      const active = await this.db.adminBroadcast.findFirst({
-        where: { id: campaign.id, status: 'running', environment },
-        select: { id: true },
-      });
-      if (!active) break;
-      const leaseToken = randomUUID();
-      const claim = await this.db.adminBroadcastRecipient.updateMany({
-        where: { ...claimable, userId: recipient.userId },
+      // A worker with an expired claim may have recorded a delivery before its
+      // receipt was persisted. Never label that uncertainty as a confirmed skip.
+      await tx.adminBroadcastRecipient.updateMany({
+        where: { broadcastId: id, status: 'processing' },
         data: {
-          status: 'processing',
-          attempts: { increment: 1 },
-          leaseToken,
-          leaseExpiresAt: new Date(Date.now() + LEASE_MS),
+          status: 'failed',
+          pushStatus: 'unknown',
+          leaseToken: null,
+          leaseExpiresAt: null,
         },
       });
-      if (!claim.count) continue;
-      await this.deliver(campaign, recipient.userId, leaseToken);
-    }
-    const remaining = await this.db.adminBroadcastRecipient.count({
-      where: {
-        broadcastId: campaign.id,
-        status: { in: ['pending', 'processing'] },
-      },
     });
-    if (!remaining)
-      await this.db.adminBroadcast.updateMany({
-        where: { id: campaign.id, environment, status: 'running' },
-        data: { status: 'completed', completedAt: new Date() },
-      });
   }
 
   private async deliver(
     campaign: adminBroadcast,
     userId: string,
     leaseToken: string,
+    environment: BroadcastEnvironment,
+    campaignLease: string,
   ) {
     const where = {
       broadcastId: campaign.id,
@@ -601,13 +736,30 @@ export class BroadcastService {
         where: { ...activeUsers, id: userId },
         select: { id: true },
       });
-      if (!user) status = 'skipped';
-      else {
+      const currentCampaign = await this.db.adminBroadcast.findFirst({
+        where: {
+          id: campaign.id,
+          status: 'running',
+          environment,
+          leaseToken: campaignLease,
+        },
+        select: { id: true },
+      });
+      const permitted =
+        currentCampaign &&
+        (await this.campaignAllowed(campaign, environment, new Date()));
+      if (
+        !user ||
+        !permitted ||
+        (campaign.audience === 'test' && userId !== campaign.testRecipientId)
+      )
+        status = 'skipped';
+      else if (campaign.scheduledAt) {
         const result = await this.notifications.notifyAnnouncement(userId, {
           broadcastId: campaign.id,
           title: campaign.title,
           body: campaign.body,
-          occurredAt: campaign.scheduledAt!,
+          occurredAt: campaign.scheduledAt,
           push:
             campaign.channel === 'inboxAndPush' &&
             row.pushAllowed &&

@@ -9,6 +9,10 @@ import {
   MaxLength,
   Min,
   MinLength,
+  Validate,
+  ValidatorConstraint,
+  ValidatorConstraintInterface,
+  ValidationArguments,
 } from 'class-validator';
 import {
   BROADCAST_ENVIRONMENTS,
@@ -17,6 +21,24 @@ import {
 
 export const BROADCAST_CHANNELS = ['inbox', 'inboxAndPush'] as const;
 export type BroadcastChannel = (typeof BROADCAST_CHANNELS)[number];
+
+@ValidatorConstraint({ name: 'isPrintableAnnouncement', async: false })
+class PrintableAnnouncement implements ValidatorConstraintInterface {
+  validate(value: unknown, args: ValidationArguments): boolean {
+    if (typeof value !== 'string') return false;
+    const allowLineBreak = args.constraints[0] === true;
+    return Array.from(value).every((char) => {
+      const point = char.codePointAt(0) ?? 0;
+      return (
+        (allowLineBreak && point === 10) ||
+        (point >= 32 && !(point >= 127 && point <= 159))
+      );
+    });
+  }
+  defaultMessage(): string {
+    return 'Announcement text must not contain control characters';
+  }
+}
 
 export class BroadcastEnvironmentDto {
   @IsIn(BROADCAST_ENVIRONMENTS)
@@ -30,17 +52,25 @@ export class BroadcastPreviewDto extends BroadcastEnvironmentDto {
   @IsString()
   @MinLength(1)
   @MaxLength(80)
-  @Matches(/^[^\u0000-\u001f\u007f]+$/u)
+  @Validate(PrintableAnnouncement, [false])
   title: string;
 
   @IsString()
   @MinLength(1)
   @MaxLength(500)
-  @Matches(/^[^\u0000-\u0009\u000b-\u001f\u007f]+$/u)
+  @Validate(PrintableAnnouncement, [true])
   body: string;
 
   @IsIn(BROADCAST_CHANNELS)
   channel: BroadcastChannel;
+
+  @IsOptional()
+  @IsIn(['all', 'test'])
+  audience?: 'all' | 'test';
+
+  @IsOptional()
+  @IsUUID()
+  testRecipientId?: string;
 
   // The dashboard converts local date/time to an explicit UTC instant.
   @IsOptional()
