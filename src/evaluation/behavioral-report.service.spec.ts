@@ -60,6 +60,7 @@ function tradeRow(
     id: `t${i}`,
     userId: USER_ID,
     symbol: 'EURUSD',
+    tags: [] as string[],
     execution: 'buy',
     entry: 1.1,
     lot: 0.2,
@@ -613,5 +614,109 @@ describe('BehavioralReportService', () => {
         tradesEvaluated: 0,
       });
     });
+  });
+});
+
+describe('structured self-reported tag context', () => {
+  it('uses only immutable report membership, rereads current labels and never alters grades, patterns or report generation', async () => {
+    const cached = {
+      id: 'cached',
+      userId: USER_ID,
+      generatedAt: NOW,
+      periodDays: 90,
+      language: 'en',
+      tradesAnalyzed: 10,
+      analyzedTradeIds: ['t1', 't2'],
+      patterns: [],
+      stats: { winRate: 75 },
+      topPriority: null,
+      aiSummary: null,
+    };
+    const { service, tradeFindMany, reportCreate, enqueue } = makeService({
+      latestReport: cached,
+    });
+    tradeFindMany.mockResolvedValueOnce([
+      {
+        id: 't1',
+        symbol: 'EURUSD',
+        closedAt: NOW,
+        tags: ['emotion:fomo', 'news', 'rule:followed', 'rule:unknown'],
+      },
+      {
+        id: 't2',
+        symbol: 'GBPUSD',
+        closedAt: NOW,
+        tags: ['emotion:custom:Hopeful'],
+      },
+    ]);
+    const first = await service.getOrGenerate(USER_ID, 90, 'en', NOW);
+    expect(first).toEqual(
+      expect.objectContaining({
+        tagContext: [
+          {
+            tradeId: 't1',
+            symbol: 'EURUSD',
+            closedAt: NOW.toISOString(),
+            tags: ['emotion:fomo', 'rule:followed'],
+          },
+          {
+            tradeId: 't2',
+            symbol: 'GBPUSD',
+            closedAt: NOW.toISOString(),
+            tags: ['emotion:custom:Hopeful'],
+          },
+        ],
+      }),
+    );
+    expect(tradeFindMany).toHaveBeenCalledWith({
+      where: { userId: USER_ID, id: { in: ['t1', 't2'] } },
+      select: { id: true, tags: true, symbol: true, closedAt: true },
+    });
+    tradeFindMany.mockResolvedValueOnce([
+      { id: 't1', symbol: 'EURUSD', closedAt: NOW, tags: ['emotion:calm'] },
+      { id: 't2', symbol: 'GBPUSD', closedAt: NOW, tags: [] },
+    ]);
+    const second = await service.getOrGenerate(USER_ID, 90, 'en', NOW);
+    expect(second).toEqual({
+      ...first,
+      tagContext: [
+        {
+          tradeId: 't1',
+          symbol: 'EURUSD',
+          closedAt: NOW.toISOString(),
+          tags: ['emotion:calm'],
+        },
+      ],
+    });
+    expect(reportCreate).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it('snapshots the exact engine window membership, and never sends any tags in the persisted report or AI payload', async () => {
+    const trades = [
+      ...Array.from({ length: 10 }, (_, i) => ({
+        ...tradeRow(i, { lucky: true, verdict: 'bad_trade', processScore: 30 }),
+        tags: ['emotion:revenge'],
+      })),
+      tradeRow(15, { closedDaysAgo: 100 }),
+    ];
+    const { service, reportCreate, enqueue } = makeService({ trades });
+    const result = (await service.generate(
+      USER_ID,
+      90,
+      'en',
+      NOW,
+    )) as BehavioralReportContract;
+    expect(result.tradesAnalyzed).toBe(10);
+    expect(reportCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        analyzedTradeIds: Array.from({ length: 10 }, (_, i) => 't' + i),
+      }),
+    });
+    expect(reportCreate.mock.calls[0][0].data).not.toHaveProperty('tagContext');
+    expect(enqueue.mock.calls[0][1]).not.toHaveProperty('tagContext');
+    expect(JSON.stringify(enqueue.mock.calls[0][1])).not.toContain(
+      'emotion:revenge',
+    );
   });
 });

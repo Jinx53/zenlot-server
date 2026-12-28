@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   Injectable,
+  Optional,
   NotFoundException,
 } from '@nestjs/common';
 import { CreateTradeDto } from './dto/create-trade.dto';
@@ -13,9 +14,17 @@ import { SearchTradeDto } from './dto/search-trade.dto';
 import { PrismaService } from '../prisma/prisma.service';
 import { Prisma, trade } from '../../prisma/generated/prisma/client';
 import { RiskCalculationService } from '../risk/risk-calculation.service';
+import { RiskCalculationError, validateManualLotSize } from '../risk/engine';
 import { isRiskTracked } from '../risk/risk.mapper';
 import { SETTLED_STATUSES, TradeLogService } from '../risk/trade-log.service';
 import { NOT_APPLIED_EVIDENCE } from '../risk/settlement-evidence';
+import {
+  TRADE_JOURNAL_COUNT,
+  TRADE_HAS_OWN_CONTENT,
+  withTradeJournalCount,
+} from '../attachments/attachment-projections';
+import { TagLibraryService } from '../tags/tag-library.service';
+import { validatedTags } from '../tags/tag-values';
 import { assertTradeNoteHasNoTable } from '../journal/journal-tables.util';
 
 /**
@@ -48,11 +57,13 @@ export class TradeService {
     private readonly prisma: PrismaService,
     private readonly riskCalculation: RiskCalculationService,
     private readonly tradeLog: TradeLogService,
+    @Optional() private readonly tagLibrary?: TagLibraryService,
   ) {}
 
   async create(createTradeDto: CreateTradeDto) {
     const data = {
       ...createTradeDto,
+      tags: validatedTags(createTradeDto.tags ?? []),
       stopLoss: JSON.parse(
         JSON.stringify(createTradeDto.stopLoss),
       ) as Prisma.InputJsonValue,
@@ -64,36 +75,33 @@ export class TradeService {
       // here so a client cannot create an already-auto-closed trade.
       isAutoClosed: false,
     };
+    if (this.tagLibrary && data.tags.length)
+      return this.tagLibrary.mutate(createTradeDto.userId, data.tags, (tx) =>
+        tx.trade.create({ data }),
+      );
     return this.prisma.trade.create({ data });
   }
 
   async findAll(query: { userId: string }) {
     const userId: string = query.userId;
-    return this.prisma.trade.findMany({
-      where: { userId },
-      orderBy: { createdAt: 'desc' },
-    });
+    return (
+      await this.prisma.trade.findMany({
+        include: TRADE_JOURNAL_COUNT,
+        where: { userId },
+        orderBy: { createdAt: 'desc' },
+      })
+    ).map(withTradeJournalCount);
   }
 
   async findAllWithJournal(query: { userId: string }) {
-    const { userId } = query;
-    return this.prisma.trade.findMany({
-      where: {
-        userId,
-        plainText: { not: null },
-      },
+    const trades = await this.prisma.trade.findMany({
+      where: { userId: query.userId, ...TRADE_HAS_OWN_CONTENT },
       orderBy: { createdAt: 'desc' },
-      select: {
-        id: true,
-        userId: true,
-        symbol: true,
-        plainText: true,
-        editorState: true,
-        tags: true,
-        createdAt: true,
-        updatedAt: true,
-      },
+      include: TRADE_JOURNAL_COUNT,
     });
+    return trades
+      .map(withTradeJournalCount)
+      .filter((trade) => trade.hasJournal);
   }
 
   async findOne(id: string) {
@@ -107,6 +115,7 @@ export class TradeService {
 
   async findOneForUser(id: string, userId: string) {
     const trade = await this.prisma.trade.findFirst({
+      include: TRADE_JOURNAL_COUNT,
       where: {
         id,
         userId,
@@ -115,22 +124,25 @@ export class TradeService {
     if (!trade) {
       throw new NotFoundException('Trade not found');
     }
-    return trade;
+    return withTradeJournalCount(trade);
   }
 
   async findByDateRange(dto: DateRangeDto) {
     const startDate = new Date(dto.start);
     const endDate = parseInclusiveDateRangeEnd(dto.end);
     const userId = dto.userId;
-    return this.prisma.trade.findMany({
-      where: {
-        userId: userId,
-        createdAt: {
-          gte: startDate,
-          lte: endDate,
+    return (
+      await this.prisma.trade.findMany({
+        include: TRADE_JOURNAL_COUNT,
+        where: {
+          userId: userId,
+          createdAt: {
+            gte: startDate,
+            lte: endDate,
+          },
         },
-      },
-    });
+      })
+    ).map(withTradeJournalCount);
   }
 
   async findByDateRangeBySymbol(dto: SymbolDateRangeDto) {
@@ -138,38 +150,47 @@ export class TradeService {
     const endDate = dto.end ? parseInclusiveDateRangeEnd(dto.end) : new Date();
     const symbol = dto.symbol;
     const userId = dto.userId;
-    return this.prisma.trade.findMany({
-      where: {
-        userId: userId,
-        symbol,
-        createdAt: {
-          gte: startDate,
-          lte: endDate,
+    return (
+      await this.prisma.trade.findMany({
+        include: TRADE_JOURNAL_COUNT,
+        where: {
+          userId: userId,
+          symbol,
+          createdAt: {
+            gte: startDate,
+            lte: endDate,
+          },
         },
-      },
-    });
+      })
+    ).map(withTradeJournalCount);
   }
 
   async findBySymbol(dto: { symbol: string; userId: string }) {
     const { symbol, userId } = dto;
-    return this.prisma.trade.findMany({
-      where: {
-        userId: userId,
-        symbol,
-      },
-    });
+    return (
+      await this.prisma.trade.findMany({
+        include: TRADE_JOURNAL_COUNT,
+        where: {
+          userId: userId,
+          symbol,
+        },
+      })
+    ).map(withTradeJournalCount);
   }
 
   async findByMultipleSymbols(dto: { symbols: string[]; userId: string }) {
     const { symbols, userId } = dto;
-    return this.prisma.trade.findMany({
-      where: {
-        userId: userId,
-        symbol: {
-          in: symbols,
+    return (
+      await this.prisma.trade.findMany({
+        include: TRADE_JOURNAL_COUNT,
+        where: {
+          userId: userId,
+          symbol: {
+            in: symbols,
+          },
         },
-      },
-    });
+      })
+    ).map(withTradeJournalCount);
   }
 
   async findByMultipleProperties(dto: MultiTradeDto) {
@@ -190,7 +211,9 @@ export class TradeService {
         where.createdAt.lte = parseInclusiveDateRangeEnd(end);
       }
     }
-    return this.prisma.trade.findMany({ where });
+    return (
+      await this.prisma.trade.findMany({ where, include: TRADE_JOURNAL_COUNT })
+    ).map(withTradeJournalCount);
   }
 
   async search(dto: SearchTradeDto) {
@@ -234,15 +257,39 @@ export class TradeService {
       where.OR = uniqueSearchTerms.flatMap((term) => [
         { symbol: { contains: term, mode: 'insensitive' } },
         { plainText: { contains: term, mode: 'insensitive' } },
+        { reflectionPlainText: { contains: term, mode: 'insensitive' } },
         { execution: { contains: term, mode: 'insensitive' } },
         { status: { contains: term, mode: 'insensitive' } },
+        {
+          tags: {
+            hasSome: [
+              term,
+              term.toLowerCase(),
+              'emotion:custom:' + term,
+              'emotion:custom:' + term.toLowerCase(),
+            ],
+          },
+        },
       ]);
     }
 
-    return this.prisma.trade.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-    });
+    if (dto.tagAliases?.length) {
+      where.OR = [...(where.OR ?? []), { tags: { hasSome: dto.tagAliases } }];
+    }
+    if (uniqueSearchTerms.length && dto.userId && this.tagLibrary) {
+      const matching = await this.tagLibrary.searchSpellings(
+        dto.userId,
+        uniqueSearchTerms,
+      );
+      if (matching.length) where.OR?.push({ tags: { hasSome: matching } });
+    }
+    return (
+      await this.prisma.trade.findMany({
+        include: TRADE_JOURNAL_COUNT,
+        where,
+        orderBy: { createdAt: 'desc' },
+      })
+    ).map(withTradeJournalCount);
   }
 
   /**
@@ -264,6 +311,7 @@ export class TradeService {
       userId,
       accountCurrency: _accountCurrency,
       isAutoClosed: _isAutoClosed,
+      tags: _legacyTags,
       ...updateData
     } = updateTradeDto;
     const { rr: _clientRr, ...updateDataWithoutRr } = updateData;
@@ -314,6 +362,26 @@ export class TradeService {
     // close still flows through the plain update below (no settlement, by design).
     const finalStatus = updateTradeDto.status ?? existing.status;
 
+    // New/changed position quantities must respect the instrument step; an
+    // unchanged historical quantity (including a fractional legacy lot) must
+    // remain untouched even when the old client re-sends the full trade.
+    const nextLot = updateTradeDto.lot ?? existing.lot;
+    const nextSymbol = updateTradeDto.symbol ?? existing.symbol;
+    if (
+      (existing.status === 'open' || finalStatus === 'open') &&
+      (nextLot !== existing.lot ||
+        nextSymbol.toUpperCase() !== existing.symbol.toUpperCase())
+    ) {
+      try {
+        validateManualLotSize(nextSymbol, nextLot);
+      } catch (error) {
+        if (error instanceof RiskCalculationError) {
+          throw new BadRequestException(error.message);
+        }
+        throw error;
+      }
+    }
+
     // Reject attempts to reopen a trade that has already settled PnL. Allowing
     // this would let the same trade be closed again and settle PnL twice.
     if (
@@ -344,7 +412,9 @@ export class TradeService {
     return this.update(
       id,
       updateTradeDto,
-      riskPatch ?? undefined,
+      existing.status === 'open' && ['close', 'closed'].includes(finalStatus)
+        ? { ...(riskPatch ?? {}), closedAt: new Date() }
+        : (riskPatch ?? undefined),
       preservePlannedRr,
     );
   }
@@ -439,7 +509,7 @@ export class TradeService {
         entry,
         stopPrice,
         targetPrice,
-        lot: lot > 0 ? lot : undefined,
+        lot,
       },
     );
 

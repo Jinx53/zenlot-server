@@ -8,6 +8,7 @@ import { ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 import { getCorsMethods, getCorsOrigins } from './config/cors.config';
+import { isTradeDateRangeUrl } from './telemetry/request-privacy';
 import { PrismaService } from './prisma/prisma.service';
 import './instrument';
 // import rateLimit dynamically inside bootstrap for compatibility
@@ -19,10 +20,32 @@ async function bootstrap() {
   const app = await NestFactory.create<NestFastifyApplication>(
     AppModule,
     new FastifyAdapter({
-      logger: true, // Enable logging
+      logger: {
+        serializers: {
+          req(request: {
+            url?: string;
+            method?: string;
+            hostname?: string;
+            ip?: string;
+            socket?: { remotePort?: number };
+          }) {
+            // The query may contain private journal text or tag labels.
+            const url = request.url ?? '';
+            return {
+              method: request.method,
+              url: isTradeDateRangeUrl(url) ? url.split('?')[0] : url,
+              host: request.hostname,
+              remoteAddress: request.ip,
+              remotePort: request.socket?.remotePort,
+            };
+          },
+        },
+      },
       trustProxy: true, // Trust the proxy headers
       bodyLimit: 10485760, // Set body limit to 10MB
     }),
+    // Preserve the exact signed bytes only when the dedicated webhook is enabled.
+    { rawBody: process.env.LOOPS_MARKETING_WEBHOOK_ENABLED === 'true' },
   );
 
   const configService = app.get(ConfigService);

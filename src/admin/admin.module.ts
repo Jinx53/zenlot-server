@@ -7,6 +7,13 @@ import { ConfigModule } from '@nestjs/config';
 import { AdminManagementGuard } from './admin-management.guard';
 import { AnalyticsModule } from '../analytics/analytics.module';
 import { SocketSessionModule } from '../auth/socket-session.module';
+import { NotificationsModule } from '../notifications/notifications.module';
+import { BroadcastController } from './broadcast/broadcast.controller';
+import { BroadcastService } from './broadcast/broadcast.service';
+import {
+  ADMIN_BROADCAST_QUEUE,
+  BroadcastProcessor,
+} from './broadcast/broadcast.processor';
 
 @Module({
   imports: [
@@ -14,9 +21,18 @@ import { SocketSessionModule } from '../auth/socket-session.module';
     ConfigModule,
     AnalyticsModule,
     SocketSessionModule,
-    BullModule.registerQueue({ name: 'deletion' }),
+    NotificationsModule,
+    BullModule.registerQueue(
+      { name: 'deletion' },
+      { name: ADMIN_BROADCAST_QUEUE },
+    ),
   ],
-  controllers: [AdminController],
-  providers: [AdminService, AdminManagementGuard],
+  controllers: [AdminController, BroadcastController],
+  providers: [
+    AdminService,
+    AdminManagementGuard,
+    BroadcastService,
+    BroadcastProcessor,
+  ],
 })
 export class AdminModule {}

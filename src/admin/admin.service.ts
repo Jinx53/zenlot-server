@@ -1,4 +1,6 @@
+import { TagLibraryService } from '../tags/tag-library.service';
 import {
+  Optional,
   BadRequestException,
   ForbiddenException,
   Injectable,
@@ -65,6 +67,7 @@ export class AdminService {
     private readonly analytics: AnalyticsService,
     private readonly socketSessions: SocketSessionRegistry,
     @InjectQueue('deletion') private readonly deletionQueue: Queue,
+    @Optional() private readonly tagLibrary?: TagLibraryService,
   ) {}
 
   findUsers(email?: string) {
@@ -175,6 +178,7 @@ export class AdminService {
     // also drop any live sockets that authenticated before the delete.
     this.socketSessions.advanceAuthVersion(result.id, authVersion + 1);
     await this.cancelScheduledDeletion(result.id);
+    await this.tagLibrary?.deleteAccount(result.id);
 
     this.analytics.trackAccountDeleted(result.id);
 

@@ -120,6 +120,46 @@ describe('RiskCalculationService.calculate', () => {
     expect(result.governance.aiCoaching).toBeNull();
   });
 
+  it.each([0.001, 0.009, 0.019])(
+    'rejects an off-step lot %s before FX or governance',
+    async (lot) => {
+      const { service, resolveExchangeRate, getSnapshot } = makeService();
+      await expect(
+        service.calculate('u1', CURRENCY, { ...subLimitTrade, lot }),
+      ).rejects.toMatchObject({
+        status: 400,
+        message: 'Lot size must be at least 0.01 and a multiple of 0.01.',
+      });
+      expect(resolveExchangeRate).not.toHaveBeenCalled();
+      expect(getSnapshot).not.toHaveBeenCalled();
+    },
+  );
+
+  it('retains zero affordable recommendation while evaluating a valid override with existing informational cap semantics', async () => {
+    const getProfile = jest
+      .fn()
+      .mockResolvedValue({ ...profile, accountBalance: 400 });
+    const { service } = makeService({ getProfile });
+    const setup = { ...subLimitTrade, stopPrice: 1.095 };
+    await expect(
+      service.calculate('u1', CURRENCY, setup),
+    ).rejects.toMatchObject({ status: 400 });
+    const result = await service.calculate('u1', CURRENCY, {
+      ...setup,
+      lot: 0.01,
+    });
+    expect(result.calculation.recommendedLotSizeRounded).toBe(0);
+    expect(result.calculation.lotSizeRounded).toBe(0.01);
+    expect(result.calculation.capitalExposurePct).toBeCloseTo(1.25, 8);
+    expect(result.governance.overallStatus).toBe('approved');
+    expect(
+      result.governance.checks.find((c) => c.rule === 'maxRiskPerTrade'),
+    ).toMatchObject({
+      status: 'blocked',
+      informational: true,
+    });
+  });
+
   it('echoes a sell execution (mapped short→sell) in the view', async () => {
     const { service } = makeService();
     const result = await service.calculate('u1', CURRENCY, {

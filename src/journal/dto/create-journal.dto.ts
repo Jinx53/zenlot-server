@@ -10,6 +10,16 @@ import {
 import { ApiProperty } from '@nestjs/swagger';
 
 export class CreateJournalDto {
+  @IsString()
+  @MaxLength(128)
+  @Matches(/^[A-Za-z0-9-]{1,128}$/)
+  @IsOptional()
+  @ApiProperty({
+    description: 'Stable client draft ID for idempotent journal creation',
+    required: false,
+  })
+  clientRequestId?: string;
+
   @IsArray()
   @IsOptional()
   @IsString({ each: true })

@@ -23,6 +23,116 @@ describe('UserService', () => {
   let socketSessions: any;
   let userGateway: any;
 
+  it('patches only changed trade preferences, preserving legacy and unknown rules', async () => {
+    const rules = {
+      other: { untouched: 1 },
+      forex: {
+        lot_size: 0.02,
+        stop_loss: [{ pips: 1 }, { pips: 1 }],
+        take_profit: [{ pips: 2 }],
+        future: true,
+      },
+    };
+    prisma.user.findUnique.mockResolvedValue({
+      id: 'user-1',
+      profileRevision: 3,
+      rules,
+    });
+    const result = {
+      id: 'user-1',
+      profileRevision: 4,
+      rules: {
+        ...rules,
+        forex: { ...rules.forex, take_profit: [{ pips: 7.5 }] },
+      },
+      togglePipValue: false,
+      password: 'hash',
+      emailVerificationToken: 'secret',
+    };
+    prisma.user.update.mockResolvedValue(result);
+    const response = await service.updateTradePreferences('user-1', {
+      expectedProfileRevision: 3,
+      togglePipValue: false,
+      takeProfit: [7.5],
+    });
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(prisma.user.update).toHaveBeenCalledWith({
+      where: { id: 'user-1', profileRevision: 3, deletedAt: null },
+      data: {
+        updatedAt: expect.any(Date),
+        profileRevision: { increment: 1 },
+        rules: result.rules,
+        togglePipValue: false,
+      },
+    });
+    expect(response).not.toHaveProperty('password');
+    expect(response).not.toHaveProperty('emailVerificationToken');
+    expect(userGateway.emitUserUpdate).toHaveBeenCalledWith('user-1', result);
+    expect(analytics.trackUserUpdated).toHaveBeenCalledWith('user-1', [
+      'togglePipValue',
+      'rules.forex.take_profit',
+    ]);
+  });
+
+  it('allows display-only changes without validating or rewriting malformed legacy rules', async () => {
+    prisma.user.findUnique.mockResolvedValue({
+      id: 'user-1',
+      profileRevision: 3,
+      rules: 'legacy',
+    });
+    prisma.user.update.mockResolvedValue({ id: 'user-1', profileRevision: 4 });
+    await service.updateTradePreferences('user-1', {
+      expectedProfileRevision: 3,
+      togglePipValue: true,
+    });
+    expect(prisma.user.update.mock.calls[0][0].data).not.toHaveProperty(
+      'rules',
+    );
+  });
+
+  it('rejects stale revisions and malformed rules without writing or broadcasting', async () => {
+    prisma.user.findUnique.mockResolvedValue({
+      id: 'user-1',
+      profileRevision: 4,
+      rules: 'legacy',
+    });
+    await expect(
+      service.updateTradePreferences('user-1', {
+        expectedProfileRevision: 3,
+        stopLoss: [],
+      }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    await expect(
+      service.updateTradePreferences('user-1', {
+        expectedProfileRevision: 4,
+        stopLoss: [],
+      }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(prisma.user.update).not.toHaveBeenCalled();
+    expect(userGateway.emitUserUpdate).not.toHaveBeenCalled();
+  });
+
+  it('guards a write racing a newer profile write by conditional revision', async () => {
+    prisma.user.findUnique.mockResolvedValue({
+      id: 'user-1',
+      profileRevision: 3,
+      rules: { forex: {} },
+    });
+    prisma.user.update.mockRejectedValue(
+      new Prisma.PrismaClientKnownRequestError('CAS conflict', {
+        code: 'P2025',
+        clientVersion: 'test',
+      }),
+    );
+    await expect(
+      service.updateTradePreferences('user-1', {
+        expectedProfileRevision: 3,
+        stopLoss: [10],
+      }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(userGateway.emitUserUpdate).not.toHaveBeenCalled();
+  });
+
   afterEach(() => {
     jest.useRealTimers();
   });
@@ -149,6 +259,7 @@ describe('UserService', () => {
       where: { userId: 'user-1' },
       select: {
         reminderHour: true,
+        reminderMinute: true,
         lastReminderLocalDate: true,
         reminderClaimLocalDate: true,
         reminderClaimedAt: true,
@@ -170,6 +281,7 @@ describe('UserService', () => {
     prisma.user.update.mockResolvedValue(updatedUser);
     prisma.notificationPreference.findUnique.mockResolvedValue({
       reminderHour: 20,
+      reminderMinute: 0,
       lastReminderLocalDate: '2026-06-22',
       reminderClaimLocalDate: '2026-06-23',
       reminderClaimedAt: null,
@@ -192,11 +304,13 @@ describe('UserService', () => {
       where: {
         userId: 'user-1',
         reminderHour: 20,
+        reminderMinute: 0,
         lastReminderLocalDate: '2026-06-22',
         reminderClaimLocalDate: '2026-06-23',
         reminderClaimedAt: null,
       },
       data: {
+        reminderNextCheckAt: new Date('2026-06-23T20:05:00.000Z'),
         reminderClaimLocalDate: null,
         reminderClaimedAt: null,
       },
@@ -260,6 +374,7 @@ describe('UserService', () => {
     const claimedAt = new Date('2026-06-23T23:00:00.000Z');
     prisma.notificationPreference.findUnique.mockResolvedValue({
       reminderHour: 8,
+      reminderMinute: 0,
       lastReminderLocalDate: '2026-06-23',
       reminderClaimLocalDate: '2026-06-24',
       reminderClaimedAt: claimedAt,
@@ -273,11 +388,13 @@ describe('UserService', () => {
       where: {
         userId: 'user-1',
         reminderHour: 8,
+        reminderMinute: 0,
         lastReminderLocalDate: '2026-06-23',
         reminderClaimLocalDate: '2026-06-24',
         reminderClaimedAt: claimedAt,
       },
       data: {
+        reminderNextCheckAt: new Date('2026-06-23T23:05:00.000Z'),
         reminderClaimLocalDate: '2026-06-23',
         reminderClaimedAt: claimedAt,
       },
@@ -300,12 +417,14 @@ describe('UserService', () => {
     prisma.notificationPreference.findUnique
       .mockResolvedValueOnce({
         reminderHour: 8,
+        reminderMinute: 0,
         lastReminderLocalDate: '2026-06-23',
         reminderClaimLocalDate: '2026-06-24',
         reminderClaimedAt: claimedAt,
       })
       .mockResolvedValueOnce({
         reminderHour: 8,
+        reminderMinute: 0,
         lastReminderLocalDate: '2026-06-24',
         reminderClaimLocalDate: null,
         reminderClaimedAt: null,
@@ -324,11 +443,13 @@ describe('UserService', () => {
       where: {
         userId: 'user-1',
         reminderHour: 8,
+        reminderMinute: 0,
         lastReminderLocalDate: '2026-06-24',
         reminderClaimLocalDate: null,
         reminderClaimedAt: null,
       },
       data: {
+        reminderNextCheckAt: new Date('2026-06-23T23:05:00.000Z'),
         lastReminderLocalDate: '2026-06-23',
         reminderClaimLocalDate: null,
         reminderClaimedAt: null,
@@ -380,6 +501,7 @@ describe('UserService', () => {
     });
     prisma.notificationPreference.findUnique.mockResolvedValue({
       reminderHour: 20,
+      reminderMinute: 0,
       lastReminderLocalDate: '2026-06-22',
       reminderClaimLocalDate: '2026-06-23',
       reminderClaimedAt: null,

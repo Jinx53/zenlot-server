@@ -20,6 +20,8 @@ export function hasProviderKeyInUrl(url: string): boolean {
 const TRADE_DATE_RANGE_ROUTES = new Set([
   '/trade/range',
   '/trade/symbol/range',
+  '/trade/search',
+  '/journal/search',
 ]);
 
 export function isTradeDateRangeUrl(url: string): boolean {
@@ -50,19 +52,21 @@ export function redactSensitiveRequestData<T extends Event>(event: T): T {
 
   // Sentry recognizes standard Authorization headers, but Zenlot's auth
   // guard uses the custom accessToken header. Match every casing.
+  const url = request.url;
+  const privateMarketing = !!url && isMarketingPreferenceUrl(url);
+  const sensitiveHeader = (name: string) => {
+    const normalized = name.toLowerCase();
+    return (
+      normalized === 'accesstoken' ||
+      (privateMarketing && normalized.startsWith('webhook-'))
+    );
+  };
   let headers = request.headers;
-  if (
-    headers &&
-    Object.keys(headers).some((name) => name.toLowerCase() === 'accesstoken')
-  ) {
+  if (headers && Object.keys(headers).some(sensitiveHeader)) {
     headers = Object.fromEntries(
-      Object.entries(headers).filter(
-        ([name]) => name.toLowerCase() !== 'accesstoken',
-      ),
+      Object.entries(headers).filter(([name]) => !sensitiveHeader(name)),
     );
   }
-
-  const url = request.url;
   if (url && isTradeDateRangeUrl(url)) {
     const redactedRequest = { ...request, url: url.split(/[?#]/, 1)[0] };
     delete redactedRequest.query_string;
@@ -88,10 +92,78 @@ export function redactSensitiveRequestData<T extends Event>(event: T): T {
     return redactedEvent;
   }
 
-  const redactBody = url && isSensitiveAuthRequestUrl(url) && 'data' in request;
+  const redactBody =
+    url &&
+    (isSensitiveAuthRequestUrl(url) ||
+      isAttachmentRequestUrl(url) ||
+      isJournalTagWriteUrl(url) ||
+      isMarketingPreferenceUrl(url)) &&
+    'data' in request;
   if (headers === request.headers && !redactBody) return event;
   const redactedRequest = { ...request };
   if (headers !== request.headers) redactedRequest.headers = headers;
   if (redactBody) delete redactedRequest.data;
   return { ...event, request: redactedRequest };
+}
+
+/** Attachment filenames and bearer URLs never belong in telemetry. */
+export function isAttachmentRequestUrl(url: string): boolean {
+  try {
+    const path = decodeURIComponent(new URL(url, 'http://localhost').pathname);
+    return /^\/attachments(?:\/|$)/.test(path);
+  } catch {
+    return false;
+  }
+}
+
+export function isPrivateAttachmentStorageUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url, 'http://localhost');
+    if (
+      /\/users\/[^/]+\/attachments\//.test(decodeURIComponent(parsed.pathname))
+    )
+      return true;
+    return [...parsed.searchParams.keys()].some(
+      (key) => key.toLowerCase() === 'x-amz-signature',
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Journal and trade note requests may carry private tag values. */
+export function isJournalTagWriteUrl(url: string): boolean {
+  try {
+    const path = decodeURIComponent(new URL(url, 'http://localhost').pathname);
+    return /^\/(?:journal(?:\/[^/]+)?|trade(?:\/[^/]+(?:\/(?:tags|reflection))?)?|risk\/trades)\/?$/.test(
+      path,
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Never trace Loops contact URLs (which may contain email or user ID). */
+export function isPrivateMarketingProviderUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return (
+      ['app.loops.so', 'zenlot-loops-mock'].includes(parsed.hostname) &&
+      parsed.pathname.startsWith('/api/v1/contacts/')
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isMarketingPreferenceUrl(url: string): boolean {
+  try {
+    return [
+      '/marketing/preferences',
+      '/marketing/preferences/resubscribe-requests',
+      '/marketing/webhooks/loops',
+    ].includes(new URL(url, 'http://localhost').pathname.replace(/\/$/, ''));
+  } catch {
+    return false;
+  }
 }

@@ -11,6 +11,7 @@ import {
   RiskCalculationError,
   resolveLanguage,
   validateActiveTradeGeometry as validateEngineActiveTradeGeometry,
+  validateManualLotSize,
 } from './engine';
 import {
   ActiveTradeRiskView,
@@ -187,13 +188,16 @@ export class RiskCalculationService {
     context: 'prospective' | 'active',
   ) {
     const direction = executionToDirection(dto.execution);
-    const exchangeRate = await this.rateResolver.resolveExchangeRate(
-      dto.symbol,
-      currency,
-    );
-
     let calculation: RiskCalculation;
+    let exchangeRate: number;
     try {
+      if (context === 'prospective' && dto.lot != null) {
+        validateManualLotSize(dto.symbol, dto.lot);
+      }
+      exchangeRate = await this.rateResolver.resolveExchangeRate(
+        dto.symbol,
+        currency,
+      );
       calculation = computeRiskCalculation(
         {
           pair: dto.symbol.toUpperCase(),
