@@ -25,6 +25,7 @@ import {
   ImportError,
   RECEIPT_STATUS as S,
   REVIEWABLE_STATUSES,
+  importJobId,
 } from './import.constants';
 import { ImportStorage } from './storage/import-storage';
 
@@ -268,7 +269,7 @@ export class ImportService {
         job,
         { receiptId },
         {
-          jobId: `${receiptId}:${job}`,
+          jobId: importJobId(receiptId, job),
           attempts: 3,
           backoff: { type: 'exponential', delay: 5000 },
         },
@@ -597,10 +598,9 @@ export class ImportService {
               reasonCode: c.reasonCode,
               candidateTradeId: c.candidateTradeId,
               expectedTradeRevision: c.expectedTradeRevision,
-              decision:
-                c.disposition === 'ready' && decision === 'import'
-                  ? null
-                  : kept,
+              // An approved partial close or re-import keeps its 'import'
+              // decision, so later reviews do not quietly hold it again.
+              decision: kept,
               openedAt: n.openedAt ? new Date(n.openedAt) : null,
               closedAt: n.closedAt ? new Date(n.closedAt) : null,
             },

@@ -23,6 +23,8 @@ interface UndoPlanItem {
   action: UndoAction;
   outcome: 'ok' | 'conflict' | 'already_gone';
   reason: string | null;
+  /** The trade's updatedAt when planned; writes only land if it still holds. */
+  tradeUpdatedAt?: Date;
 }
 
 interface Applied {
@@ -88,8 +90,20 @@ export class ImportUndoService {
       const action: UndoAction =
         item.disposition === 'created' ? 'remove' : 'restore';
       const trade = item.tradeId ? byId.get(item.tradeId) : undefined;
-      const base = { itemId: item.id, tradeId: item.tradeId, action };
-      if (!trade) return { ...base, outcome: 'already_gone', reason: null };
+      if (!trade)
+        return {
+          itemId: item.id,
+          tradeId: item.tradeId,
+          action,
+          outcome: 'already_gone',
+          reason: null,
+        };
+      const base = {
+        itemId: item.id,
+        tradeId: item.tradeId,
+        action,
+        tradeUpdatedAt: trade.updatedAt,
+      };
       const applied = item.appliedValues as unknown as Applied;
       const unchanged =
         trade.pnl === applied.pnl &&
@@ -167,51 +181,65 @@ export class ImportUndoService {
         version: receipt.version,
       });
     }
-    const claimed = await this.prisma.importReceipt.updateMany({
-      where: {
-        id: receiptId,
-        userId,
-        version: expectedVersion,
-        status: { in: UNDOABLE_STATUSES },
-      },
-      data: { status: S.undoing, version: { increment: 1 } },
-    });
-    if (claimed.count !== 1)
-      throw new ImportError(HttpStatus.CONFLICT, 'receipt_not_undoable');
-
     let conflicts = 0;
     await this.prisma.$transaction(
       async (tx) => {
         await lockAccountCurrency(tx, userId);
+        // The claim commits with the undo itself: a failed or interrupted
+        // undo rolls back to the receipt's earlier, undoable status.
+        const claimed = await tx.importReceipt.updateMany({
+          where: {
+            id: receiptId,
+            userId,
+            version: expectedVersion,
+            status: { in: UNDOABLE_STATUSES },
+          },
+          data: { status: S.undoing, version: { increment: 1 } },
+        });
+        if (claimed.count !== 1)
+          throw new ImportError(HttpStatus.CONFLICT, 'receipt_not_undoable');
         // Re-plan under the user lock so a concurrent edit can't slip between.
         const plan = await this.plan(tx, userId, receiptId);
+        const markConflict = async (itemId: string, reason: string | null) => {
+          conflicts++;
+          await tx.importItem.update({
+            where: { id: itemId },
+            data: { disposition: 'undo_conflict', reasonCode: reason },
+          });
+        };
         for (const step of plan) {
           if (step.outcome === 'conflict') {
-            conflicts++;
-            await tx.importItem.update({
-              where: { id: step.itemId },
-              data: { disposition: 'undo_conflict', reasonCode: step.reason },
-            });
+            await markConflict(step.itemId, step.reason);
             continue;
           }
           if (step.outcome === 'ok' && step.action === 'remove') {
             // Imported trades carry verified_not_applied: no balance to reverse.
-            await tx.trade.deleteMany({
+            // The updatedAt check keeps a note or tag saved after planning.
+            const removed = await tx.trade.deleteMany({
               where: {
                 id: step.tradeId!,
                 userId,
                 source: IMPORTED_SOURCE,
                 settlementState: SETTLEMENT_STATES.notApplied,
+                updatedAt: step.tradeUpdatedAt,
               },
             });
+            if (removed.count !== 1) {
+              await markConflict(step.itemId, 'edited_after_import');
+              continue;
+            }
           }
           if (step.outcome === 'ok' && step.action === 'restore') {
             const item = await tx.importItem.findUniqueOrThrow({
               where: { id: step.itemId },
             });
             const prior = item.priorValues as unknown as Prior;
-            await tx.trade.update({
-              where: { id: step.tradeId! },
+            const restored = await tx.trade.updateMany({
+              where: {
+                id: step.tradeId!,
+                userId,
+                updatedAt: step.tradeUpdatedAt,
+              },
               data: {
                 pnl: prior.pnl,
                 closedPrice: prior.closedPrice,
@@ -229,6 +257,10 @@ export class ImportUndoService {
                 brokerProvenance: Prisma.DbNull,
               },
             });
+            if (restored.count !== 1) {
+              await markConflict(step.itemId, 'edited_after_import');
+              continue;
+            }
           }
           await tx.importItem.update({
             where: { id: step.itemId },

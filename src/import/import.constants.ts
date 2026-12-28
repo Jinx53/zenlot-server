@@ -6,6 +6,10 @@ export const IMPORT_COMMIT_JOB = 'commit';
 export const IMPORT_DISPATCH_JOB = 'dispatch';
 export const IMPORT_CLEANUP_JOB = 'cleanup';
 
+/** BullMQ rejects ':' in custom job ids, so receipt jobs use '__'. */
+export const importJobId = (receiptId: string, job: string) =>
+  `${receiptId}__${job}`;
+
 export const RECEIPT_STATUS = {
   uploading: 'UPLOADING',
   queued: 'QUEUED',

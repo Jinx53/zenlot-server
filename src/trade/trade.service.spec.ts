@@ -37,7 +37,16 @@ describe('TradeService', () => {
         TradeService,
         {
           provide: PrismaService,
-          useValue: { trade: { create, update, findFirst, findMany } },
+          useValue: {
+            trade: { create, update, findFirst, findMany },
+            $transaction: (fn: (tx: unknown) => unknown) =>
+              fn({
+                trade: { update },
+                $queryRaw: jest
+                  .fn()
+                  .mockResolvedValue([{ accountCurrency: 'USD' }]),
+              }),
+          },
         },
         {
           provide: RiskCalculationService,

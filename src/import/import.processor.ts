@@ -14,6 +14,7 @@ import {
   IMPORT_PARSE_JOB,
   IMPORT_QUEUE,
   RECEIPT_STATUS as S,
+  importJobId,
 } from './import.constants';
 import { ImportService } from './import.service';
 
@@ -95,7 +96,7 @@ export class ImportProcessor extends WorkerHost implements OnModuleInit {
           ? IMPORT_COMMIT_JOB
           : IMPORT_PARSE_JOB;
       // A finished job keeps its id for a while; re-add under a retry suffix.
-      const existing = await this.queue.getJob(`${r.id}:${job}`);
+      const existing = await this.queue.getJob(importJobId(r.id, job));
       if (
         existing &&
         !(await existing.isCompleted()) &&

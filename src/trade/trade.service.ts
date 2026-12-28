@@ -19,6 +19,7 @@ import { RiskCalculationError, validateManualLotSize } from '../risk/engine';
 import { isRiskTracked } from '../risk/risk.mapper';
 import { SETTLED_STATUSES, TradeLogService } from '../risk/trade-log.service';
 import { NOT_APPLIED_EVIDENCE } from '../risk/settlement-evidence';
+import { lockAccountCurrency } from '../risk/account-currency-integrity';
 import {
   TRADE_JOURNAL_COUNT,
   TRADE_HAS_OWN_CONTENT,
@@ -356,16 +357,20 @@ export class TradeService {
     if (existing.brokerExecutionKey) {
       assertBrokerTradeEdit(existing, updateTradeDto, supportsImported);
       // Tags change through the tag library endpoints, as for any trade.
-      return this.prisma.trade.update({
-        where: { id },
-        data: {
-          ...(updateTradeDto.plainText !== undefined && {
-            plainText: updateTradeDto.plainText,
-          }),
-          ...(updateTradeDto.editorState !== undefined && {
-            editorState: updateTradeDto.editorState,
-          }),
-        },
+      // The user-row lock serializes this note save with an import Undo.
+      return this.prisma.$transaction(async (tx) => {
+        await lockAccountCurrency(tx, userId);
+        return tx.trade.update({
+          where: { id },
+          data: {
+            ...(updateTradeDto.plainText !== undefined && {
+              plainText: updateTradeDto.plainText,
+            }),
+            ...(updateTradeDto.editorState !== undefined && {
+              editorState: updateTradeDto.editorState,
+            }),
+          },
+        });
       });
     }
     const preservePlannedRr =

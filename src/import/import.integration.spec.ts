@@ -393,4 +393,84 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
     });
     expect(raw.storageKey).toBeNull(); // raw object deleted on terminal failure
   });
+
+  it('keeps approvals across reviews and recovers a failed Undo', async () => {
+    const userId = await newUser();
+    const { html } = buildMt4Statement({ closedTrades: 4 });
+    const importAll = async () => {
+      const p = await parsed(userId, html);
+      const r = await imports.review(userId, p.receiptId, {
+        expectedVersion: p.version,
+        clockRule: { kind: 'fixed', offsetMinutes: 0 },
+        confirmClock: true,
+        confirmAccount: true,
+      });
+      return { p, r };
+    };
+    const { p: first, r: firstReview } = await importAll();
+    await imports.confirm(userId, first.receiptId, firstReview.version);
+    await pipeline.commit(first.receiptId);
+    const victim = await db.trade.findFirstOrThrow({
+      where: { userId, source: 'file_import' },
+    });
+    await tradeLog.deleteTrade(userId, victim.id);
+
+    // Approving a previously removed execution survives a later review.
+    const { p: second, r: reviewed } = await importAll();
+    expect(reviewed.counts).toMatchObject({ previouslyRemoved: 1 });
+    const removed = await imports.listItems(userId, second.receiptId, {
+      disposition: 'previously_removed',
+    });
+    const approved = await imports.review(userId, second.receiptId, {
+      expectedVersion: reviewed.version,
+      decisions: [{ itemId: removed.items[0].id, decision: 'import' }],
+    });
+    expect(approved.counts).toMatchObject({ ready: 1, previouslyRemoved: 0 });
+    const later = await imports.review(userId, second.receiptId, {
+      expectedVersion: approved.version,
+      confirmAccount: true,
+    });
+    expect(later.counts).toMatchObject({ ready: 1, previouslyRemoved: 0 });
+    await imports.confirm(userId, second.receiptId, later.version);
+    await pipeline.commit(second.receiptId);
+    expect(
+      await db.trade.count({ where: { userId, source: 'file_import' } }),
+    ).toBe(4);
+
+    // An Undo that fails part way leaves the receipt undoable.
+    const plan = await undo.preview(userId, first.receiptId);
+    type Planner = { plan: (...a: unknown[]) => Promise<unknown> };
+    const planner = undo as unknown as Planner;
+    const realPlan = planner.plan.bind(undo) as Planner['plan'];
+    const planSpy = jest
+      .spyOn(planner, 'plan')
+      .mockRejectedValueOnce(new Error('simulated crash'));
+    await expect(
+      undo.undo(userId, first.receiptId, plan.version),
+    ).rejects.toThrow('simulated crash');
+    expect(
+      await db.importReceipt.findUniqueOrThrow({
+        where: { id: first.receiptId },
+      }),
+    ).toMatchObject({ status: 'COMPLETED', version: plan.version });
+
+    // A note saved after planning makes that row a conflict, never a loss.
+    const target = await db.importItem.findFirstOrThrow({
+      where: { receiptId: first.receiptId, disposition: 'created' },
+    });
+    planSpy.mockImplementationOnce(async (...args: unknown[]) => {
+      const real: unknown = await realPlan(...args);
+      await db.trade.update({
+        where: { id: target.tradeId! },
+        data: { plainText: 'saved while undoing' },
+      });
+      return real;
+    });
+    const done = await undo.undo(userId, first.receiptId, plan.version);
+    expect(done).toMatchObject({ status: 'PARTIALLY_UNDONE', conflicts: 1 });
+    expect(
+      await db.trade.findUniqueOrThrow({ where: { id: target.tradeId! } }),
+    ).toMatchObject({ plainText: 'saved while undoing' });
+    planSpy.mockRestore();
+  });
 });
