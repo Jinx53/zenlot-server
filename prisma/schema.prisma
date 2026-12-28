@@ -844,3 +844,29 @@ model adminBroadcastRecipient {
   @@index([broadcastId, status, leaseExpiresAt])
   @@index([userId])
 }
+
+// Deliberately independent of user FK: a minimal revocation tombstone survives
+// account deletion until the remote marketing record has been removed.
+model marketingConsent {
+  userId              String @id
+  emailFingerprint    String?
+  productUpdates      Boolean @default(false)
+  tradingTips         Boolean @default(false)
+  productUpdatesAt    DateTime?
+  tradingTipsAt       DateTime?
+  productUpdatesRevokedAt DateTime?
+  tradingTipsRevokedAt DateTime?
+  noticeVersion       String?
+  revision            Int @default(0)
+  createAttemptedAt    DateTime?
+  providerContactId   String?
+  needsDeletion       Boolean @default(false)
+  syncState           String @default("pending")
+  nextSyncAt          DateTime?
+  leaseToken          String?
+  leaseUntil          DateTime?
+  failureCount        Int @default(0)
+  updatedAt           DateTime @updatedAt
+
+  @@index([nextSyncAt])
+}

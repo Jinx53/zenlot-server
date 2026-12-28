@@ -4,6 +4,7 @@ import * as Sentry from '@sentry/nestjs';
 jest.mock('@sentry/nestjs', () => ({
   init: jest.fn(),
   httpIntegration: jest.fn(),
+  nativeNodeFetchIntegration: jest.fn(),
   consoleLoggingIntegration: jest.fn(),
 }));
 jest.mock('@sentry/profiling-node', () => ({
@@ -34,6 +35,19 @@ describe('Sentry privacy configuration', () => {
       true,
     );
     expect(http.ignoreIncomingRequests('/health')).toBe(false);
+  });
+
+  it('excludes private marketing contact URLs from both HTTP and native fetch instrumentation', () => {
+    const fetchOptions = jest.mocked(Sentry.nativeNodeFetchIntegration).mock
+      .calls[0][0]!;
+    const url =
+      'https://app.loops.so/api/v1/contacts/find?email=synthetic%40example.invalid';
+    expect(http.ignoreOutgoingRequests(url)).toBe(true);
+    expect(fetchOptions.ignoreOutgoingRequests?.(url)).toBe(true);
+    expect(
+      fetchOptions.ignoreOutgoingRequests?.('https://example.invalid/health'),
+    ).toBe(false);
+    expect(http.ignoreIncomingRequestBody('/marketing/preferences')).toBe(true);
   });
 
   it.each(['beforeSend', 'beforeSendTransaction'] as const)(

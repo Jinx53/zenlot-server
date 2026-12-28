@@ -6,6 +6,8 @@ import {
   isSensitiveAuthRequestUrl,
   isAttachmentRequestUrl,
   isPrivateAttachmentStorageUrl,
+  isPrivateMarketingProviderUrl,
+  isMarketingPreferenceUrl,
   redactSensitiveRequestData,
 } from './request-privacy';
 
@@ -259,5 +261,39 @@ describe('structured tag telemetry', () => {
       },
     });
     expect(redacted.request?.data).toBeUndefined();
+  });
+});
+
+describe('marketing consent telemetry privacy', () => {
+  it('suppresses provider contact URLs but not unrelated HTTP calls', () => {
+    expect(
+      isPrivateMarketingProviderUrl(
+        'https://app.loops.so/api/v1/contacts/find?email=synthetic%40example.invalid',
+      ),
+    ).toBe(true);
+    expect(
+      isPrivateMarketingProviderUrl(
+        'https://app.loops.so/api/v1/contacts/create',
+      ),
+    ).toBe(true);
+    expect(
+      isPrivateMarketingProviderUrl(
+        'https://example.invalid/api/v1/contacts/find',
+      ),
+    ).toBe(false);
+  });
+
+  it('strips consent choices from logged request body', () => {
+    const url = 'https://api.example.invalid/marketing/preferences';
+    expect(isMarketingPreferenceUrl(url)).toBe(true);
+    expect(
+      redactSensitiveRequestData({
+        request: {
+          url,
+          data: { tradingTips: true },
+          headers: { accessToken: 'fake' },
+        },
+      }),
+    ).toEqual({ request: { url, headers: {} } });
   });
 });

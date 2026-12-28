@@ -94,7 +94,8 @@ export function redactSensitiveRequestData<T extends Event>(event: T): T {
     url &&
     (isSensitiveAuthRequestUrl(url) ||
       isAttachmentRequestUrl(url) ||
-      isJournalTagWriteUrl(url)) &&
+      isJournalTagWriteUrl(url) ||
+      isMarketingPreferenceUrl(url)) &&
     'data' in request;
   if (headers === request.headers && !redactBody) return event;
   const redactedRequest = { ...request };
@@ -134,6 +135,30 @@ export function isJournalTagWriteUrl(url: string): boolean {
     const path = decodeURIComponent(new URL(url, 'http://localhost').pathname);
     return /^\/(?:journal(?:\/[^/]+)?|trade(?:\/[^/]+(?:\/(?:tags|reflection))?)?|risk\/trades)\/?$/.test(
       path,
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Never trace Loops contact URLs (which may contain email or user ID). */
+export function isPrivateMarketingProviderUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return (
+      parsed.hostname === 'app.loops.so' &&
+      parsed.pathname.startsWith('/api/v1/contacts/')
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isMarketingPreferenceUrl(url: string): boolean {
+  try {
+    return (
+      new URL(url, 'http://localhost').pathname.replace(/\/$/, '') ===
+      '/marketing/preferences'
     );
   } catch {
     return false;
