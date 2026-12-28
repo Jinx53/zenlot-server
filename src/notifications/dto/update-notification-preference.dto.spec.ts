@@ -21,6 +21,17 @@ describe('reminderMinute validation', () => {
       expect(errors.map((error) => error.property)).toContain('reminderMinute');
     },
   );
+  it.each([-1, 24, 1.5, '20', null])(
+    'rejects invalid explicit hour %s before writing the non-null column',
+    async (reminderHour) => {
+      const dto = Object.assign(new UpdateNotificationPreferenceDto(), {
+        reminderHour,
+      });
+      expect((await validate(dto)).map((error) => error.property)).toContain(
+        'reminderHour',
+      );
+    },
+  );
   it('accepts old clients without the new field', async () => {
     const dto = Object.assign(new UpdateNotificationPreferenceDto(), {
       reminderHour: 20,

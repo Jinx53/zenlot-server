@@ -55,7 +55,7 @@ export class UpdateNotificationPreferenceDto {
     minimum: 0,
     maximum: 23,
   })
-  @IsOptional()
+  @ValidateIf((_, value) => value !== undefined)
   @IsInt()
   @Min(0)
   @Max(23)
