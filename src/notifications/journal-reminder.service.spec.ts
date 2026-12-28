@@ -62,9 +62,9 @@ describe('JournalReminderService', () => {
 
   it('uses the indexed due query and waits until the selected minute', async () => {
     const { service, prisma, notifications, pref } = setup(true);
-    const selected = { ...pref, reminderMinute: 37 };
+    const selected = { ...pref, reminderMinute: 35 };
     prisma.notificationPreference.findMany.mockResolvedValue([selected]);
-    const before = new Date('2026-06-23T20:36:59.999Z');
+    const before = new Date('2026-06-23T20:34:59.999Z');
     jest.setSystemTime(before);
     await service.sendDueReminders(before);
     expect(notifications.notifyJournalReminder).not.toHaveBeenCalled();
@@ -74,7 +74,7 @@ describe('JournalReminderService', () => {
       take: JOURNAL_REMINDER_BATCH_SIZE,
       include: { user: { select: { timezone: true, language: true } } },
     });
-    const due = new Date('2026-06-23T20:37:00.000Z');
+    const due = new Date('2026-06-23T20:35:00.000Z');
     jest.setSystemTime(due);
     await service.sendDueReminders(due);
     expect(notifications.notifyJournalReminder).toHaveBeenCalledTimes(1);
@@ -82,20 +82,20 @@ describe('JournalReminderService', () => {
 
   it('reschedules a delivered date to precisely the next local minute', async () => {
     const { service, prisma, pref } = setup(true);
-    const selected = { ...pref, reminderMinute: 37 };
+    const selected = { ...pref, reminderMinute: 35 };
     const recorded = { ...selected, lastReminderLocalDate: '2026-06-23' };
-    const due = new Date('2026-06-23T20:37:00.000Z');
+    const due = new Date('2026-06-23T20:35:00.000Z');
     jest.setSystemTime(due);
     prisma.notificationPreference.findMany.mockResolvedValue([selected]);
     prisma.notificationPreference.findFirst.mockResolvedValue(recorded);
     await service.sendDueReminders(due);
     expect(prisma.notificationPreference.updateMany).toHaveBeenLastCalledWith({
       where: expect.objectContaining({
-        reminderMinute: 37,
+        reminderMinute: 35,
         lastReminderLocalDate: '2026-06-23',
         reminderNextCheckAt: new Date(0),
       }),
-      data: { reminderNextCheckAt: new Date('2026-06-24T20:37:00.000Z') },
+      data: { reminderNextCheckAt: new Date('2026-06-24T20:35:00.000Z') },
     });
   });
 
@@ -103,7 +103,7 @@ describe('JournalReminderService', () => {
     const { service, prisma, pref } = setup(true);
     prisma.notificationPreference.findFirst.mockResolvedValue({
       ...pref,
-      reminderMinute: 37,
+      reminderMinute: 35,
     });
     await service.sendDueReminders(now);
     expect(prisma.notificationPreference.updateMany.mock.calls).not.toEqual(
@@ -1533,12 +1533,12 @@ describe('scheduled reminder occurrence', () => {
 
 describe('minute-aware journal schedule', () => {
   it.each([
-    ['2026-06-23', 20, 37, 'UTC', '2026-06-23T20:37:00.000Z'],
-    ['2026-06-23', 20, 37, 'Asia/Kolkata', '2026-06-23T15:07:00.000Z'],
-    ['2026-06-23', 20, 37, 'Asia/Kathmandu', '2026-06-23T14:52:00.000Z'],
-    ['2026-03-08', 2, 37, 'America/Toronto', '2026-03-08T07:37:00.000Z'],
-    ['2026-11-01', 1, 37, 'America/Toronto', '2026-11-01T05:37:00.000Z'],
-    ['2026-06-23', 20, 37, 'invalid-zone', '2026-06-23T20:37:00.000Z'],
+    ['2026-06-23', 20, 35, 'UTC', '2026-06-23T20:35:00.000Z'],
+    ['2026-06-23', 20, 35, 'Asia/Kolkata', '2026-06-23T15:05:00.000Z'],
+    ['2026-06-23', 20, 35, 'Asia/Kathmandu', '2026-06-23T14:50:00.000Z'],
+    ['2026-03-08', 2, 35, 'America/Toronto', '2026-03-08T07:35:00.000Z'],
+    ['2026-11-01', 1, 35, 'America/Toronto', '2026-11-01T05:35:00.000Z'],
+    ['2026-06-23', 20, 35, 'invalid-zone', '2026-06-23T20:35:00.000Z'],
   ])('resolves %s %i:%i in %s', (date, hour, minute, timezone, expected) => {
     expect(
       scheduledReminderOccurrence(date, hour, timezone, minute).toISOString(),
@@ -1548,17 +1548,17 @@ describe('minute-aware journal schedule', () => {
   it('does not consider a spring-forward minute due before its shifted occurrence', () => {
     expect(
       latestReminderDueDate(
-        new Date('2026-03-08T07:36:00Z'),
+        new Date('2026-03-08T07:34:00Z'),
         2,
-        37,
+        35,
         'America/Toronto',
       ),
     ).toBe('2026-03-07');
     expect(
       latestReminderDueDate(
-        new Date('2026-03-08T07:37:00Z'),
+        new Date('2026-03-08T07:35:00Z'),
         2,
-        37,
+        35,
         'America/Toronto',
       ),
     ).toBe('2026-03-08');
@@ -1569,26 +1569,26 @@ describe('minute-aware journal schedule', () => {
       latestReminderDueDate(
         new Date('2026-11-01T06:20:00Z'),
         1,
-        37,
+        35,
         'America/Toronto',
       ),
     ).toBe('2026-11-01');
   });
 
   it('retries missed work with backoff, and sleeps until the minute after opt-in', () => {
-    const now = new Date('2026-06-23T20:36:00Z');
+    const now = new Date('2026-06-23T20:34:00Z');
     const pref = {
       reminderHour: 20,
-      reminderMinute: 37,
+      reminderMinute: 35,
       lastReminderLocalDate: null,
       journalRemindersEnabledAt: new Date('2026-06-23T12:00:00Z'),
       reminderClaimLocalDate: null,
       reminderClaimedAt: null,
     };
     expect(nextReminderCheckAt(pref, now, 'UTC').toISOString()).toBe(
-      '2026-06-23T20:37:00.000Z',
+      '2026-06-23T20:35:00.000Z',
     );
-    const due = new Date('2026-06-23T20:37:00Z');
+    const due = new Date('2026-06-23T20:35:00Z');
     expect(nextReminderCheckAt(pref, due, 'UTC').getTime()).toBe(
       due.getTime() + JOURNAL_REMINDER_RETRY_DELAY_MS,
     );

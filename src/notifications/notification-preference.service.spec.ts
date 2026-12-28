@@ -424,7 +424,7 @@ describe('NotificationPreferenceService.update', () => {
   });
 
   it('keeps minutes when an older client saves the existing hour', async () => {
-    const { service, prisma } = setup(basePref({ reminderMinute: 37 }));
+    const { service, prisma } = setup(basePref({ reminderMinute: 35 }));
     await service.update('u1', { reminderHour: 20, coachingReady: false });
     expect(prisma.notificationPreference.updateMany).toHaveBeenCalledWith({
       where: {
@@ -432,17 +432,17 @@ describe('NotificationPreferenceService.update', () => {
         pushEnabled: true,
         journalReminders: true,
         reminderHour: 20,
-        reminderMinute: 37,
+        reminderMinute: 35,
       },
       data: { reminderHour: 20, coachingReady: false },
     });
   });
 
   it('resets minutes only if an older client actually changes the hour', async () => {
-    const { service, prisma } = setup(basePref({ reminderMinute: 37 }));
+    const { service, prisma } = setup(basePref({ reminderMinute: 35 }));
     await service.update('u1', { reminderHour: 21 });
     expect(prisma.notificationPreference.updateMany).toHaveBeenCalledWith({
-      where: expect.objectContaining({ reminderHour: 20, reminderMinute: 37 }),
+      where: expect.objectContaining({ reminderHour: 20, reminderMinute: 35 }),
       data: expect.objectContaining({
         reminderHour: 21,
         reminderMinute: 0,
@@ -460,14 +460,14 @@ describe('NotificationPreferenceService.update', () => {
         reminderClaimedAt: claimedAt,
       }),
     );
-    await service.update('u1', { reminderMinute: 37 });
+    await service.update('u1', { reminderMinute: 35 });
     expect(prisma.notificationPreference.updateMany).toHaveBeenCalledWith({
       where: expect.objectContaining({
         reminderMinute: 0,
         reminderClaimedAt: claimedAt,
       }),
       data: {
-        reminderMinute: 37,
+        reminderMinute: 35,
         reminderNextCheckAt: new Date('2026-06-23T20:05:00.000Z'),
       },
     });

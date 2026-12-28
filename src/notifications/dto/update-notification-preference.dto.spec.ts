@@ -2,13 +2,16 @@ import { validate } from 'class-validator';
 import { UpdateNotificationPreferenceDto } from './update-notification-preference.dto';
 
 describe('reminderMinute validation', () => {
-  it.each([0, 37, 59])('accepts minute %i', async (reminderMinute) => {
-    const dto = Object.assign(new UpdateNotificationPreferenceDto(), {
-      reminderMinute,
-    });
-    expect(await validate(dto)).toEqual([]);
-  });
-  it.each([-1, 60, 0.5, '37', null])(
+  it.each([0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55])(
+    'accepts minute %i',
+    async (reminderMinute) => {
+      const dto = Object.assign(new UpdateNotificationPreferenceDto(), {
+        reminderMinute,
+      });
+      expect(await validate(dto)).toEqual([]);
+    },
+  );
+  it.each([-1, 1, 4, 37, 56, 59, 60, 0.5, '35', null])(
     'rejects minute %s',
     async (reminderMinute) => {
       const dto = Object.assign(new UpdateNotificationPreferenceDto(), {

@@ -341,6 +341,7 @@ model notificationPreference {
   // The user-controlled local time (00:00–23:59) for the daily journaling nudge.
   // Existing preferences retain their hour:00; category toggle disables it.
   reminderHour          Int      @default(20)
+  // Five-minute increments, 00 through 55.
   reminderMinute        Int      @default(0)
   // Indexed UTC due pointer (not the user's wall-clock setting). A schedule
   // change marks this due immediately for recomputation by the background worker.

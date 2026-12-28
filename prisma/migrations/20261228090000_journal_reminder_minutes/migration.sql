@@ -5,7 +5,7 @@ ALTER TABLE "notificationPreference"
   ADD COLUMN "reminderMinute" INTEGER NOT NULL DEFAULT 0,
   ADD COLUMN "reminderNextCheckAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
   ADD CONSTRAINT "notificationPreference_reminderMinute_range"
-    CHECK ("reminderMinute" BETWEEN 0 AND 59);
+    CHECK ("reminderMinute" BETWEEN 0 AND 55 AND MOD("reminderMinute", 5) = 0);
 
 CREATE INDEX "notificationPreference_journal_reminder_due_idx"
   ON "notificationPreference" ("journalReminders", "reminderNextCheckAt", "userId");
