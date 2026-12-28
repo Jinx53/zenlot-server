@@ -6,6 +6,7 @@ export interface ResubscribeConfig {
   recipient: string;
   adminIds: string[];
   testUserIds: string[];
+  testSink?: true;
 }
 
 const ids = (value?: string) =>
@@ -23,6 +24,7 @@ export function resubscribeConfig(
   )
     return null;
   const environment = config.get<string>('LOOPS_MARKETING_ENVIRONMENT') ?? '';
+  const testMode = config.get<string>('LOOPS_MARKETING_TEST_MODE') === 'true';
   const adminIds = ids(config.get<string>('LOOPS_MARKETING_REQUEST_ADMIN_IDS'));
   const testUserIds = ids(config.get<string>('LOOPS_MARKETING_TEST_USER_IDS'));
   const primary = (
@@ -39,6 +41,8 @@ export function resubscribeConfig(
   if (
     !['local', 'staging', 'production'].includes(environment) ||
     environment !== config.get<string>('SENTRY_ENVIRONMENT') ||
+    (testMode &&
+      (environment !== 'staging' || recipient !== 'support@marketing.test')) ||
     !adminIds.length ||
     !adminIds.every((id) => isUUID(id)) ||
     (environment === 'staging' &&
@@ -51,10 +55,17 @@ export function resubscribeConfig(
       : // Non-production must use a designated local SMTP sink, never SES or the
         // production support inbox. Local mock tests use the same config boundary.
         !/^[a-z0-9._+-]+@[a-z0-9.-]+\.(?:test|invalid)$/.test(recipient) ||
-        !['mailpit', 'mailhog', 'localhost', '127.0.0.1'].includes(smtpHost))
+        (!testMode &&
+          !['mailpit', 'mailhog', 'localhost', '127.0.0.1'].includes(smtpHost)))
   )
     return null;
-  return { environment, recipient, adminIds, testUserIds };
+  return {
+    environment,
+    recipient,
+    adminIds,
+    testUserIds,
+    ...(testMode ? { testSink: true as const } : {}),
+  };
 }
 
 export function requestUserAllowed(

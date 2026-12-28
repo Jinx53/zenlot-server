@@ -69,3 +69,34 @@ describe('marketing review support configuration', () => {
     ).toBeNull();
   });
 });
+
+it('dedicated staging SMTP sink leaves ordinary SMTP configuration unchanged and rejects production', () => {
+  const test = {
+    ...staging,
+    LOOPS_MARKETING_TEST_MODE: 'true',
+    LOOPS_MARKETING_REQUEST_SUPPORT_EMAIL: 'support@marketing.test',
+    SMTP_HOST: 'email-smtp.us-east-1.amazonaws.com',
+  };
+  expect(resubscribeConfig(new ConfigService(test))).toMatchObject({
+    testSink: true,
+    recipient: 'support@marketing.test',
+  });
+  expect(
+    resubscribeConfig(
+      new ConfigService({
+        ...test,
+        LOOPS_MARKETING_REQUEST_SUPPORT_EMAIL: 'support@zenlot.net',
+      }),
+    ),
+  ).toBeNull();
+  expect(
+    resubscribeConfig(
+      new ConfigService({
+        ...test,
+        LOOPS_MARKETING_ENVIRONMENT: 'production',
+        SENTRY_ENVIRONMENT: 'production',
+        SUPPORT_EMAIL: 'support@zenlot.net',
+      }),
+    ),
+  ).toBeNull();
+});

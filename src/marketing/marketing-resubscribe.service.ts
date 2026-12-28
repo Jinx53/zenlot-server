@@ -235,6 +235,7 @@ export class MarketingResubscribeService {
     const config = await this.assertAdmin(actor, dto.environment);
     const filter = {
       environment: config.environment,
+      ...(config.testSink ? { userId: { in: config.testUserIds } } : {}),
       status: dto.status ?? 'pending',
     };
     if (
@@ -280,7 +281,11 @@ export class MarketingResubscribeService {
           'Marketing review admin access is not enabled.',
         );
       const row = await tx.marketingResubscribeRequest.findFirst({
-        where: { id, environment: config.environment },
+        where: {
+          id,
+          environment: config.environment,
+          ...(config.testSink ? { userId: { in: config.testUserIds } } : {}),
+        },
       });
       if (!row)
         throw new NotFoundException('Marketing review request not found.');
@@ -335,6 +340,7 @@ export class MarketingResubscribeService {
     await this.db.marketingResubscribeRequest.updateMany({
       where: {
         environment: config.environment,
+        ...(config.testSink ? { userId: { in: config.testUserIds } } : {}),
         notificationState: 'sending',
         notificationAttemptedAt: {
           lt: new Date(Date.now() - STALE_ATTEMPT_MS),
@@ -348,6 +354,7 @@ export class MarketingResubscribeService {
     const items = await this.db.marketingResubscribeRequest.findMany({
       where: {
         environment: config.environment,
+        ...(config.testSink ? { userId: { in: config.testUserIds } } : {}),
         status: 'pending',
         notificationState: 'pending',
       },
@@ -451,6 +458,7 @@ export class MarketingResubscribeService {
           userId,
           topic,
           config.environment,
+          config.testSink === true,
         ),
         new Promise<boolean>((resolve) => {
           timer = setTimeout(() => resolve(false), SUPPORT_TIMEOUT_MS);

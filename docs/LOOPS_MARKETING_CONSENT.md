@@ -327,3 +327,30 @@ attempt per unique request, consent unaffected by every review state,
 recipient routing to the approved internal mailbox only, synthetic sink
 delivery and no marketing/customer sends. Verify production sender/SES
 configuration and admin access before separately enabling this feature.
+
+### Temporary staging-only isolated provider verification
+
+`LOOPS_MARKETING_TEST_MODE=true` is valid only for an explicitly named
+staging deployment, exact synthetic marker `LOOPS_API_KEY=synthetic-test-only`,
+list IDs `staging-test-product` / `staging-test-tips`, and allowlisted
+synthetic account UUIDs. The provider URL is fixed to the internal Docker
+alias `zenlot-loops-mock:8787`, with no live fallback. The synthetic marker
+and list IDs are rejected on the real provider path. The independent support
+SMTP sink uses fixed Docker alias `zenlot-loops-mail-mock:1025` and exact
+email `support@marketing.test`; this never changes ordinary staging SMTP
+or contacts the production mailbox. Webhook, worker and support-admin
+queries are scoped to the same synthetic allowlist. Production rejects
+test mode. Default false; remove all temporary configuration and test
+fixtures on completion.
+
+`scripts/qa/loops-marketing-mock.cjs` provides an isolated in-memory
+contact/SMTP sink fixture for one or two explicitly approved synthetic
+accounts, with no external calls and no published host ports. It accepts
+only fake list IDs, fake API key, and synthetic `@example.invalid`
+addresses. The SMTP fixture rejects all but the synthetic sender and
+recipient and records only request ID/recipient metadata. Use a protected
+staging backup, record exact prior config/image, bind the mock to a
+temporary container on the existing internal network, then restore the
+previous staged image/config and remove fixtures. Passing this test
+validates Zenlot's staging integration only; it does not prove real Loops
+provider semantics, private-list rejoin, or deliverability.

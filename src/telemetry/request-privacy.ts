@@ -148,7 +148,7 @@ export function isPrivateMarketingProviderUrl(url: string): boolean {
   try {
     const parsed = new URL(url);
     return (
-      parsed.hostname === 'app.loops.so' &&
+      ['app.loops.so', 'zenlot-loops-mock'].includes(parsed.hostname) &&
       parsed.pathname.startsWith('/api/v1/contacts/')
     );
   } catch {

@@ -219,6 +219,7 @@ export class MarketingConsentService {
     const now = new Date();
     const due = await this.db.marketingConsent.findMany({
       where: {
+        ...(config.testMode ? { userId: { in: config.testUserIds } } : {}),
         nextSyncAt: { lte: now },
         OR: [{ leaseUntil: null }, { leaseUntil: { lte: now } }],
       },

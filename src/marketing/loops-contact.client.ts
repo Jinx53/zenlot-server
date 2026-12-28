@@ -43,7 +43,16 @@ export class LoopsContactClient {
   ): Promise<unknown> {
     let response: Response;
     try {
-      response = await fetch(`https://app.loops.so/api/v1/contacts/${path}`, {
+      if (
+        config.testMode &&
+        (config.environment !== 'staging' ||
+          config.apiKey !== 'synthetic-test-only')
+      )
+        throw new LoopsContactError(0);
+      const origin = config.testMode
+        ? 'http://zenlot-loops-mock:8787'
+        : 'https://app.loops.so';
+      response = await fetch(`${origin}/api/v1/contacts/${path}`, {
         method,
         headers: {
           Authorization: `Bearer ${config.apiKey}`,

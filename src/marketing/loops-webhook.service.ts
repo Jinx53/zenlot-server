@@ -69,7 +69,11 @@ function revocation(
   if (typeof contact.userId !== 'string' || !contact.userId.startsWith(prefix))
     return null;
   const userId = contact.userId.slice(prefix.length);
-  if (!isUUID(userId)) return null;
+  if (
+    !isUUID(userId) ||
+    (config.testUserIds && !config.testUserIds.includes(userId))
+  )
+    return null;
   const list = object(event.mailingList);
   if (event.eventName === LIST_REVOKE && typeof list?.id !== 'string')
     throw new BadRequestException('Invalid webhook event');
