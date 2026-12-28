@@ -174,4 +174,44 @@ integration('settlement evidence with disposable PostgreSQL (SCRUM-94)', () => {
     });
     expect((await balance(userId)).profile).toBe(10000);
   });
+
+  it('replays the balance outcome when a delete is retried', async () => {
+    const { userId, tradeId } = await setup();
+    await service.closeTrade(userId, tradeId, 1.105);
+    await db.riskProfile.update({
+      where: { userId },
+      data: { accountBalance: 12000, balanceEpoch: { increment: 1 } },
+    });
+    const first = await service.deleteTrade(
+      userId,
+      tradeId,
+      'delete_everything',
+    );
+    expect(first).toMatchObject({
+      balanceReversed: false,
+      balanceReviewRequired: true,
+      balanceReviewReason: 'balance_rebased',
+    });
+    // The response was lost and the client retries: same answer, no reversal.
+    await expect(
+      service.deleteTrade(userId, tradeId, 'delete_everything'),
+    ).resolves.toEqual(first);
+    expect((await balance(userId)).profile).toBe(12000);
+
+    const second = await setup();
+    await service.closeTrade(second.userId, second.tradeId, 1.105);
+    const reversed = await service.deleteTrade(
+      second.userId,
+      second.tradeId,
+      'delete_everything',
+    );
+    expect(reversed).toMatchObject({ balanceReversed: true });
+    await expect(
+      service.deleteTrade(second.userId, second.tradeId, 'delete_everything'),
+    ).resolves.toEqual(reversed);
+    expect(await balance(second.userId)).toEqual({
+      profile: 10000,
+      drawdown: 10000,
+    });
+  });
 });

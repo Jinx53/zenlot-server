@@ -239,9 +239,12 @@ model tradeDeletionReceipt {
   tradeId       String @id
   userId        String
   user          user   @relation(fields: [userId], references: [id], onDelete: Cascade)
-  disposition   String
-  keptJournalId String?
-  createdAt     DateTime @default(now())
+  disposition         String
+  keptJournalId       String?
+  /// Balance outcome of the original delete, replayed on retries (SCRUM-94).
+  balanceReversed     Boolean  @default(false)
+  balanceReviewReason String?
+  createdAt           DateTime @default(now())
 
   @@index([userId])
 }

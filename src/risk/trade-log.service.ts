@@ -788,11 +788,17 @@ export class TradeLogService {
           : null;
         if (!receipt) throw new NotFoundException('Trade not found');
         // A retried delete: the balance step already ran (or didn't) the
-        // first time and is never repeated.
+        // first time and is never repeated; its outcome is replayed.
         return {
           deleted: true as const,
-          balanceReversed: false,
-          balanceReviewRequired: false,
+          balanceReversed: receipt.balanceReversed,
+          balanceReviewRequired: receipt.balanceReviewReason !== null,
+          ...(receipt.balanceReviewReason
+            ? {
+                balanceReviewReason:
+                  receipt.balanceReviewReason as ReversalReviewReason,
+              }
+            : {}),
           ...(receipt.keptJournalId
             ? { keptJournalId: receipt.keptJournalId }
             : {}),
@@ -805,11 +811,6 @@ export class TradeLogService {
         expectedHasJournal,
       );
       const deleted = await tx.trade.delete({ where: { id: tradeId, userId } });
-      if (disposition) {
-        await tx.tradeDeletionReceipt.create({
-          data: { tradeId, userId, disposition, keptJournalId },
-        });
-      }
       // Decide from the committed row, not the pre-lock snapshot: a close can
       // win the user-row lock while this deletion is waiting for it.
       const profile = await tx.riskProfile.findUnique({ where: { userId } });
@@ -818,6 +819,19 @@ export class TradeLogService {
         balanceEpoch: profile ? (profile.balanceEpoch ?? 0) : null,
       });
       const kept = keptJournalId ? { keptJournalId } : {};
+      if (disposition) {
+        await tx.tradeDeletionReceipt.create({
+          data: {
+            tradeId,
+            userId,
+            disposition,
+            keptJournalId,
+            balanceReversed: decision.kind === 'reverse',
+            balanceReviewReason:
+              decision.kind === 'review' ? decision.reason : null,
+          },
+        });
+      }
 
       if (decision.kind === 'reverse') {
         // Inverse of settleRealizedPnL: undo the balance increment and
