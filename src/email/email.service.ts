@@ -1,5 +1,6 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import * as Sentry from '@sentry/nestjs';
+import * as nodemailer from 'nodemailer';
 import { ConfigService } from '@nestjs/config';
 import { isAccountRecoveryAvailable } from '../auth/account-recovery-config';
 import {
@@ -203,6 +204,76 @@ export class EmailService {
       Sentry.captureException(error, {
         extra: { senderEmail, subject, context: 'sendFeedbackEmail' },
       });
+      return false;
+    }
+  }
+
+  /** Internal review alert, not marketing and never sent to the requester. */
+  async sendMarketingResubscribeRequest(
+    recipient: string,
+    requestId: string,
+    accountId: string,
+    topic: 'productUpdates' | 'tradingTips',
+    environment: string,
+    testSink = false,
+  ): Promise<boolean> {
+    const label =
+      topic === 'productUpdates' ? 'Product Updates' : 'Trading Tips';
+    try {
+      const message = {
+        from: this.getFromEmail(),
+        to: recipient,
+        subject: `[Zenlot ${environment}] Marketing re-subscribe request ${requestId}`,
+        html: `<div style="font-family:Arial,sans-serif;background:#f7f9fc;padding:20px;border-radius:8px">
+          <h2>Marketing preference review requested</h2>
+          <p>A verified Zenlot account requested review. This is not consent to send marketing.</p>
+          <p><strong>Request:</strong> ${escapeHtml(requestId)}</p>
+          <p><strong>Account:</strong> ${escapeHtml(accountId)}</p>
+          <p><strong>Topic:</strong> ${escapeHtml(label)}</p>
+          <p>Review the pending request in the authorized Zenlot admin queue. Do not change provider subscription state or send promotional email solely because of this request.</p>
+        </div>`,
+        noFallback: true,
+      };
+      if (testSink) {
+        if (
+          environment !== 'staging' ||
+          this.configService.get<string>('SENTRY_ENVIRONMENT') !== 'staging' ||
+          this.configService.get<string>('LOOPS_MARKETING_TEST_MODE') !==
+            'true' ||
+          recipient !== 'support@marketing.test'
+        )
+          return false;
+        // Independent, fixed internal Docker DNS test sink. Do not mutate or
+        // reuse the normal configured SES transport for staging QA.
+        const smtp = nodemailer.createTransport({
+          host: 'zenlot-loops-mail-mock',
+          port: 1025,
+          secure: false,
+          ignoreTLS: true,
+          connectionTimeout: 5000,
+          greetingTimeout: 5000,
+          socketTimeout: 10000,
+        });
+        try {
+          await smtp.sendMail({
+            from: 'zenlot-test@marketing.test',
+            to: message.to,
+            subject: message.subject,
+            html: message.html,
+          });
+        } finally {
+          smtp.close();
+        }
+      } else {
+        await this.transport.send(message);
+      }
+      return true;
+    } catch {
+      // SMTP/provider errors can include identifiers and delivery may be
+      // ambiguous. The durable caller records unknown and never retries.
+      this.logger.warn(
+        'Marketing support notification delivery requires review',
+      );
       return false;
     }
   }

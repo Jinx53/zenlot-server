@@ -44,6 +44,8 @@ async function bootstrap() {
       trustProxy: true, // Trust the proxy headers
       bodyLimit: 10485760, // Set body limit to 10MB
     }),
+    // Preserve the exact signed bytes only when the dedicated webhook is enabled.
+    { rawBody: process.env.LOOPS_MARKETING_WEBHOOK_ENABLED === 'true' },
   );
 
   const configService = app.get(ConfigService);

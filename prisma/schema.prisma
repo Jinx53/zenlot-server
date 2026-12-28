@@ -844,3 +844,57 @@ model adminBroadcastRecipient {
   @@index([broadcastId, status, leaseExpiresAt])
   @@index([userId])
 }
+
+// Deliberately independent of user FK: a minimal revocation tombstone survives
+// account deletion until the remote marketing record has been removed.
+model marketingConsent {
+  userId              String @id
+  emailFingerprint    String?
+  productUpdates      Boolean @default(false)
+  tradingTips         Boolean @default(false)
+  productUpdatesAt    DateTime?
+  tradingTipsAt       DateTime?
+  productUpdatesRevokedAt DateTime?
+  tradingTipsRevokedAt DateTime?
+  noticeVersion       String?
+  revision            Int @default(0)
+  createAttemptedAt    DateTime?
+  providerContactId   String?
+  needsDeletion       Boolean @default(false)
+  syncState           String @default("pending")
+  nextSyncAt          DateTime?
+  leaseToken          String?
+  leaseUntil          DateTime?
+  failureCount        Int @default(0)
+  updatedAt           DateTime @updatedAt
+
+  @@index([nextSyncAt])
+}
+
+// Minimal signed-event replay receipt; never store a raw webhook or address.
+model marketingWebhookReceipt {
+  eventIdDigest String @id
+  receivedAt DateTime @default(now())
+
+  @@index([receivedAt])
+}
+
+// Explicit review requests are NOT marketing consent. Deletion redacts identity.
+model marketingResubscribeRequest {
+  id                    String @id @default(uuid())
+  environment           String
+  userId                String?
+  emailFingerprint      String?
+  topic                 String
+  status                String @default("pending")
+  requestedAt           DateTime @default(now())
+  resolvedAt            DateTime?
+  resolvedBy            String?
+  notificationState     String @default("pending")
+  notificationAttemptedAt DateTime?
+  notificationCompletedAt DateTime?
+
+  @@index([environment, userId, topic, requestedAt], map: "marketingResubscribeRequest_env_user_topic_requested_idx")
+  @@index([environment, status, requestedAt], map: "marketingResubscribeRequest_env_status_requested_idx")
+  @@index([environment, notificationState, requestedAt], map: "marketingResubscribeRequest_env_notification_requested_idx")
+}

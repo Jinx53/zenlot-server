@@ -9,6 +9,8 @@ const {
   isAttachmentRequestUrl,
   isJournalTagWriteUrl,
   isPrivateAttachmentStorageUrl,
+  isPrivateMarketingProviderUrl,
+  isMarketingPreferenceUrl,
   redactSensitiveRequestData,
 } = require('./telemetry/request-privacy');
 const {
@@ -70,12 +72,18 @@ Sentry.init({
     // Preserve other HTTP tracing without recording provider credentials or private history filters.
     Sentry.httpIntegration({
       ignoreOutgoingRequests: (url: string) =>
-        hasProviderKeyInUrl(url) || isPrivateAttachmentStorageUrl(url),
+        hasProviderKeyInUrl(url) ||
+        isPrivateAttachmentStorageUrl(url) ||
+        isPrivateMarketingProviderUrl(url),
       ignoreIncomingRequests: isTradeDateRangeUrl,
       ignoreIncomingRequestBody: (url: string) =>
         isPrivateAuthRoute(url) ||
         isAttachmentRequestUrl(url) ||
-        isJournalTagWriteUrl(url),
+        isJournalTagWriteUrl(url) ||
+        isMarketingPreferenceUrl(url),
+    }),
+    Sentry.nativeNodeFetchIntegration({
+      ignoreOutgoingRequests: isPrivateMarketingProviderUrl,
     }),
     Sentry.consoleLoggingIntegration({ levels: ['log', 'warn', 'error'] }),
     nodeProfilingIntegration(),

@@ -5,6 +5,8 @@ export type EmailMessage = {
   html: string;
   replyTo?: string;
   attachments?: EmailAttachment[];
+  /** A durable caller recorded a single attempt; do not try another provider. */
+  noFallback?: boolean;
 };
 
 export type EmailAttachment = {
