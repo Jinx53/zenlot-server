@@ -735,11 +735,23 @@ export class ImportService {
       });
     await this.prisma.importItem.deleteMany({ where: { receiptId } });
     if (receipt.storageKey) {
-      await this.storage.delete(receipt.storageKey).catch(() => undefined);
-      await this.prisma.importReceipt.update({
-        where: { id: receiptId },
-        data: { storageKey: null, storageDeletedAt: new Date() },
-      });
+      // Forget the file only once it is gone; otherwise cleanup keeps the
+      // reference and tries again.
+      const deleted = await this.storage
+        .delete(receipt.storageKey)
+        .then(() => true)
+        .catch((error: unknown) => {
+          this.logger.warn(
+            `Could not delete a cancelled upload: ${String(error)}`,
+          );
+          return false;
+        });
+      if (deleted) {
+        await this.prisma.importReceipt.update({
+          where: { id: receiptId },
+          data: { storageKey: null, storageDeletedAt: new Date() },
+        });
+      }
     }
     return this.getSession(userId, receiptId);
   }

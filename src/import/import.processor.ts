@@ -131,8 +131,10 @@ export class ImportProcessor extends WorkerHost implements OnModuleInit {
         },
         data: { status: S.expired, version: { increment: 1 } },
       });
-      if (count)
-        await this.prisma.importItem.deleteMany({ where: { receiptId: r.id } });
+      // A worker may have claimed it meanwhile: only the expiry that won
+      // removes the items and the uploaded file.
+      if (!count) continue;
+      await this.prisma.importItem.deleteMany({ where: { receiptId: r.id } });
       await this.pipeline.deleteRawObject(r.id, r.storageKey);
     }
     // Raw objects still referenced by finished or failed receipts.

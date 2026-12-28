@@ -9,6 +9,7 @@ import { DrawdownService } from '../risk/drawdown.service';
 import { TradeLogService } from '../risk/trade-log.service';
 import { buildMt4Statement } from '../../test/fixtures/import/mt4-statement.fixture';
 import { ImportPipelineService } from './import-pipeline.service';
+import { ImportProcessor } from './import.processor';
 import type { ImportConfig } from './import.config';
 import { ImportService } from './import.service';
 import { LocalImportStorage } from './storage/import-storage';
@@ -502,6 +503,59 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
     });
     expect(session.status).toBe('CANCELLED');
     expect(jobs.length).toBe(before);
+  });
+
+  it('keeps the file reference when deleting a cancelled upload fails', async () => {
+    const userId = await newUser();
+    const session = await upload(
+      userId,
+      buildMt4Statement({ closedTrades: 2 }).html,
+    );
+    const storage = (imports as unknown as { storage: LocalImportStorage })
+      .storage;
+    const spy = jest
+      .spyOn(storage, 'delete')
+      .mockRejectedValueOnce(new Error('storage down'));
+    await imports.cancel(userId, session.receiptId);
+    spy.mockRestore();
+    const receipt = await db.importReceipt.findUniqueOrThrow({
+      where: { id: session.receiptId },
+    });
+    expect(receipt.status).toBe('CANCELLED');
+    expect(receipt.storageKey).not.toBeNull();
+    expect(receipt.storageDeletedAt).toBeNull();
+  });
+
+  it('leaves a claimed receipt and its file alone during cleanup', async () => {
+    const userId = await newUser();
+    const session = await upload(
+      userId,
+      buildMt4Statement({ closedTrades: 2 }).html,
+    );
+    const before = await db.importReceipt.update({
+      where: { id: session.receiptId },
+      data: { status: 'PARSING', expiresAt: new Date(Date.now() - 1000) },
+    });
+    const processor = new ImportProcessor(
+      db,
+      pipeline,
+      imports,
+      { add: jest.fn() } as never,
+      config,
+    );
+    const find = jest
+      .spyOn(db.importReceipt, 'findMany')
+      .mockResolvedValueOnce([
+        { id: before.id, storageKey: before.storageKey },
+      ] as never);
+    const deleteRaw = jest.spyOn(pipeline, 'deleteRawObject');
+    await processor.cleanup();
+    expect(deleteRaw).not.toHaveBeenCalledWith(before.id, before.storageKey);
+    find.mockRestore();
+    deleteRaw.mockRestore();
+    expect(
+      await db.importReceipt.findUniqueOrThrow({ where: { id: before.id } }),
+    ).toMatchObject({ status: 'PARSING', storageKey: before.storageKey });
   });
 
   it('resolves a skipped previously removed execution on commit', async () => {
