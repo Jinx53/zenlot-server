@@ -62,6 +62,18 @@ export class UpdateNotificationPreferenceDto {
 
   @ApiPropertyOptional({
     description:
+      'Minute of hour (0–59, local time) for the journaling reminder.',
+    minimum: 0,
+    maximum: 59,
+  })
+  @ValidateIf((_, value) => value !== undefined)
+  @IsInt()
+  @Min(0)
+  @Max(59)
+  reminderMinute?: number;
+
+  @ApiPropertyOptional({
+    description:
       'Quiet-hours start in local time, "HH:mm" 24h. Send null to clear.',
     nullable: true,
   })

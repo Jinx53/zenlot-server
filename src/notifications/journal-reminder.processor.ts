@@ -7,12 +7,9 @@ export const JOURNAL_REMINDER_QUEUE = 'journal-reminder';
 export const SEND_JOURNAL_REMINDERS_JOB = 'send-journal-reminders';
 
 /**
- * Triggers the daily journaling nudge hourly. The job only fires the trigger;
- * JournalReminderService decides per user whether their local reminder hour has
- * arrived and whether they have already been reminded today (via their IANA
- * timezone). Running hourly covers every whole-hour UTC offset; the per-user
- * `lastReminderLocalDate` guard keeps it to one reminder per local day. Mirrors
- * the drawdown-reset scheduling pattern.
+ * One recurring minute trigger; the service consults its indexed due pointer,
+ * not the whole opted-in population. Idempotent registration across instances
+ * and the existing per-local-date lease/event key protect duplicate delivery.
  */
 @Processor(JOURNAL_REMINDER_QUEUE)
 export class JournalReminderProcessor
@@ -29,18 +26,26 @@ export class JournalReminderProcessor
   }
 
   async onModuleInit(): Promise<void> {
+    // The previous hourly repeat definition has a different BullMQ identity.
+    // Remove only that exact definition, so hourly and minute jobs don't coexist
+    // after upgrading. Any already queued legacy job runs the same safe sweep.
+    await this.queue.removeRepeatable(
+      SEND_JOURNAL_REMINDERS_JOB,
+      { pattern: '0 * * * *', tz: 'UTC' },
+      SEND_JOURNAL_REMINDERS_JOB,
+    );
     await this.queue.add(
       SEND_JOURNAL_REMINDERS_JOB,
       {},
       {
         jobId: SEND_JOURNAL_REMINDERS_JOB,
-        repeat: { pattern: '0 * * * *', tz: 'UTC' },
+        repeat: { pattern: '* * * * *', tz: 'UTC' },
       },
     );
   }
 
   async process(): Promise<void> {
-    this.logger.log('Running journaling reminder sweep');
+    this.logger.debug('Running journaling reminder due sweep');
     await this.reminderService.sendDueReminders();
   }
 }

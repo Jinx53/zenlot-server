@@ -259,6 +259,7 @@ describe('UserService', () => {
       where: { userId: 'user-1' },
       select: {
         reminderHour: true,
+        reminderMinute: true,
         lastReminderLocalDate: true,
         reminderClaimLocalDate: true,
         reminderClaimedAt: true,
@@ -280,6 +281,7 @@ describe('UserService', () => {
     prisma.user.update.mockResolvedValue(updatedUser);
     prisma.notificationPreference.findUnique.mockResolvedValue({
       reminderHour: 20,
+      reminderMinute: 0,
       lastReminderLocalDate: '2026-06-22',
       reminderClaimLocalDate: '2026-06-23',
       reminderClaimedAt: null,
@@ -302,11 +304,13 @@ describe('UserService', () => {
       where: {
         userId: 'user-1',
         reminderHour: 20,
+        reminderMinute: 0,
         lastReminderLocalDate: '2026-06-22',
         reminderClaimLocalDate: '2026-06-23',
         reminderClaimedAt: null,
       },
       data: {
+        reminderNextCheckAt: new Date('2026-06-23T20:05:00.000Z'),
         reminderClaimLocalDate: null,
         reminderClaimedAt: null,
       },
@@ -370,6 +374,7 @@ describe('UserService', () => {
     const claimedAt = new Date('2026-06-23T23:00:00.000Z');
     prisma.notificationPreference.findUnique.mockResolvedValue({
       reminderHour: 8,
+      reminderMinute: 0,
       lastReminderLocalDate: '2026-06-23',
       reminderClaimLocalDate: '2026-06-24',
       reminderClaimedAt: claimedAt,
@@ -383,11 +388,13 @@ describe('UserService', () => {
       where: {
         userId: 'user-1',
         reminderHour: 8,
+        reminderMinute: 0,
         lastReminderLocalDate: '2026-06-23',
         reminderClaimLocalDate: '2026-06-24',
         reminderClaimedAt: claimedAt,
       },
       data: {
+        reminderNextCheckAt: new Date('2026-06-23T23:05:00.000Z'),
         reminderClaimLocalDate: '2026-06-23',
         reminderClaimedAt: claimedAt,
       },
@@ -410,12 +417,14 @@ describe('UserService', () => {
     prisma.notificationPreference.findUnique
       .mockResolvedValueOnce({
         reminderHour: 8,
+        reminderMinute: 0,
         lastReminderLocalDate: '2026-06-23',
         reminderClaimLocalDate: '2026-06-24',
         reminderClaimedAt: claimedAt,
       })
       .mockResolvedValueOnce({
         reminderHour: 8,
+        reminderMinute: 0,
         lastReminderLocalDate: '2026-06-24',
         reminderClaimLocalDate: null,
         reminderClaimedAt: null,
@@ -434,11 +443,13 @@ describe('UserService', () => {
       where: {
         userId: 'user-1',
         reminderHour: 8,
+        reminderMinute: 0,
         lastReminderLocalDate: '2026-06-24',
         reminderClaimLocalDate: null,
         reminderClaimedAt: null,
       },
       data: {
+        reminderNextCheckAt: new Date('2026-06-23T23:05:00.000Z'),
         lastReminderLocalDate: '2026-06-23',
         reminderClaimLocalDate: null,
         reminderClaimedAt: null,
@@ -490,6 +501,7 @@ describe('UserService', () => {
     });
     prisma.notificationPreference.findUnique.mockResolvedValue({
       reminderHour: 20,
+      reminderMinute: 0,
       lastReminderLocalDate: '2026-06-22',
       reminderClaimLocalDate: '2026-06-23',
       reminderClaimedAt: null,
