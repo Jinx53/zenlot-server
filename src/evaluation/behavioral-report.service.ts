@@ -15,8 +15,10 @@ import {
   BehavioralReportStats,
   buildBehavioralReport,
   computeStats,
+  filterToWindow,
   DEFAULT_PERIOD_DAYS,
   EvaluatedTrade,
+  Language,
   ExecutionGrade,
   MIN_EVALUATED_TRADES,
   Outcome,
@@ -24,12 +26,14 @@ import {
   PreTradeChecklist,
   PlanViolation,
   PreTradeEvaluationResult,
+  resolveLanguage,
   SetupDimension,
   SetupQualityScore,
   StopAdjustment,
   TradeVerdict,
   TradingPlanSessionRules,
 } from './engine';
+import { isStructuredTag } from '../tags/tag-values';
 import { EvaluationCoachingEnqueueService } from './coaching/coaching-enqueue.service';
 
 /**
@@ -71,8 +75,15 @@ export class BehavioralReportService {
     language: string = 'en',
     now: Date = new Date(),
   ): Promise<BehavioralReportContract | InsufficientData> {
+    // Patterns' metrics and the AI summary are stored already localized, so a
+    // report is reused only in the language it was written in. Looking up the
+    // latest report in the requested language (rather than the latest overall)
+    // means switching English → Hindi → English reuses each language's report
+    // instead of calling the AI again. Reports from before the language column
+    // (language null) never match, so they are regenerated once.
+    const reportLanguage = resolveLanguage(language);
     const latest = await this.prisma.behavioralReport.findFirst({
-      where: { userId, periodDays },
+      where: { userId, periodDays, language: reportLanguage },
       orderBy: { generatedAt: 'desc' },
     });
 
@@ -118,7 +129,11 @@ export class BehavioralReportService {
       };
     }
 
-    const row = await this.persist(report);
+    const row = await this.persist(
+      report,
+      resolveLanguage(language),
+      filterToWindow(trades, periodDays, now).map((trade) => trade.tradeId),
+    );
 
     this.enqueueSummaryIfNeeded(row, language, report);
 
@@ -335,11 +350,17 @@ export class BehavioralReportService {
 
   // ─── Persistence + contract mapping ────────────────────────────────────────
 
-  private async persist(report: BehavioralReport): Promise<behavioralReport> {
+  private async persist(
+    report: BehavioralReport,
+    language: Language,
+    analyzedTradeIds: string[],
+  ): Promise<behavioralReport> {
     return this.prisma.behavioralReport.create({
       data: {
+        language,
         userId: report.userId,
         tradesAnalyzed: report.tradesAnalyzed,
+        analyzedTradeIds,
         periodDays: report.periodDays,
         patterns: report.patterns as unknown as object[],
         stats: report.stats as unknown as object,
@@ -362,8 +383,10 @@ export class BehavioralReportService {
   ): void {
     if (row.aiSummary || report.patterns.length === 0) return;
 
+    // The summary must match the language the row's metrics were written in,
+    // so the row's own language wins over the caller's.
     void this.coachingEnqueue
-      .enqueueBehavioralSummary(row.id, report, language)
+      .enqueueBehavioralSummary(row.id, report, row.language ?? language)
       .catch(() => undefined);
   }
 
@@ -380,8 +403,37 @@ export class BehavioralReportService {
     };
   }
 
-  private toContract(row: behavioralReport): BehavioralReportContract {
+  private async toContract(
+    row: behavioralReport,
+  ): Promise<BehavioralReportContract> {
+    // Older stored reports have no exact membership. Do not infer it from the
+    // current window: those reports keep their original output and begin showing
+    // tag context only after normal regeneration.
+    const ids = row.analyzedTradeIds ?? [];
+    const tagged = ids.length
+      ? await this.prisma.trade.findMany({
+          where: { userId: row.userId, id: { in: ids } },
+          select: { id: true, tags: true, symbol: true, closedAt: true },
+        })
+      : [];
+    const byId = new Map(tagged.map((trade) => [trade.id, trade]));
+    const tagContext = ids.flatMap((tradeId) => {
+      const trade = byId.get(tradeId);
+      if (!trade) return [];
+      const tags = [...new Set(trade.tags.filter(isStructuredTag))];
+      return tags.length
+        ? [
+            {
+              tradeId,
+              tags,
+              symbol: trade.symbol,
+              closedAt: trade.closedAt?.toISOString() ?? null,
+            },
+          ]
+        : [];
+    });
     return {
+      tagContext,
       id: row.id,
       userId: row.userId,
       generatedAt: row.generatedAt.toISOString(),
@@ -406,6 +458,12 @@ export interface BehavioralReportContract {
   stats: BehavioralReportStats;
   topPriority: BehavioralPatternType | null;
   summary: string | null;
+  tagContext?: {
+    tradeId: string;
+    tags: string[];
+    symbol?: string;
+    closedAt?: string | null;
+  }[];
 }
 
 /** Returned when the user has fewer than 10 evaluated trades (spec 11 → 204). */

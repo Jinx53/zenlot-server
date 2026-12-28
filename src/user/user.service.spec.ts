@@ -23,6 +23,116 @@ describe('UserService', () => {
   let socketSessions: any;
   let userGateway: any;
 
+  it('patches only changed trade preferences, preserving legacy and unknown rules', async () => {
+    const rules = {
+      other: { untouched: 1 },
+      forex: {
+        lot_size: 0.02,
+        stop_loss: [{ pips: 1 }, { pips: 1 }],
+        take_profit: [{ pips: 2 }],
+        future: true,
+      },
+    };
+    prisma.user.findUnique.mockResolvedValue({
+      id: 'user-1',
+      profileRevision: 3,
+      rules,
+    });
+    const result = {
+      id: 'user-1',
+      profileRevision: 4,
+      rules: {
+        ...rules,
+        forex: { ...rules.forex, take_profit: [{ pips: 7.5 }] },
+      },
+      togglePipValue: false,
+      password: 'hash',
+      emailVerificationToken: 'secret',
+    };
+    prisma.user.update.mockResolvedValue(result);
+    const response = await service.updateTradePreferences('user-1', {
+      expectedProfileRevision: 3,
+      togglePipValue: false,
+      takeProfit: [7.5],
+    });
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(prisma.user.update).toHaveBeenCalledWith({
+      where: { id: 'user-1', profileRevision: 3, deletedAt: null },
+      data: {
+        updatedAt: expect.any(Date),
+        profileRevision: { increment: 1 },
+        rules: result.rules,
+        togglePipValue: false,
+      },
+    });
+    expect(response).not.toHaveProperty('password');
+    expect(response).not.toHaveProperty('emailVerificationToken');
+    expect(userGateway.emitUserUpdate).toHaveBeenCalledWith('user-1', result);
+    expect(analytics.trackUserUpdated).toHaveBeenCalledWith('user-1', [
+      'togglePipValue',
+      'rules.forex.take_profit',
+    ]);
+  });
+
+  it('allows display-only changes without validating or rewriting malformed legacy rules', async () => {
+    prisma.user.findUnique.mockResolvedValue({
+      id: 'user-1',
+      profileRevision: 3,
+      rules: 'legacy',
+    });
+    prisma.user.update.mockResolvedValue({ id: 'user-1', profileRevision: 4 });
+    await service.updateTradePreferences('user-1', {
+      expectedProfileRevision: 3,
+      togglePipValue: true,
+    });
+    expect(prisma.user.update.mock.calls[0][0].data).not.toHaveProperty(
+      'rules',
+    );
+  });
+
+  it('rejects stale revisions and malformed rules without writing or broadcasting', async () => {
+    prisma.user.findUnique.mockResolvedValue({
+      id: 'user-1',
+      profileRevision: 4,
+      rules: 'legacy',
+    });
+    await expect(
+      service.updateTradePreferences('user-1', {
+        expectedProfileRevision: 3,
+        stopLoss: [],
+      }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    await expect(
+      service.updateTradePreferences('user-1', {
+        expectedProfileRevision: 4,
+        stopLoss: [],
+      }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(prisma.user.update).not.toHaveBeenCalled();
+    expect(userGateway.emitUserUpdate).not.toHaveBeenCalled();
+  });
+
+  it('guards a write racing a newer profile write by conditional revision', async () => {
+    prisma.user.findUnique.mockResolvedValue({
+      id: 'user-1',
+      profileRevision: 3,
+      rules: { forex: {} },
+    });
+    prisma.user.update.mockRejectedValue(
+      new Prisma.PrismaClientKnownRequestError('CAS conflict', {
+        code: 'P2025',
+        clientVersion: 'test',
+      }),
+    );
+    await expect(
+      service.updateTradePreferences('user-1', {
+        expectedProfileRevision: 3,
+        stopLoss: [10],
+      }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(userGateway.emitUserUpdate).not.toHaveBeenCalled();
+  });
+
   afterEach(() => {
     jest.useRealTimers();
   });
@@ -185,6 +295,7 @@ describe('UserService', () => {
       data: {
         timezone: 'America/Toronto',
         updatedAt: expect.any(Date),
+        profileRevision: { increment: 1 },
       },
     });
     expect(prisma.notificationPreference.updateMany).toHaveBeenCalledWith({
@@ -241,6 +352,7 @@ describe('UserService', () => {
       data: {
         timezone: 'UTC',
         updatedAt: expect.any(Date),
+        profileRevision: { increment: 1 },
       },
     });
     expect(prisma.notificationPreference.updateMany).not.toHaveBeenCalled();
@@ -355,6 +467,7 @@ describe('UserService', () => {
       data: {
         timezone: 'UTC',
         updatedAt: expect.any(Date),
+        profileRevision: { increment: 1 },
       },
     });
     expect(prisma.user.update).toHaveBeenNthCalledWith(2, {
@@ -362,6 +475,7 @@ describe('UserService', () => {
       data: {
         timezone: 'UTC',
         updatedAt: expect.any(Date),
+        profileRevision: { increment: 1 },
       },
     });
     expect(prisma.notificationPreference.findUnique).toHaveBeenCalledTimes(1);
@@ -788,6 +902,84 @@ describe('UserService', () => {
     });
   });
 
+  const currencyUpdateDb = () =>
+    prisma as {
+      $queryRaw: jest.Mock<Promise<unknown[]>>;
+      $transaction: jest.Mock;
+      user: {
+        findUniqueOrThrow: jest.Mock;
+        update: jest.Mock<Promise<unknown>, [unknown]>;
+      };
+    };
+
+  it.each([undefined, 'America/Toronto'])(
+    'blocks changing the denomination of an established risk account (%s)',
+    async (timezone) => {
+      const db = currencyUpdateDb();
+      db.user.findUniqueOrThrow.mockResolvedValue({ timezone: 'UTC' });
+      db.$queryRaw
+        .mockResolvedValueOnce([{ accountCurrency: 'usd' }])
+        .mockResolvedValueOnce([{ hasHistory: true }]);
+
+      await expect(
+        service.update('user-1', {
+          accountCurrency: 'eur',
+          timezone,
+        } as UpdateUserDto),
+      ).rejects.toMatchObject({
+        response: { code: 'ACCOUNT_CURRENCY_LOCKED' },
+      });
+
+      expect(db.$transaction).toHaveBeenCalledTimes(1);
+      expect(db.user.update).not.toHaveBeenCalled();
+      expect((audit as { log: jest.Mock }).log).not.toHaveBeenCalled();
+      expect(
+        (userGateway as { emitUserUpdate: jest.Mock }).emitUserUpdate,
+      ).not.toHaveBeenCalled();
+    },
+  );
+
+  it('lets a user with no monetary history choose a new currency', async () => {
+    const db = currencyUpdateDb();
+    db.$queryRaw
+      .mockResolvedValueOnce([{ accountCurrency: 'usd' }])
+      .mockResolvedValueOnce([{ hasHistory: false }]);
+    db.user.update.mockResolvedValue({
+      id: 'user-1',
+      accountCurrency: 'eur',
+    });
+
+    await expect(
+      service.update('user-1', { accountCurrency: 'eur' } as UpdateUserDto),
+    ).resolves.toMatchObject({ accountCurrency: 'eur' });
+
+    expect(db.$queryRaw).toHaveBeenCalledTimes(2);
+    expect(db.user.update.mock.calls[0][0]).toMatchObject({
+      data: { accountCurrency: 'eur' },
+    });
+  });
+
+  it('does not reject ordinary profile edits carrying the same currency with different casing', async () => {
+    const db = currencyUpdateDb();
+    db.$queryRaw.mockResolvedValueOnce([{ accountCurrency: 'usd' }]);
+    db.user.update.mockResolvedValue({
+      id: 'user-1',
+      accountCurrency: 'usd',
+    });
+
+    await expect(
+      service.update('user-1', {
+        fname: 'Jane',
+        accountCurrency: 'USD',
+      } as UpdateUserDto),
+    ).resolves.toMatchObject({ accountCurrency: 'usd' });
+
+    expect(db.$queryRaw).toHaveBeenCalledTimes(1);
+    expect(db.user.update.mock.calls[0][0]).toMatchObject({
+      data: { fname: 'Jane', accountCurrency: 'usd' },
+    });
+  });
+
   it.each([undefined, 'America/Toronto'])(
     'rejects a direct recovery address change without updating anything (%s)',
     async (timezone) => {
@@ -822,7 +1014,11 @@ describe('UserService', () => {
 
     expect(prisma.user.update).toHaveBeenCalledWith(
       expect.objectContaining({
-        data: { fname: 'Updated', updatedAt: expect.any(Date) },
+        data: {
+          fname: 'Updated',
+          updatedAt: expect.any(Date),
+          profileRevision: { increment: 1 },
+        },
       }),
     );
     expect(prisma.user.findFirst).not.toHaveBeenCalled();

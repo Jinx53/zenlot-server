@@ -11,6 +11,7 @@ describe('JournalController authorization', () => {
     search: jest.fn(),
     findOneByUser: jest.fn(),
     updateByUser: jest.fn(),
+    setFavoriteByUser: jest.fn(),
     removeByUser: jest.fn(),
   } as unknown as JournalService;
 
@@ -42,6 +43,20 @@ describe('JournalController authorization', () => {
     expect(searchDto.userId).toBe('owner-1');
     // eslint-disable-next-line @typescript-eslint/unbound-method
     expect(journalService.search).toHaveBeenCalledWith(searchDto);
+  });
+
+  it('passes the authenticated owner and explicit favorite state to the narrow mutation', async () => {
+    await controller.setFavorite(
+      'entry',
+      { isFavorite: false },
+      request('owner-1', 'trader'),
+    );
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    expect(journalService.setFavoriteByUser).toHaveBeenCalledWith(
+      'entry',
+      'owner-1',
+      false,
+    );
   });
 
   it('blocks access to another user journals', async () => {

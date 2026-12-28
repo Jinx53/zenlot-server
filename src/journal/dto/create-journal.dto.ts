@@ -4,10 +4,22 @@ import {
   IsBoolean,
   IsOptional,
   IsUUID,
+  Matches,
+  MaxLength,
 } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 
 export class CreateJournalDto {
+  @IsString()
+  @MaxLength(128)
+  @Matches(/^[A-Za-z0-9-]{1,128}$/)
+  @IsOptional()
+  @ApiProperty({
+    description: 'Stable client draft ID for idempotent journal creation',
+    required: false,
+  })
+  clientRequestId?: string;
+
   @IsArray()
   @IsOptional()
   @IsString({ each: true })
@@ -51,4 +63,15 @@ export class CreateJournalDto {
   @IsOptional()
   @ApiProperty({ description: 'Indicates if the journal entry is archived' })
   isArchived: boolean;
+
+  @IsString()
+  @IsOptional()
+  @MaxLength(32)
+  @Matches(/^v?\d+\.\d+(\.\d+)?([-+][0-9A-Za-z.-]+)?$/)
+  @ApiProperty({
+    description:
+      'The app version sending the save. Required to save a note with tables; builds without table support send none.',
+    required: false,
+  })
+  appVersion?: string;
 }

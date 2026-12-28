@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   Injectable,
+  Optional,
   Logger,
   NotFoundException,
   UnprocessableEntityException,
@@ -15,8 +16,16 @@ import { RateResolverService } from './rate-resolver.service';
 import { DrawdownService } from './drawdown.service';
 import { RiskProfileService } from './risk-profile.service';
 import { calculatePnL, calculateRMultiple } from './engine';
-import { executionToDirection } from './risk.mapper';
+import { executionToDirection, isRiskTracked } from './risk.mapper';
 import { LogTradeDto } from './dto/log-trade.dto';
+import { TRADE_JOURNAL_COUNT } from '../attachments/attachment-projections';
+import {
+  prepareTradeDeletion,
+  JournalDisposition,
+} from '../attachments/keep-trade-note';
+import { TagLibraryService } from '../tags/tag-library.service';
+import { validatedTags } from '../tags/tag-values';
+import { assertTradeNoteHasNoTable } from '../journal/journal-tables.util';
 import {
   COACHING_QUEUE,
   CoachingJobData,
@@ -28,6 +37,11 @@ import { EvaluationService } from '../evaluation/evaluation.service';
 import { PostTradeGradingService } from '../evaluation/post-trade-grading.service';
 import { StopAdjustment } from '../evaluation/engine';
 import { QuoteGateway } from '../quote/quote.gateway';
+import {
+  assertAccountCurrencyMatches,
+  canonicalAccountCurrency,
+  lockAccountCurrency,
+} from './account-currency-integrity';
 
 /**
  * Trade statuses whose close settled realized PnL onto the account balance +
@@ -58,6 +72,7 @@ export class TradeLogService {
     private readonly postTradeGrading: PostTradeGradingService,
     private readonly quoteGateway: QuoteGateway,
     @InjectQueue(COACHING_QUEUE) private readonly coachingQueue: Queue,
+    @Optional() private readonly tagLibrary?: TagLibraryService,
   ) {}
 
   /**
@@ -78,6 +93,9 @@ export class TradeLogService {
     dto: LogTradeDto,
     language: string = 'en',
   ): Promise<trade> {
+    // Trade notes can't hold tables (SCRUM-85); refuse before any write.
+    assertTradeNoteHasNoTable(dto.editorState);
+    const tags = validatedTags(dto.tags ?? []);
     const { calculation, governance } =
       await this.riskCalculationService.calculate(
         userId,
@@ -101,10 +119,7 @@ export class TradeLogService {
 
     let overridden = false;
     if (governance.overallStatus === 'blocked') {
-      const profile = await this.riskProfileService.getProfile(
-        userId,
-        accountCurrency,
-      );
+      const profile = await this.riskProfileService.getProfile(userId);
       const acknowledgedRules = dto.acknowledgedRules ?? [];
       // In 'detailed' mode the user must tick every blocking rule; in 'simple'
       // mode a single confirmation covers them all.
@@ -140,7 +155,9 @@ export class TradeLogService {
     // both creates inside the same transaction prevents an orphaned trade when
     // governance persistence fails, and prevents retries from duplicating the
     // journal entry without its audit trail.
-    const { created, log } = await this.prisma.$transaction(async (tx) => {
+    const write = async (tx: Prisma.TransactionClient) => {
+      const current = await lockAccountCurrency(tx, userId);
+      assertAccountCurrencyMatches(current.accountCurrency, accountCurrency);
       const created = await tx.trade.create({
         data: {
           userId,
@@ -170,7 +187,7 @@ export class TradeLogService {
           overridden,
           plainText: dto.plainText ?? null,
           editorState: dto.editorState ?? null,
-          tags: dto.tags ?? [],
+          tags,
         },
       });
 
@@ -192,7 +209,11 @@ export class TradeLogService {
       });
 
       return { created, log };
-    });
+    };
+    const { created, log } =
+      this.tagLibrary && tags.length
+        ? await this.tagLibrary.mutate(userId, tags, write)
+        : await this.prisma.$transaction(write);
 
     // Phase 2 soft-gate (decision #2 — warn, never block). If the client passed
     // a pre-trade checklistId, link that checklist + its evaluation to this
@@ -259,6 +280,7 @@ export class TradeLogService {
         tradeId: created.id,
         governanceLogId: log.id,
         symbol: calculation.symbol,
+        occurredAt: log.createdAt,
       });
     }
 
@@ -311,16 +333,18 @@ export class TradeLogService {
     );
     const status = pnl >= 0 ? 'closed_in_profit' : 'closed_in_loss';
 
-    // Ensure a risk profile row exists so the balance increment below succeeds.
-    await this.riskProfileService.getProfile(userId, existing.accountCurrency);
-
     const { updated, before, after } = await this.prisma.$transaction(
       async (tx) => {
+        const { accountCurrency } = await lockAccountCurrency(tx, userId);
+        const balanceReviewRequired =
+          canonicalAccountCurrency(accountCurrency) !==
+          canonicalAccountCurrency(existing.accountCurrency);
         const closeData = {
           closedPrice: exitPrice,
           closedExchangeRate: closeExchangeRate,
           pnl,
           rMultiple,
+          balanceReviewRequired,
           status,
           closedAt: new Date(),
           closedReason: 'manual',
@@ -340,6 +364,12 @@ export class TradeLogService {
           (await tx.trade.findUnique({ where: { id: tradeId } })) ??
           ({ ...existing, ...closeData } as trade);
 
+        if (balanceReviewRequired) {
+          return { updated, before: null, after: null };
+        }
+        // Ensure a profile only when this close can actually settle.
+        await this.riskProfileService.getProfile(userId, tx);
+
         // Snapshot circuit-breaker flags around settlement to detect new breaches.
         const before = await tx.drawdownState.findUnique({
           where: { userId },
@@ -357,6 +387,8 @@ export class TradeLogService {
             dailyBreached: true,
             weeklyBreached: true,
             monthlyBreached: true,
+            lastResetLocalDate: true,
+            updatedAt: true,
           },
         });
 
@@ -364,9 +396,17 @@ export class TradeLogService {
       },
     );
 
-    // Push: drawdown circuit breaker(s) this close newly tripped. Best-effort.
+    // The breaker trips in the settlement, not at a trader-supplied historical
+    // close date. Use the timestamp persisted on the post-settlement row.
     for (const period of newlyBreachedPeriods(before, after)) {
-      void this.notifications.notifyDrawdownBreach(userId, period);
+      if (after) {
+        void this.notifications.notifyDrawdownBreach(
+          userId,
+          period,
+          after.updatedAt,
+          after.lastResetLocalDate,
+        );
+      }
     }
 
     // Emit trade-closed event so clients update trade history and analytics.
@@ -440,7 +480,7 @@ export class TradeLogService {
     });
 
     let riskPatch: Prisma.tradeUpdateInput = {};
-    if (typeof existing.capitalExposurePct === 'number') {
+    if (isRiskTracked(existing)) {
       const calculation =
         await this.riskCalculationService.calculateActiveTrade(
           userId,
@@ -574,13 +614,17 @@ export class TradeLogService {
           )
         : null;
 
-    // Ensure a risk profile row exists so the balance increment below succeeds.
-    await this.riskProfileService.getProfile(userId, accountCurrency);
-
     const { updated, before, after } = await this.prisma.$transaction(
       async (tx) => {
+        const { accountCurrency } = await lockAccountCurrency(tx, userId);
+        const balanceReviewRequired =
+          pnl !== null &&
+          canonicalAccountCurrency(accountCurrency) !==
+            canonicalAccountCurrency(existing.accountCurrency);
         const closeData = {
           ...data,
+          // Trade amounts remain denominated in the immutable opening currency.
+          accountCurrency: existing.accountCurrency,
           status,
           closedPrice: settles ? resolvedExit : null,
           closedExchangeRate: closeExchangeRate,
@@ -591,6 +635,7 @@ export class TradeLogService {
           closedAt: (data.closedAt as Date | undefined) ?? new Date(),
           pnl,
           rMultiple,
+          balanceReviewRequired,
         } as Prisma.tradeUpdateManyMutationInput;
         // Claim only an open trade owned by this user. This closes the race
         // between the caller's snapshot and settlement of realized PnL.
@@ -605,6 +650,12 @@ export class TradeLogService {
           (await tx.trade.findUnique({ where: { id: existing.id } })) ??
           ({ ...existing, ...closeData } as trade);
 
+        if (balanceReviewRequired || pnl === null) {
+          return { updated, before: null, after: null };
+        }
+        // Ensure a profile only when this close can actually settle.
+        await this.riskProfileService.getProfile(userId, tx);
+
         // Snapshot circuit-breaker flags around settlement to detect new breaches.
         const before = await tx.drawdownState.findUnique({
           where: { userId },
@@ -614,16 +665,16 @@ export class TradeLogService {
             monthlyBreached: true,
           },
         });
-        if (pnl !== null) {
-          // Increment balance + recompute drawdown atomically with the close.
-          await this.drawdownService.settleRealizedPnL(tx, userId, pnl);
-        }
+        // Increment balance + recompute drawdown atomically with the close.
+        await this.drawdownService.settleRealizedPnL(tx, userId, pnl);
         const after = await tx.drawdownState.findUnique({
           where: { userId },
           select: {
             dailyBreached: true,
             weeklyBreached: true,
             monthlyBreached: true,
+            lastResetLocalDate: true,
+            updatedAt: true,
           },
         });
 
@@ -631,9 +682,17 @@ export class TradeLogService {
       },
     );
 
-    // Push: drawdown circuit breaker(s) this close newly tripped. Best-effort.
+    // The breaker trips in the settlement, not at a trader-supplied historical
+    // close date. Use the timestamp persisted on the post-settlement row.
     for (const period of newlyBreachedPeriods(before, after)) {
-      void this.notifications.notifyDrawdownBreach(userId, period);
+      if (after) {
+        void this.notifications.notifyDrawdownBreach(
+          userId,
+          period,
+          after.updatedAt,
+          after.lastResetLocalDate,
+        );
+      }
     }
 
     // Emit trade-closed event so the client (TradeProvider) updates tradeHistory
@@ -671,26 +730,58 @@ export class TradeLogService {
   async deleteTrade(
     userId: string,
     tradeId: string,
-  ): Promise<{ deleted: true }> {
-    const existing = await this.prisma.trade.findFirst({
-      where: { id: tradeId, userId },
-    });
-    if (!existing) {
-      throw new NotFoundException('Trade not found');
-    }
+    disposition?: JournalDisposition,
+    expectedHasJournal?: false,
+  ): Promise<{ deleted: true; keptJournalId?: string }> {
+    return this.prisma.$transaction(async (tx) => {
+      const { accountCurrency } = await lockAccountCurrency(tx, userId);
+      // Lock before reading the trade and its relations. Finalize uses the
+      // same lock order. FK inserts of separately linked journals cannot race
+      // between checking protection and deleting the parent row.
+      await tx.$queryRaw`SELECT id FROM "trade" WHERE id = ${tradeId} AND "userId" = ${userId} FOR UPDATE`;
+      const existing = await tx.trade.findFirst({
+        where: { id: tradeId, userId },
+        include: TRADE_JOURNAL_COUNT,
+      });
+      if (!existing) {
+        const receipt = disposition
+          ? await tx.tradeDeletionReceipt.findFirst({
+              where: { tradeId, userId, disposition },
+            })
+          : null;
+        if (!receipt) throw new NotFoundException('Trade not found');
+        return {
+          deleted: true as const,
+          ...(receipt.keptJournalId
+            ? { keptJournalId: receipt.keptJournalId }
+            : {}),
+        };
+      }
+      const keptJournalId = await prepareTradeDeletion(
+        tx,
+        existing,
+        disposition,
+        expectedHasJournal,
+      );
+      const deleted = await tx.trade.delete({ where: { id: tradeId, userId } });
+      if (disposition) {
+        await tx.tradeDeletionReceipt.create({
+          data: { tradeId, userId, disposition, keptJournalId },
+        });
+      }
+      // Use the committed row, not the pre-lock snapshot: a close can win the
+      // user-row lock while this deletion is waiting for it.
+      const reversePnl =
+        SETTLED_STATUSES.has(deleted.status) && deleted.pnl
+          ? Math.round((deleted.pnl + Number.EPSILON) * 100) / 100
+          : 0;
 
-    // Round to the same 2dp precision settleRealizedPnL used when it applied the
-    // PnL, so the reversal is the exact inverse (the stored trade.pnl is the raw,
-    // unrounded calculatePnL output; settlement incremented the rounded value).
-    const reversePnl =
-      SETTLED_STATUSES.has(existing.status) && existing.pnl
-        ? Math.round((existing.pnl + Number.EPSILON) * 100) / 100
-        : 0;
-
-    await this.prisma.$transaction(async (tx) => {
-      await tx.trade.delete({ where: { id: tradeId } });
-
-      if (reversePnl !== 0) {
+      if (
+        reversePnl !== 0 &&
+        !deleted.balanceReviewRequired &&
+        canonicalAccountCurrency(accountCurrency) ===
+          canonicalAccountCurrency(deleted.accountCurrency)
+      ) {
         // Mirror settleRealizedPnL's profile gate: settlement is a no-op when the
         // user has no risk profile (e.g. an auto-closed trade whose settlement was
         // skipped because no profile existed). With no settlement to undo, there
@@ -711,9 +802,11 @@ export class TradeLogService {
           });
         }
       }
+      return {
+        deleted: true as const,
+        ...(keptJournalId ? { keptJournalId } : {}),
+      };
     });
-
-    return { deleted: true };
   }
 }
 

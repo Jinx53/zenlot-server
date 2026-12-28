@@ -1,4 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import { TRADE_JOURNAL_COUNT } from '../attachments/attachment-projections';
 import { TradeService } from './trade.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { RiskCalculationService } from '../risk/risk-calculation.service';
@@ -64,6 +65,7 @@ describe('TradeService', () => {
     });
 
     expect(findMany).toHaveBeenCalledWith({
+      include: TRADE_JOURNAL_COUNT,
       where: {
         userId: 'u1',
         createdAt: {
@@ -138,6 +140,42 @@ describe('TradeService', () => {
       stopLoss: { value: 1.09, pips: 10 },
       takeProfit: { value: 1.12, pips: 20 },
     };
+
+    it('keeps recomputing an other-currency trade whose percentage is unverified', async () => {
+      findFirst.mockResolvedValue({
+        ...openTracked,
+        accountCurrency: 'INR',
+        capitalExposure: 5000,
+        capitalExposurePct: null,
+      });
+      calculate.mockResolvedValue({
+        actualCapitalExposure: 8291.7,
+        capitalExposurePct: null,
+        rewardPips: null,
+        pipValue: 830,
+        stopPrice: 1.0963,
+        stopDistancePips: 37,
+        targetPrice: null,
+        lotSizeRounded: 0.27,
+        exchangeRate: 83,
+      });
+
+      await service.updateForUser('t1', 'u1', {
+        id: 't1',
+        lot: 0.27,
+        stopLoss: { value: 1.0963, pips: 37 },
+      } as unknown as UpdateTradeDto);
+
+      expect(calculate).toHaveBeenCalledWith(
+        'u1',
+        'INR',
+        expect.objectContaining({ stopPrice: 1.0963, lot: 0.27 }),
+      );
+      expect(dataOf(update)).toMatchObject({
+        capitalExposure: 8291.7,
+        capitalExposurePct: null,
+      });
+    });
 
     beforeEach(() => {
       findFirst.mockResolvedValue(openTracked);
@@ -250,6 +288,51 @@ describe('TradeService', () => {
       },
     );
 
+    it('refuses a changed off-step held lot before recalculation or settlement', async () => {
+      await expect(
+        service.updateForUser('t1', 'u1', {
+          id: 't1',
+          lot: 0.019,
+        } as UpdateTradeDto),
+      ).rejects.toMatchObject({ status: 400 });
+      await expect(
+        service.updateForUser('t1', 'u1', {
+          id: 't1',
+          lot: 0.009,
+          status: 'closed_in_profit',
+        } as UpdateTradeDto),
+      ).rejects.toMatchObject({ status: 400 });
+      expect(calculate).not.toHaveBeenCalled();
+      expect(settleManualClose).not.toHaveBeenCalled();
+      expect(update).not.toHaveBeenCalled();
+    });
+
+    it('allows an unchanged legacy held lot when an old client sends the whole form', async () => {
+      findFirst.mockResolvedValue({ ...openTracked, lot: 0.019 });
+      calculate.mockResolvedValue({
+        actualCapitalExposure: 9.5,
+        capitalExposurePct: 0.095,
+        rewardPips: 200,
+        pipValue: 10,
+        stopPrice: 1.095,
+        stopDistancePips: 50,
+        targetPrice: 1.12,
+        lotSizeRounded: 0.019,
+        exchangeRate: 1,
+      });
+      await service.updateForUser('t1', 'u1', {
+        id: 't1',
+        lot: 0.019,
+        stopLoss: { value: 1.095, pips: 50 },
+      } as UpdateTradeDto);
+      expect(calculate).toHaveBeenCalledWith(
+        'u1',
+        'USD',
+        expect.objectContaining({ lot: 0.019 }),
+      );
+      expect(dataOf(update)).toMatchObject({ lot: 0.019, risk: 9.5 });
+    });
+
     it('does not recompute when no risk-affecting field changed', async () => {
       await service.updateForUser('t1', 'u1', {
         id: 't1',
@@ -259,6 +342,7 @@ describe('TradeService', () => {
       expect(calculate).not.toHaveBeenCalled();
       expect(dataOf(update)).not.toHaveProperty('capitalExposure');
       expect(dataOf(update)).not.toHaveProperty('rr');
+      expect(dataOf(update)).not.toHaveProperty('tags');
     });
 
     it('does not recompute a legacy trade with no tracked exposure', async () => {
@@ -320,6 +404,89 @@ describe('TradeService', () => {
     });
   });
 
+  describe('trade notes with tables (SCRUM-85)', () => {
+    const tableNote = JSON.stringify({
+      root: {
+        type: 'root',
+        children: [
+          {
+            type: 'table',
+            children: [
+              {
+                type: 'tablerow',
+                children: [{ type: 'tablecell', children: [] }],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const refused = {
+      response: { code: 'JOURNAL_TABLES_STANDALONE_ONLY' },
+    };
+
+    beforeEach(() => {
+      findFirst.mockResolvedValue({
+        id: 't1',
+        userId: 'u1',
+        status: 'open',
+        capitalExposurePct: 1,
+      });
+    });
+
+    it('refuses an edit and writes nothing', async () => {
+      await expect(
+        service.updateForUser('t1', 'u1', {
+          id: 't1',
+          editorState: tableNote,
+        } as unknown as UpdateTradeDto),
+      ).rejects.toMatchObject(refused);
+      expect(update).not.toHaveBeenCalled();
+      expect(calculate).not.toHaveBeenCalled();
+    });
+
+    it('refuses a manual close and settles nothing', async () => {
+      await expect(
+        service.updateForUser('t1', 'u1', {
+          id: 't1',
+          status: 'closed_in_profit',
+          closedPrice: 1.12,
+          editorState: tableNote,
+        } as unknown as UpdateTradeDto),
+      ).rejects.toMatchObject(refused);
+      expect(settleManualClose).not.toHaveBeenCalled();
+      expect(update).not.toHaveBeenCalled();
+    });
+
+    it('refuses a direct update', async () => {
+      await expect(
+        service.update('t1', {
+          id: 't1',
+          editorState: tableNote,
+        } as unknown as UpdateTradeDto),
+      ).rejects.toMatchObject(refused);
+      expect(update).not.toHaveBeenCalled();
+    });
+
+    it('still saves plain trade notes and other changes', async () => {
+      await service.update('t1', {
+        id: 't1',
+        plainText: 'Held to target',
+        editorState: JSON.stringify({
+          root: {
+            type: 'root',
+            children: [{ type: 'paragraph', children: [] }],
+          },
+        }),
+        tags: ['plan'],
+      } as unknown as UpdateTradeDto);
+      expect(dataOf(update)).toMatchObject({
+        plainText: 'Held to target',
+      });
+      expect(dataOf(update)).not.toHaveProperty('tags');
+    });
+  });
+
   describe('updateForUser settling close', () => {
     const openTrade = {
       id: 't1',
@@ -376,15 +543,26 @@ describe('TradeService', () => {
       expect(data).not.toHaveProperty('accountCurrency');
     });
 
-    it('does NOT settle a neutral close (by design)', async () => {
-      await service.updateForUser('t1', 'u1', {
-        id: 't1',
-        status: 'closed',
-        closedPrice: 1.105,
-      } as unknown as UpdateTradeDto);
-      expect(settleManualClose).not.toHaveBeenCalled();
-      expect(update).toHaveBeenCalledTimes(1);
-    });
+    it.each(['close', 'closed'])(
+      'records a server timestamp, but does NOT settle a neutral %s (by design)',
+      async (status) => {
+        const before = Date.now();
+        await service.updateForUser('t1', 'u1', {
+          id: 't1',
+          status,
+          closedAt: new Date('2020-01-01'),
+          closedPrice: 1.105,
+        } as unknown as UpdateTradeDto);
+        expect(settleManualClose).not.toHaveBeenCalled();
+        expect(update).toHaveBeenCalledTimes(1);
+        expect(
+          (dataOf(update).closedAt as Date).getTime(),
+        ).toBeGreaterThanOrEqual(before);
+        expect((dataOf(update).closedAt as Date).getTime()).toBeLessThanOrEqual(
+          Date.now(),
+        );
+      },
+    );
 
     it('does NOT settle when the trade was already closed', async () => {
       findFirst.mockResolvedValue({

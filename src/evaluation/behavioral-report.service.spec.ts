@@ -60,6 +60,7 @@ function tradeRow(
     id: `t${i}`,
     userId: USER_ID,
     symbol: 'EURUSD',
+    tags: [] as string[],
     execution: 'buy',
     entry: 1.1,
     lot: 0.2,
@@ -432,6 +433,111 @@ describe('BehavioralReportService', () => {
       expect(result.id).toBe('report-1');
     });
 
+    it('looks up the stored report in the requested language only', async () => {
+      const { service, prisma } = makeService({ latestReport: null });
+      await service.getOrGenerate(USER_ID, 90, 'hi-IN', NOW);
+      expect(prisma.behavioralReport.findFirst).toHaveBeenCalledWith({
+        where: { userId: USER_ID, periodDays: 90, language: 'hi' },
+        orderBy: { generatedAt: 'desc' },
+      });
+    });
+
+    it('stores the report language on a generated report', async () => {
+      const trades = Array.from({ length: 11 }, (_, i) => tradeRow(i));
+      const { service, reportCreate } = makeService({ trades });
+      await service.generate(USER_ID, 90, 'hi', NOW);
+      expect(reportCreate).toHaveBeenCalledWith({
+        data: expect.objectContaining({ language: 'hi' }),
+      });
+    });
+
+    it('switching English → Hindi → English reuses each language report', async () => {
+      const trades = Array.from({ length: 11 }, (_, i) => tradeRow(i));
+      const stored: Array<Record<string, unknown>> = [];
+      const reportCreate = jest
+        .fn()
+        .mockImplementation(({ data }: { data: Record<string, unknown> }) => {
+          const row = {
+            id: `report-${stored.length + 1}`,
+            generatedAt: NOW,
+            ...data,
+            // Stands in for the async summary job having filled the row.
+            aiSummary:
+              data.language === 'hi' ? 'हिन्दी सारांश' : 'English summary',
+          };
+          stored.push(row);
+          return Promise.resolve(row);
+        });
+      const { service, prisma } = makeService({ trades, reportCreate });
+      (prisma.behavioralReport.findFirst as jest.Mock).mockImplementation(
+        ({ where }: { where: { userId: string; language: string } }) =>
+          Promise.resolve(
+            [...stored]
+              .reverse()
+              .find(
+                (r) =>
+                  r.userId === where.userId && r.language === where.language,
+              ) ?? null,
+          ),
+      );
+
+      const en1 = (await service.getOrGenerate(
+        USER_ID,
+        90,
+        'en',
+        NOW,
+      )) as BehavioralReportContract;
+      const hi = (await service.getOrGenerate(
+        USER_ID,
+        90,
+        'hi',
+        NOW,
+      )) as BehavioralReportContract;
+      const en2 = (await service.getOrGenerate(
+        USER_ID,
+        90,
+        'en',
+        NOW,
+      )) as BehavioralReportContract;
+
+      expect(en1.summary).toBe('English summary');
+      expect(hi.summary).toBe('हिन्दी सारांश');
+      expect(en2.id).toBe(en1.id);
+      // One report per language; the second English read made no new report.
+      expect(reportCreate).toHaveBeenCalledTimes(2);
+    });
+
+    it('queues a missing summary in the language the report was written in', async () => {
+      const pattern = {
+        type: 'overtrading',
+        severity: 'warning',
+        confidence: 0.5,
+        sampleSize: 3,
+        totalTrades: 12,
+        evidence: ['t1'],
+        metric: 'दैनिक ट्रेड लिमिट 3 दिन पार हुई',
+      };
+      const fresh = {
+        id: 'report-hi',
+        userId: USER_ID,
+        tradesAnalyzed: 12,
+        periodDays: 90,
+        patterns: [pattern],
+        stats: {},
+        topPriority: 'overtrading',
+        aiSummary: null,
+        language: 'hi',
+        generatedAt: new Date(NOW.getTime() - 60 * 60 * 1000),
+      };
+      const { service, enqueue } = makeService({ latestReport: fresh });
+      await service.getOrGenerate(USER_ID, 90, 'hi_IN', NOW);
+      expect(enqueue).toHaveBeenCalledWith(
+        'report-hi',
+        expect.anything(),
+        'hi',
+      );
+    });
+
     it('generates fresh when no report exists yet', async () => {
       const trades = Array.from({ length: 11 }, (_, i) => tradeRow(i));
       const { service, reportCreate } = makeService({
@@ -508,5 +614,109 @@ describe('BehavioralReportService', () => {
         tradesEvaluated: 0,
       });
     });
+  });
+});
+
+describe('structured self-reported tag context', () => {
+  it('uses only immutable report membership, rereads current labels and never alters grades, patterns or report generation', async () => {
+    const cached = {
+      id: 'cached',
+      userId: USER_ID,
+      generatedAt: NOW,
+      periodDays: 90,
+      language: 'en',
+      tradesAnalyzed: 10,
+      analyzedTradeIds: ['t1', 't2'],
+      patterns: [],
+      stats: { winRate: 75 },
+      topPriority: null,
+      aiSummary: null,
+    };
+    const { service, tradeFindMany, reportCreate, enqueue } = makeService({
+      latestReport: cached,
+    });
+    tradeFindMany.mockResolvedValueOnce([
+      {
+        id: 't1',
+        symbol: 'EURUSD',
+        closedAt: NOW,
+        tags: ['emotion:fomo', 'news', 'rule:followed', 'rule:unknown'],
+      },
+      {
+        id: 't2',
+        symbol: 'GBPUSD',
+        closedAt: NOW,
+        tags: ['emotion:custom:Hopeful'],
+      },
+    ]);
+    const first = await service.getOrGenerate(USER_ID, 90, 'en', NOW);
+    expect(first).toEqual(
+      expect.objectContaining({
+        tagContext: [
+          {
+            tradeId: 't1',
+            symbol: 'EURUSD',
+            closedAt: NOW.toISOString(),
+            tags: ['emotion:fomo', 'rule:followed'],
+          },
+          {
+            tradeId: 't2',
+            symbol: 'GBPUSD',
+            closedAt: NOW.toISOString(),
+            tags: ['emotion:custom:Hopeful'],
+          },
+        ],
+      }),
+    );
+    expect(tradeFindMany).toHaveBeenCalledWith({
+      where: { userId: USER_ID, id: { in: ['t1', 't2'] } },
+      select: { id: true, tags: true, symbol: true, closedAt: true },
+    });
+    tradeFindMany.mockResolvedValueOnce([
+      { id: 't1', symbol: 'EURUSD', closedAt: NOW, tags: ['emotion:calm'] },
+      { id: 't2', symbol: 'GBPUSD', closedAt: NOW, tags: [] },
+    ]);
+    const second = await service.getOrGenerate(USER_ID, 90, 'en', NOW);
+    expect(second).toEqual({
+      ...first,
+      tagContext: [
+        {
+          tradeId: 't1',
+          symbol: 'EURUSD',
+          closedAt: NOW.toISOString(),
+          tags: ['emotion:calm'],
+        },
+      ],
+    });
+    expect(reportCreate).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it('snapshots the exact engine window membership, and never sends any tags in the persisted report or AI payload', async () => {
+    const trades = [
+      ...Array.from({ length: 10 }, (_, i) => ({
+        ...tradeRow(i, { lucky: true, verdict: 'bad_trade', processScore: 30 }),
+        tags: ['emotion:revenge'],
+      })),
+      tradeRow(15, { closedDaysAgo: 100 }),
+    ];
+    const { service, reportCreate, enqueue } = makeService({ trades });
+    const result = (await service.generate(
+      USER_ID,
+      90,
+      'en',
+      NOW,
+    )) as BehavioralReportContract;
+    expect(result.tradesAnalyzed).toBe(10);
+    expect(reportCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        analyzedTradeIds: Array.from({ length: 10 }, (_, i) => 't' + i),
+      }),
+    });
+    expect(reportCreate.mock.calls[0][0].data).not.toHaveProperty('tagContext');
+    expect(enqueue.mock.calls[0][1]).not.toHaveProperty('tagContext');
+    expect(JSON.stringify(enqueue.mock.calls[0][1])).not.toContain(
+      'emotion:revenge',
+    );
   });
 });

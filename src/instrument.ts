@@ -6,6 +6,9 @@ const { nodeProfilingIntegration } = require('@sentry/profiling-node');
 const {
   hasProviderKeyInUrl,
   isTradeDateRangeUrl,
+  isAttachmentRequestUrl,
+  isJournalTagWriteUrl,
+  isPrivateAttachmentStorageUrl,
   redactSensitiveRequestData,
 } = require('./telemetry/request-privacy');
 const {
@@ -32,6 +35,20 @@ function parseNumber(value, fallback) {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
+/**
+ * Pick the Sentry environment: SENTRY_ENVIRONMENT, then NODE_ENV, then
+ * 'development'. Without this the SDK reports every machine as 'production'.
+ */
+export function resolveSentryEnvironment(
+  vars: NodeJS.ProcessEnv = process.env,
+): string {
+  for (const value of [vars.SENTRY_ENVIRONMENT, vars.NODE_ENV]) {
+    const trimmed = value?.trim();
+    if (trimmed) return trimmed;
+  }
+  return 'development';
+}
+
 const env = (process.env.NODE_ENV || '').toLowerCase();
 const isProd = env === 'production' || env === 'prod';
 
@@ -48,12 +65,17 @@ const sendDefaultPii = parseBoolean(process.env.SENTRY_PII, !isProd);
 // Ensure to call this before requiring any other modules!
 Sentry.init({
   dsn: process.env.SENTRY_DSN,
+  environment: resolveSentryEnvironment(),
   integrations: [
     // Preserve other HTTP tracing without recording provider credentials or private history filters.
     Sentry.httpIntegration({
-      ignoreOutgoingRequests: hasProviderKeyInUrl,
+      ignoreOutgoingRequests: (url: string) =>
+        hasProviderKeyInUrl(url) || isPrivateAttachmentStorageUrl(url),
       ignoreIncomingRequests: isTradeDateRangeUrl,
-      ignoreIncomingRequestBody: isPrivateAuthRoute,
+      ignoreIncomingRequestBody: (url: string) =>
+        isPrivateAuthRoute(url) ||
+        isAttachmentRequestUrl(url) ||
+        isJournalTagWriteUrl(url),
     }),
     Sentry.consoleLoggingIntegration({ levels: ['log', 'warn', 'error'] }),
     nodeProfilingIntegration(),

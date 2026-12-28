@@ -28,41 +28,63 @@ export class RateResolverService {
     symbol: string,
     accountCurrency: string,
   ): Promise<number> {
-    const quote = symbol.slice(3, 6).toUpperCase();
-    const account = accountCurrency.toUpperCase();
+    return this.resolveCurrencyRate(symbol.slice(3, 6), accountCurrency, {
+      symbol,
+    });
+  }
+
+  /** How many units of `to` one unit of `from` is worth, with the same
+   * inverse fallback and failure behaviour as {@link resolveExchangeRate}. */
+  async resolveCurrencyRate(
+    from: string,
+    to: string,
+    context: Record<string, string> = {},
+  ): Promise<number> {
+    const quote = from.toUpperCase();
+    const account = to.toUpperCase();
     if (quote === account) return 1;
 
     try {
-      const { price } = await this.quoteService.cachedFxRate({
+      const { price } = await this.quoteService.cachedConversionRate({
         base: quote,
         quote: account,
       });
-      if (price > 0) return price;
+      if (Number.isFinite(price) && price > 0) return price;
     } catch (error) {
       this.logger.warn(`fxRate ${quote}/${account} failed; trying inverse`);
       Sentry.captureException(error, {
-        extra: { symbol, accountCurrency, context: 'resolveExchangeRate' },
+        extra: {
+          ...context,
+          accountCurrency: account,
+          context: 'resolveExchangeRate',
+        },
       });
     }
 
     try {
-      const { price } = await this.quoteService.cachedFxRate({
+      const source = await this.quoteService.cachedConversionRate({
         base: account,
         quote,
       });
-      if (price > 0) {
-        const invertedPrice = 1 / price;
+      const invertedPrice = 1 / source.price;
+      if (
+        Number.isFinite(source.price) &&
+        source.price > 0 &&
+        Number.isFinite(invertedPrice) &&
+        invertedPrice > 0
+      ) {
         this.quoteService.cacheFxRate(
           { base: quote, quote: account },
           invertedPrice,
+          source,
         );
         return invertedPrice;
       }
     } catch (error) {
       Sentry.captureException(error, {
         extra: {
-          symbol,
-          accountCurrency,
+          ...context,
+          accountCurrency: account,
           context: 'resolveExchangeRate.inverse',
         },
       });

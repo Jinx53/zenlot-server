@@ -1,4 +1,6 @@
+import { TagLibraryService } from '../tags/tag-library.service';
 import {
+  Optional,
   Injectable,
   Logger,
   NotFoundException,
@@ -9,6 +11,7 @@ import * as Sentry from '@sentry/nestjs';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
+import { TradePreferencesDto } from './dto/trade-preferences.dto';
 import * as bcrypt from 'bcryptjs';
 import { Prisma } from '../../prisma/generated/prisma/client';
 import { AuthenticatedUser } from './interfaces/authenticated-user.interface';
@@ -22,6 +25,11 @@ import { AnalyticsService } from '../analytics/analytics.service';
 import { SocketSessionRegistry } from '../auth/socket-session-registry.service';
 import { isJournalReminderClaimActive } from '../notifications/journal-reminder-lease';
 import { localDateHour } from '../notifications/journal-reminder.service';
+import {
+  assertNoMonetaryHistory,
+  canonicalAccountCurrency,
+  lockAccountCurrency,
+} from '../risk/account-currency-integrity';
 
 // Emails are case-insensitive identifiers. New and updated addresses are
 // stored in this canonical form so lookups stay on the unique index.
@@ -52,6 +60,7 @@ export class UserService {
     private readonly analytics: AnalyticsService,
     private readonly socketSessions: SocketSessionRegistry,
     @InjectQueue('deletion') private deletionQueue: Queue,
+    @Optional() private readonly tagLibrary?: TagLibraryService,
   ) {}
 
   /**
@@ -327,6 +336,18 @@ export class UserService {
     where: Prisma.userWhereUniqueInput,
     data: Prisma.userUpdateInput,
   ) {
+    if (typeof data.accountCurrency === 'string') {
+      const current = await lockAccountCurrency(tx, id);
+      if (
+        canonicalAccountCurrency(data.accountCurrency) ===
+        canonicalAccountCurrency(current.accountCurrency)
+      ) {
+        // Never treat a case-only edit as a denomination change.
+        data = { ...data, accountCurrency: current.accountCurrency };
+      } else {
+        await assertNoMonetaryHistory(tx, id);
+      }
+    }
     if (typeof data.email !== 'string') return tx.user.update({ where, data });
 
     const suppliedEmail = data.email;
@@ -467,11 +488,14 @@ export class UserService {
     const data: Prisma.userUpdateInput = {
       ...allowedData,
       updatedAt: new Date(),
+      // Committed atomically with the change, so the returned row and the
+      // socket broadcast carry a revision clients can order by.
+      profileRevision: { increment: 1 },
     };
     const update =
       dto.timezone !== undefined
         ? await this.updateWithTimezoneReminderRebase(id, dto.timezone, data)
-        : dto.email !== undefined
+        : dto.email !== undefined || dto.accountCurrency !== undefined
           ? await this.prisma.$transaction((tx) =>
               this.updateProfileInTransaction(tx, id, { id }, data),
             )
@@ -480,6 +504,7 @@ export class UserService {
     // The legacy email field is accepted only as a no-op, not an edit.
     const auditedData = { ...data };
     delete auditedData.email;
+    delete auditedData.profileRevision;
     await this.auditService.log({
       userId: id,
       action: 'USER_UPDATED',
@@ -493,6 +518,109 @@ export class UserService {
     this.userGateway.emitUserUpdate(id, update);
 
     return this.stripPassword(update);
+  }
+
+  /** Patch only edited preferences, preserving the current rules' other keys.
+   * CAS on the existing revision prevents a stale draft overwriting any newer
+   * write, including a legacy full-profile update racing this transaction. */
+  async updateTradePreferences(
+    id: string,
+    dto: TradePreferencesDto,
+    ipAddress?: string,
+    userAgent?: string,
+  ) {
+    const { expectedProfileRevision, togglePipValue, stopLoss, takeProfit } =
+      dto;
+    if (
+      togglePipValue === undefined &&
+      stopLoss === undefined &&
+      takeProfit === undefined
+    )
+      throw new BadRequestException('No trade preferences supplied');
+    const conflict = () =>
+      new ConflictException({
+        code: 'TRADE_PREFERENCES_CHANGED',
+        message: 'Profile changed. Reload trade preferences before saving.',
+      });
+    const asObject = (value: unknown): Record<string, unknown> | null =>
+      typeof value === 'object' && value !== null && !Array.isArray(value)
+        ? (value as Record<string, unknown>)
+        : null;
+    const data: Prisma.userUpdateInput = {
+      updatedAt: new Date(),
+      profileRevision: { increment: 1 },
+      ...(togglePipValue !== undefined && { togglePipValue }),
+    };
+    let updated: Prisma.userGetPayload<object>;
+    try {
+      updated = await this.prisma.$transaction(async (tx) => {
+        const existing = await tx.user.findUnique({ where: { id } });
+        if (!existing || existing.deletedAt)
+          throw new NotFoundException('User not found');
+        if (existing.profileRevision !== expectedProfileRevision)
+          throw conflict();
+        if (stopLoss !== undefined || takeProfit !== undefined) {
+          let raw: unknown = existing.rules;
+          // Some historic rows stored the same JSON as a string. Decode once;
+          // do not discard malformed data to make a write succeed.
+          if (typeof raw === 'string') {
+            try {
+              raw = JSON.parse(raw) as unknown;
+            } catch {
+              throw conflict();
+            }
+          }
+          const rules = asObject(raw);
+          if (!rules) throw conflict();
+          const forex = asObject(rules.forex);
+          if (!forex) throw conflict();
+          data.rules = {
+            ...rules,
+            forex: {
+              ...forex,
+              ...(stopLoss !== undefined && {
+                stop_loss: stopLoss.map((pips) => ({ pips })),
+              }),
+              ...(takeProfit !== undefined && {
+                take_profit: takeProfit.map((pips) => ({ pips })),
+              }),
+            },
+          } as Prisma.InputJsonValue;
+        }
+        return tx.user.update({
+          where: {
+            id,
+            profileRevision: expectedProfileRevision,
+            deletedAt: null,
+          },
+          data,
+        });
+      });
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2025'
+      )
+        throw conflict();
+      throw error;
+    }
+    const fields = [
+      ...(togglePipValue !== undefined ? ['togglePipValue'] : []),
+      ...(stopLoss !== undefined ? ['rules.forex.stop_loss'] : []),
+      ...(takeProfit !== undefined ? ['rules.forex.take_profit'] : []),
+    ];
+    await this.auditService.log({
+      userId: id,
+      action: 'USER_UPDATED',
+      resource: 'user',
+      resourceId: id,
+      changes: { updatedFields: fields },
+      ipAddress,
+      userAgent,
+    });
+    this.analytics.trackUserUpdated(id, fields);
+    this.userGateway.emitUserUpdate(id, updated);
+    return this.stripPassword(updated);
   }
 
   /**
@@ -528,6 +656,7 @@ export class UserService {
       data: {
         deletedAt: new Date(),
         deleteScheduledFor,
+        profileRevision: { increment: 1 },
       },
     });
 
@@ -602,6 +731,7 @@ export class UserService {
       data: {
         deletedAt: null,
         deleteScheduledFor: null,
+        profileRevision: { increment: 1 },
       },
     });
 
@@ -686,6 +816,7 @@ export class UserService {
       return;
     }
 
+    await this.tagLibrary?.deleteAccount(id);
     await this.auditService.log({
       action: 'ACCOUNT_DELETED',
       resource: 'user',
