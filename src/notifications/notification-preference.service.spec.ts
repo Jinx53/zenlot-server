@@ -17,6 +17,8 @@ const basePref = (
     drawdownAlerts: true,
     governanceAlerts: true,
     journalReminders: true,
+    announcements: true,
+    announcementPushEnabled: false,
     journalRemindersEnabledAt: new Date(),
     quietHoursStart: null,
     quietHoursEnd: null,
@@ -162,6 +164,58 @@ describe('NotificationPreferenceService.update', () => {
       prisma,
     };
   }
+
+  it('rechecks announcement consent after concurrent opt-out in a combined reminder update', async () => {
+    const existing = basePref({
+      announcements: true,
+      announcementPushEnabled: false,
+    });
+    const { service, prisma } = setup(existing);
+    prisma.notificationPreference.updateMany.mockResolvedValueOnce({
+      count: 0,
+    });
+    prisma.notificationPreference.findUnique
+      .mockResolvedValueOnce(existing)
+      .mockResolvedValueOnce(
+        basePref({ announcements: false, announcementPushEnabled: false }),
+      );
+
+    await expect(
+      service.update('u1', {
+        reminderMinute: 35,
+        announcementPushEnabled: true,
+      }),
+    ).rejects.toThrow('Enable service announcements');
+    expect(prisma.notificationPreference.updateMany).toHaveBeenCalledTimes(1);
+    expect(prisma.notificationPreference.updateMany).toHaveBeenCalledWith({
+      where: expect.objectContaining({
+        announcements: true,
+        announcementPushEnabled: false,
+        reminderHour: 20,
+        reminderMinute: 0,
+      }),
+      data: expect.objectContaining({
+        reminderMinute: 35,
+        announcementPushEnabled: true,
+      }),
+    });
+  });
+
+  it('revalidates consent even on a consent-only save without changing reminder state', async () => {
+    const { service, prisma } = setup(
+      basePref({ reminderMinute: 35, announcementPushEnabled: true }),
+    );
+    await service.update('u1', { announcements: false });
+
+    expect(prisma.notificationPreference.updateMany).toHaveBeenCalledWith({
+      where: expect.objectContaining({
+        announcements: true,
+        announcementPushEnabled: true,
+      }),
+      data: { announcements: false, announcementPushEnabled: false },
+    });
+    expect(prisma.notificationPreference.update).not.toHaveBeenCalled();
+  });
 
   it('records the actual re-enable boundary and clears an older claim', async () => {
     jest.useFakeTimers().setSystemTime(reEnabledAt);

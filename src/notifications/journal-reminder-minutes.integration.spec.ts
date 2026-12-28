@@ -210,6 +210,68 @@ integration(
       expect((await call('GET', randomUUID())).statusCode).toBe(401);
     });
 
+    it('preserves reminder time and independent announcement consent across combined and concurrent saves', async () => {
+      const user = await newUser();
+      expect((await call('GET', user)).json()).toMatchObject({
+        reminderHour: 20,
+        reminderMinute: 0,
+        announcements: true,
+        announcementPushEnabled: false,
+      });
+      const combined = await call('PUT', user, {
+        reminderHour: 20,
+        reminderMinute: 35,
+        announcementPushEnabled: true,
+      });
+      expect(combined.statusCode).toBe(200);
+      expect(combined.json()).toMatchObject({
+        reminderMinute: 35,
+        announcements: true,
+        announcementPushEnabled: true,
+      });
+      expect(
+        (await call('PUT', user, { reminderMinute: 40 })).json(),
+      ).toMatchObject({
+        reminderMinute: 40,
+        announcementPushEnabled: true,
+      });
+      const off = await call('PUT', user, { announcements: false });
+      expect(off.json()).toMatchObject({
+        reminderMinute: 40,
+        announcements: false,
+        announcementPushEnabled: false,
+      });
+      expect(
+        (await call('PUT', user, { announcementPushEnabled: true })).statusCode,
+      ).toBe(400);
+      expect(
+        (await call('PUT', user, { announcements: true })).json(),
+      ).toMatchObject({
+        reminderMinute: 40,
+        announcements: true,
+        announcementPushEnabled: false,
+      });
+      for (const key of ['announcements', 'announcementPushEnabled']) {
+        expect((await call('PUT', user, { [key]: null })).statusCode).toBe(400);
+      }
+      const [consent, revoke] = await Promise.all([
+        call('PUT', user, {
+          reminderMinute: 45,
+          announcementPushEnabled: true,
+        }),
+        call('PUT', user, { announcements: false }),
+      ]);
+      expect([200, 400]).toContain(consent.statusCode);
+      expect(revoke.statusCode).toBe(200);
+      const final = (await call('GET', user)).json<Record<string, unknown>>();
+      expect(final).toMatchObject({
+        announcements: false,
+        announcementPushEnabled: false,
+      });
+      expect([40, 45]).toContain(final.reminderMinute);
+      expect(send).not.toHaveBeenCalled();
+    });
+
     it('replaces the old repeat schedule and executes a real minute worker without duplicate inbox or push', async () => {
       const service = new JournalReminderService(db, notifications);
       const other = new JournalReminderService(db, notifications);

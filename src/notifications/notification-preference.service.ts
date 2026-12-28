@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   notificationPreference,
@@ -56,8 +56,16 @@ export class NotificationPreferenceService {
   ): Promise<notificationPreference> {
     // Ensure a row exists, then patch only the provided fields.
     let existing = await this.getOrCreate(userId);
+    // Turning off service announcements also revokes the separate phone-alert
+    // opt-in. A later inbox re-enable must not silently reactivate phone alerts.
+    if (dto.announcements === false)
+      dto = { ...dto, announcementPushEnabled: false };
+    const changesAnnouncementConsent =
+      dto.announcements !== undefined ||
+      dto.announcementPushEnabled !== undefined;
 
     if (
+      !changesAnnouncementConsent &&
       dto.journalReminders !== true &&
       dto.reminderHour === undefined &&
       dto.reminderMinute === undefined
@@ -70,8 +78,19 @@ export class NotificationPreferenceService {
 
     // Only the category controls inbox reminder eligibility/scheduling. Master
     // alert changes neither reset the claim nor move the opt-in boundary.
-    // Preserve compare-and-swap for concurrent category/hour changes.
+    // Preserve compare-and-swap for concurrent category/hour changes and
+    // service-announcement consent. Revalidate consent after every failed CAS
+    // so a concurrent opt-out cannot turn an opt-in into a database CHECK error
+    // or allow an outdated implicit opt-in to proceed.
     for (let attempt = 0; attempt < 5; attempt += 1) {
+      if (
+        dto.announcementPushEnabled === true &&
+        !(dto.announcements ?? existing.announcements)
+      ) {
+        throw new BadRequestException(
+          'Enable service announcements before opting in to phone alerts',
+        );
+      }
       const remindersWereEnabled = existing.journalReminders;
       const remindersWillBeEnabled =
         dto.journalReminders ?? existing.journalReminders;
@@ -103,6 +122,12 @@ export class NotificationPreferenceService {
           userId,
           pushEnabled: existing.pushEnabled,
           journalReminders: existing.journalReminders,
+          ...(changesAnnouncementConsent
+            ? {
+                announcements: existing.announcements,
+                announcementPushEnabled: existing.announcementPushEnabled,
+              }
+            : {}),
           ...(dto.reminderHour !== undefined || dto.reminderMinute !== undefined
             ? {
                 reminderHour: existing.reminderHour,
@@ -176,6 +201,11 @@ export class NotificationPreferenceService {
     now: Date = new Date(),
   ): boolean {
     if (!pref.pushEnabled) return false;
+    if (
+      category === NotificationCategory.Announcement &&
+      !pref.announcementPushEnabled
+    )
+      return false;
 
     const key = CATEGORY_PREFERENCE_KEY[
       category

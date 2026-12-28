@@ -91,6 +91,8 @@ export interface InboxRecordInput {
   content: NotificationContent;
   fullText?: string;
   timezone?: string | null;
+  /** Inbox-only administrative announcements must not buzz the device. */
+  suppressHaptic?: boolean;
   /** Reminders own a persisted date lease; a stale worker must not create a
    * brand-new record after a category disable/re-enable replaced that lease. */
   reminderClaim?: { localDate: string; claimedAt: Date };
@@ -439,6 +441,25 @@ export class NotificationInboxService {
         const pref = await tx.notificationPreference.findUnique({
           where: { userId },
         });
+        // An administrative broadcast is not a trade event; users whose account
+        // was deleted/scheduled after preview are no longer recipients.
+        if (content.category === NotificationCategory.Announcement) {
+          await tx.$queryRaw`SELECT "id" FROM "user" WHERE "id" = ${userId} FOR SHARE`;
+          const active = await tx.user.findFirst({
+            where: { id: userId, deletedAt: null, deleteScheduledFor: null },
+            select: { id: true },
+          });
+          if (!active)
+            return {
+              created: false,
+              status: 'category_disabled' as const,
+              notificationId: null,
+              preference: null,
+              allowHaptic: false,
+              item: null,
+              ...(await this.counts(tx, userId, snapshot)),
+            };
+        }
         const key = CATEGORY_PREFERENCE_KEY[
           content.category
         ] as keyof notificationPreference;
@@ -470,6 +491,9 @@ export class NotificationInboxService {
           };
         }
         const allowHaptic =
+          !input.suppressHaptic &&
+          (content.category !== NotificationCategory.Announcement ||
+            pref?.announcementPushEnabled === true) &&
           pref?.pushEnabled !== false &&
           !isWithinQuietHours(
             pref?.quietHoursStart ?? null,

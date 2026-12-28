@@ -39,3 +39,25 @@ describe('reminderMinute validation', () => {
     expect(await validate(dto)).toEqual([]);
   });
 });
+
+describe('announcement consent validation', () => {
+  it.each(['announcements', 'announcementPushEnabled'])(
+    'allows omission and booleans but rejects explicit null and strings for %s',
+    async (key) => {
+      for (const valid of [true, false, undefined]) {
+        const dto = Object.assign(new UpdateNotificationPreferenceDto(), {
+          [key]: valid,
+        });
+        expect(await validate(dto)).toEqual([]);
+      }
+      for (const invalid of [null, 'true', 1]) {
+        const dto = Object.assign(new UpdateNotificationPreferenceDto(), {
+          [key]: invalid,
+        });
+        expect((await validate(dto)).map((error) => error.property)).toContain(
+          key,
+        );
+      }
+    },
+  );
+});

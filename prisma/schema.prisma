@@ -275,6 +275,8 @@ model user {
   emailVerificationTokenExpiry DateTime?
   currentEmailVerification     CurrentEmailVerification?
   pushTokens                   pushToken[]
+  broadcastRecipients          adminBroadcastRecipient[]
+  testBroadcasts               adminBroadcast[] @relation("BroadcastTestRecipient")
   notificationPreference       notificationPreference?
   notificationInboxState       notificationInboxState?
   notificationInboxItems       notificationInboxItem[]
@@ -334,6 +336,9 @@ model notificationPreference {
   journalRemindersEnabledAt DateTime @default(now())
   // Weekly behavioral-intelligence review push (Phase 2 Inc 3). On by default.
   behavioralReports     Boolean  @default(true)
+  // Service announcements are in-app by default. Device alerts require explicit opt-in.
+  announcements         Boolean  @default(true)
+  announcementPushEnabled Boolean @default(false)
   // Optional quiet-hours window in the user's local time, "HH:mm" 24h. When both
   // are set, non-urgent notifications are suppressed inside the window.
   quietHoursStart       String?
@@ -788,4 +793,54 @@ model tradeReflectionReceipt {
   createdAt DateTime @default(now())
 
   @@id([tradeId, requestId])
+}
+
+/// Environment-local, immutable administrative service announcement. Preview
+/// snapshots only recipient IDs; no email, push token, or notification copy is
+/// duplicated per recipient. An unconfirmed draft never sends.
+model adminBroadcast {
+  id                String                    @id
+  environment       String
+  createdBy         String
+  title             String
+  body              String
+  channel           String
+  audience          String                    @default("all")
+  testRecipientId   String?
+  testRecipient     user?                     @relation("BroadcastTestRecipient", fields: [testRecipientId], references: [id], onDelete: SetNull)
+  leaseToken        String?
+  leaseExpiresAt    DateTime?
+  scheduledAt       DateTime?
+  requestedSchedule DateTime?
+  status            String                    @default("draft")
+  recipientCount    Int
+  pushEligibleCount Int
+  previewExpiresAt  DateTime
+  confirmedAt       DateTime?
+  completedAt       DateTime?
+  createdAt         DateTime                  @default(now())
+  updatedAt         DateTime                  @updatedAt
+  recipients        adminBroadcastRecipient[]
+
+  @@index([environment, status, scheduledAt])
+  @@index([environment, createdAt])
+  @@index([testRecipientId])
+}
+
+model adminBroadcastRecipient {
+  broadcastId    String
+  userId         String
+  broadcast      adminBroadcast @relation(fields: [broadcastId], references: [id], onDelete: Cascade)
+  user           user           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  status         String         @default("pending")
+  attempts       Int            @default(0)
+  leaseToken     String?
+  leaseExpiresAt DateTime?
+  pushStatus     String?
+  pushAllowed    Boolean        @default(false)
+  updatedAt      DateTime       @updatedAt
+
+  @@id([broadcastId, userId])
+  @@index([broadcastId, status, leaseExpiresAt])
+  @@index([userId])
 }

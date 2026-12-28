@@ -460,7 +460,14 @@ integration('notification inbox (disposable PostgreSQL)', () => {
     const page = await inbox.list(user);
     expect(page.unreadCount).toBe(6);
     expect(new Set(page.items.map((item) => item.category))).toEqual(
-      new Set(Object.values(NotificationCategory)),
+      new Set([
+        NotificationCategory.TradeClosed,
+        NotificationCategory.CoachingReady,
+        NotificationCategory.DrawdownAlert,
+        NotificationCategory.GovernanceAlert,
+        NotificationCategory.JournalReminder,
+        NotificationCategory.BehavioralReport,
+      ]),
     );
     expect(send).toHaveBeenCalledTimes(6);
     const coach = page.items.find(
