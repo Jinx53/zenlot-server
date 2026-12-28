@@ -66,6 +66,7 @@ CREATE TABLE "importReceipt" (
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" TIMESTAMP(3) NOT NULL,
     "confirmedAt" TIMESTAMP(3),
+    "confirmedFromVersion" INTEGER,
     "completedAt" TIMESTAMP(3),
     "undoneAt" TIMESTAMP(3),
 

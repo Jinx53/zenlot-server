@@ -581,8 +581,13 @@ export class ImportService {
           const c = classes[i];
           const decision = decisions.get(item.id) ?? null;
           // A decision only survives while it still fits the row's state.
+          // A link approval names one manual trade: if the candidate changed
+          // (new clock rule, trade deleted), the new target needs approval.
+          const linkTargetChanged =
+            decision === 'link' && c.candidateTradeId !== item.candidateTradeId;
           const kept =
             decision &&
+            !linkTargetChanged &&
             (ALLOWED_DECISIONS[c.disposition]?.includes(decision) ?? false)
               ? decision
               : null;
@@ -630,13 +635,13 @@ export class ImportService {
     if (!this.config.commitEnabled)
       throw new ImportError(HttpStatus.FORBIDDEN, 'import_commit_disabled');
     const receipt = await this.owned(userId, receiptId);
+    // A retried confirm returns the same receipt, even after the worker has
+    // finished and bumped the version again.
     if (
-      [S.confirming, S.importing, S.completed].includes(
-        receipt.status as never,
-      ) &&
-      receipt.version === expectedVersion + 1
+      receipt.confirmedFromVersion === expectedVersion &&
+      receipt.version > expectedVersion
     ) {
-      return this.view(receipt); // repeated confirm returns the same result
+      return this.view(receipt);
     }
     if (
       !REVIEWABLE_STATUSES.includes(
@@ -682,6 +687,7 @@ export class ImportService {
       data: {
         status: S.confirming,
         confirmedAt: new Date(),
+        confirmedFromVersion: expectedVersion,
         version: { increment: 1 },
       },
     });

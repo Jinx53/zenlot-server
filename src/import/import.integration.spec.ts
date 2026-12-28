@@ -236,6 +236,10 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
     const done = await imports.getSession(userId, preview.receiptId);
     expect(done.status).toBe('COMPLETED');
     expect(done.counts).toMatchObject({ created: 529, linked: 1 });
+    // Retrying the original confirm after completion returns the same receipt.
+    await expect(
+      imports.confirm(userId, preview.receiptId, decided.version),
+    ).resolves.toMatchObject({ status: 'COMPLETED' });
 
     const importedTrades = await db.trade.findMany({
       where: { userId, brokerExecutionKey: { not: null } },
