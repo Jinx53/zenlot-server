@@ -595,6 +595,7 @@ export class ImportService {
           where: { receiptId, normalized: { not: Prisma.DbNull } },
           orderBy: { ordinal: 'asc' },
         });
+        const freshDecisions = new Set<string>();
         const decisions = new Map(
           items.map((i) => [i.id, i.decision as Decision | null]),
         );
@@ -637,6 +638,7 @@ export class ImportService {
             }
           }
           decisions.set(item.id, d.decision);
+          freshDecisions.add(item.id);
         }
         const open = items.filter(
           (i) =>
@@ -685,10 +687,18 @@ export class ImportService {
           // A decision only survives while it still fits the row's state.
           // A link approval names one manual trade: if the candidate changed
           // (new clock rule, trade deleted), the new target needs approval.
+          // A link carried over from an earlier review also names the trade
+          // as it was then: once the trader edits that trade, the edited
+          // version needs its own approval. A link chosen in this request
+          // approves the trade as it is now.
+          const decidedNow = freshDecisions.has(item.id);
           const linkTargetChanged =
             decision === 'link' &&
             (c.candidateTradeId !== item.candidateTradeId ||
-              c.reasonCode === MATCH_CURRENCY_DIFFERS);
+              c.reasonCode === MATCH_CURRENCY_DIFFERS ||
+              (!decidedNow &&
+                c.expectedTradeRevision?.getTime() !==
+                  item.expectedTradeRevision?.getTime()));
           // An approved partial close or re-import that now resembles a
           // manual trade keeps its approval while the trader decides the match
           // ('import' is never chosen on a possible match directly).

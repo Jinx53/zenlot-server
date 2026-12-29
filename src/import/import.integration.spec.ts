@@ -9,6 +9,7 @@ import type { QuoteGateway } from '../quote/quote.gateway';
 import { DrawdownService } from '../risk/drawdown.service';
 import { TradeLogService } from '../risk/trade-log.service';
 import { buildMt4Statement } from '../../test/fixtures/import/mt4-statement.fixture';
+import { ImportAccountCleanupService } from './import-account-cleanup.service';
 import { ImportPipelineService } from './import-pipeline.service';
 import { ImportProcessor } from './import.processor';
 import type { ImportConfig } from './import.config';
@@ -1006,6 +1007,53 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
       });
     });
 
+    it('drops a carried-over link once the trader edits that trade (review)', async () => {
+      const userId = await newUser();
+      const { html, n } = await brokerRow(userId, true);
+      const manual = await logManual(userId, n, 'closed_in_profit', 25);
+      const r = await reviewed(userId, html);
+      const [item] = (
+        await imports.listItems(userId, r.receiptId, {
+          disposition: 'possible_match',
+        })
+      ).items;
+      const linked = await imports.review(userId, r.receiptId, {
+        expectedVersion: r.version,
+        decisions: [{ itemId: item.id, decision: 'link' }],
+      });
+      // The trader edits the manual trade after approving the link, staying
+      // within matching tolerance.
+      await db.trade.update({
+        where: { id: manual.id },
+        data: { pnl: 26 },
+      });
+      // An unrelated review re-checks every row.
+      const later = await imports.review(userId, r.receiptId, {
+        expectedVersion: linked.version,
+        confirmAccount: true,
+      });
+      const row = await db.importItem.findUniqueOrThrow({
+        where: { id: item.id },
+      });
+      expect(row.disposition).toBe('possible_match');
+      expect(row.decision).toBeNull();
+      // Approving again approves the edited trade.
+      const again = await imports.review(userId, r.receiptId, {
+        expectedVersion: later.version,
+        decisions: [{ itemId: item.id, decision: 'link' }],
+      });
+      expect(
+        (await db.importItem.findUniqueOrThrow({ where: { id: item.id } }))
+          .decision,
+      ).toBe('link');
+      await imports.confirm(userId, r.receiptId, again.version);
+      await pipeline.commit(r.receiptId);
+      expect(
+        (await db.trade.findUniqueOrThrow({ where: { id: manual.id } }))
+          .brokerExecutionKey,
+      ).not.toBeNull();
+    });
+
     it('marks a linked neutral close as applying nothing and Undo clears it again', async () => {
       const userId = await newUser();
       const { html, n } = await brokerRow(userId, false);
@@ -1235,5 +1283,62 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
     });
     expect(receipt.status).toBe('COMPLETED');
     expect(receipt.counts).toMatchObject({ skipped: 1, previouslyRemoved: 0 });
+  });
+
+  describe('account deletion purge (review)', () => {
+    const cleanup = () =>
+      new ImportAccountCleanupService(
+        db,
+        (imports as unknown as { storage: LocalImportStorage }).storage,
+      );
+    const storage = () =>
+      (imports as unknown as { storage: LocalImportStorage }).storage;
+
+    it('leaves a restored account’s imports alone when a stale job runs', async () => {
+      const userId = await newUser();
+      const { html } = buildMt4Statement({ closedTrades: 3 });
+      const session = await upload(userId, html);
+      const before = await db.importReceipt.findUniqueOrThrow({
+        where: { id: session.receiptId },
+      });
+      expect(before.storageKey).not.toBeNull();
+      // Deletion was scheduled, then cancelled; the job survived.
+      await db.user.update({
+        where: { id: userId },
+        data: { deletedAt: null, deleteScheduledFor: null },
+      });
+      await expect(cleanup().purgeUser(userId)).resolves.toBe(false);
+      const after = await db.importReceipt.findUniqueOrThrow({
+        where: { id: session.receiptId },
+      });
+      expect(after.status).toBe(before.status);
+      expect(after.storageKey).toBe(before.storageKey);
+      await expect(storage().get(before.storageKey!)).resolves.toBeTruthy();
+    });
+
+    it('stops imports and erases reports of an account due for deletion', async () => {
+      const userId = await newUser();
+      const { html } = buildMt4Statement({ closedTrades: 3 });
+      const session = await upload(userId, html);
+      const key = (
+        await db.importReceipt.findUniqueOrThrow({
+          where: { id: session.receiptId },
+        })
+      ).storageKey!;
+      await db.user.update({
+        where: { id: userId },
+        data: {
+          deletedAt: new Date(Date.now() - 60_000),
+          deleteScheduledFor: new Date(Date.now() - 1_000),
+        },
+      });
+      await expect(cleanup().purgeUser(userId)).resolves.toBe(true);
+      const after = await db.importReceipt.findUniqueOrThrow({
+        where: { id: session.receiptId },
+      });
+      expect(after.status).toBe('CANCELLED');
+      expect(after.storageKey).toBeNull();
+      await expect(storage().get(key)).rejects.toBeTruthy();
+    });
   });
 });
