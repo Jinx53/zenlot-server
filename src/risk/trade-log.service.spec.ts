@@ -1506,7 +1506,9 @@ describe('TradeLogService.deleteTrade', () => {
     expect(applyBalanceDelta).not.toHaveBeenCalled();
   });
 
-  it('needs no review for a legacy close with no P&L', async () => {
+  // Recorded unknown evidence asks for review whatever the shown result: a
+  // later broker link can set that result to zero (SCRUM-94 review).
+  it('asks for review for a legacy close even when it shows no P&L', async () => {
     const { service } = makeService({
       findFirst: jest.fn().mockResolvedValue({
         ...applied,
@@ -1517,7 +1519,8 @@ describe('TradeLogService.deleteTrade', () => {
     });
 
     await expect(service.deleteTrade('u1', 't1')).resolves.toMatchObject({
-      balanceReviewRequired: false,
+      balanceReversed: false,
+      balanceReviewRequired: true,
     });
   });
 
