@@ -241,6 +241,76 @@ describe('parseMt4Statement edge cases', () => {
     expect(() => parseMt4Statement(deep)).toThrow('document_too_deep');
   });
 
+  it('preserves implicit HTML table end tags and row/cell title markers', () => {
+    const { html } = buildMt4Statement({
+      closedTrades: 2,
+      extraClosedRows: [closed('950', {}, 'to #951 [tp]')],
+    });
+    const expected = parseMt4Statement(html);
+    expect(parseMt4Statement(html.replace(/<\/td>|<\/tr>/gi, ''))).toEqual(
+      expected,
+    );
+    expect(expected.closedTrades.find((t) => t.ticket === '950')).toMatchObject(
+      {
+        partialClose: true,
+        exitReason: 'tp',
+      },
+    );
+  });
+
+  it('preserves inner-table text, company heading text and inert template behavior', () => {
+    const { html } = buildMt4Statement({
+      closedTrades: 2,
+      extraClosedRows: [
+        closed('956', {
+          item: 'eur<table><tr><td>usd</td></tr></table>',
+        }),
+      ],
+    });
+    const result = parseMt4Statement(html);
+    expect(result.closedTrades.find((t) => t.ticket === '956')?.symbol).toBe(
+      'eurusd',
+    );
+    const companyTable = html.replace(
+      'Sample Broker Ltd',
+      '<table><tr><td>Sample Broker Ltd</td></tr></table>',
+    );
+    expect(parseMt4Statement(companyTable).header.company).toBe(
+      'Sample Broker Ltd',
+    );
+    const template = html.replace(
+      '</body>',
+      '<template><table>' +
+        '<tr><td>ignored</td></tr>'.repeat(100) +
+        '</table></template></body>',
+    );
+    expect(
+      parseMt4Statement(template, {
+        maxRows: result.scannedRows,
+        maxCellsPerRow: 32,
+        maxDepth: 256,
+      }),
+    ).toEqual(result);
+  });
+
+  it('checks document-relative depth even after a row is compacted', () => {
+    const { html } = buildMt4Statement({
+      closedTrades: 1,
+      extraClosedRows: [
+        closed('957', {
+          item: '<div>'.repeat(30) + 'eurusd' + '</div>'.repeat(30),
+        }),
+      ],
+    });
+    expect(() =>
+      parseMt4Statement(html, {
+        maxRows: 10000,
+        maxCellsPerRow: 32,
+        maxDepth: 32,
+      }),
+    ).toThrow('document_too_deep');
+  });
+
   it('treats hostile markup as text and fetches nothing', () => {
     const { html } = buildMt4Statement({
       closedTrades: 1,
