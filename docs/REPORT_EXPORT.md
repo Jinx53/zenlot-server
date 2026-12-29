@@ -89,7 +89,9 @@ the trader gets a short email saying why and what to try.
   the account is unchanged, and sends nothing otherwise. A download is
   refused, and the file deleted, if the email or `authVersion` changed, the
   email is unverified, or deletion has started, so a link doesn't come back
-  if the email is changed back. Problem emails go to the account's address as
+  if the email is changed back. The status endpoints report `linkUsable` and
+  `linkEndedReason` (`expired`, `email_changed`, `access_changed`) from the
+  same checks as the download. Problem emails go to the account's address as
   it is when they are sent. The sweep only fails an export in the exact state
   it read.
 - **Memory is bounded.** Before reading, the database measures the full

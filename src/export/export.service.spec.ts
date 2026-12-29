@@ -453,44 +453,66 @@ const generating = (overrides: Rec = {}) => ({
 
 describe('ExportService.generate', () => {
   it('stores the file, emails a signed link and schedules its deletion', async () => {
-    const { service, prisma, storage, email, queue } = setup();
-    prisma.reportExport.seed(generating());
-    await service.generate(EXPORT, false);
+    // A fixed clock: the job's delay is exactly what is left of the link.
+    jest.useFakeTimers({
+      now: new Date('2026-12-29T12:00:00Z'),
+      doNotFake: [
+        'setTimeout',
+        'clearTimeout',
+        'setInterval',
+        'clearInterval',
+        'setImmediate',
+        'clearImmediate',
+        'nextTick',
+        'queueMicrotask',
+        'hrtime',
+        'performance',
+      ],
+    });
+    try {
+      const { service, prisma, storage, email, queue } = setup();
+      prisma.reportExport.seed(generating());
+      await service.generate(EXPORT, false);
 
-    const [key] = storage.put.mock.calls[0] as [string, Buffer];
-    expect(key).toMatch(KEY);
-    const lease = key.split('/')[2].replace('.xlsx', '');
-    expect(queue.add).toHaveBeenCalledWith(
-      'expire',
-      { exportId: EXPORT, objectKey: key },
-      expect.objectContaining({ jobId: `${EXPORT}__expire__${lease}` }),
-    );
-    // What is left of the 24-hour link when the job is scheduled.
-    const { delay } = queue.add.mock.calls[0][2] as { delay: number };
-    expect(delay).toBeLessThanOrEqual(24 * 3_600_000);
-    expect(delay).toBeGreaterThan(24 * 3_600_000 - 60_000);
-    const [to, details] = email.sendReportExportReady.mock.calls[0];
-    expect(to).toBe('trader@example.com');
-    expect(details).toMatchObject({
-      reportNames: ['Historique des trades', 'Calendrier'],
-      language: 'fr',
-      fromDate: '2026-12-01',
-    });
-    expect(details.downloadUrl).toMatch(
-      new RegExp(
-        `^https://api\\.zenlot\\.net/export/v1/download\\?token=${EXPORT}\\.\\d+\\.`,
-      ),
-    );
-    const expiresIn = details.expiresAt.getTime() - Date.now();
-    expect(expiresIn).toBeGreaterThan(24 * 3_600_000 - 60_000);
-    expect(prisma.reportExport.rows.get(EXPORT)).toMatchObject({
-      status: S.sent,
-      errorCode: null,
-      objectKey: key,
-      leaseToken: lease,
-      recipientHash: recipientHash(SECRET, 'trader@example.com'),
-      recipientAuthVersion: 0,
-    });
+      const [key] = storage.put.mock.calls[0] as [string, Buffer];
+      expect(key).toMatch(KEY);
+      const lease = key.split('/')[2].replace('.xlsx', '');
+      expect(queue.add).toHaveBeenCalledWith(
+        'expire',
+        { exportId: EXPORT, objectKey: key },
+        expect.objectContaining({ jobId: `${EXPORT}__expire__${lease}` }),
+      );
+      const { delay } = queue.add.mock.calls[0][2] as { delay: number };
+      const saved = prisma.reportExport.rows.get(EXPORT)!;
+      expect((saved.expiresAt as Date).toISOString()).toBe(
+        '2026-12-30T12:00:00.000Z',
+      );
+      expect(delay).toBe(24 * 3_600_000);
+      const [to, details] = email.sendReportExportReady.mock.calls[0];
+      expect(to).toBe('trader@example.com');
+      expect(details).toMatchObject({
+        reportNames: ['Historique des trades', 'Calendrier'],
+        language: 'fr',
+        fromDate: '2026-12-01',
+      });
+      expect(details.downloadUrl).toMatch(
+        new RegExp(
+          `^https://api\\.zenlot\\.net/export/v1/download\\?token=${EXPORT}\\.\\d+\\.`,
+        ),
+      );
+      const expiresIn = details.expiresAt.getTime() - Date.now();
+      expect(expiresIn).toBeGreaterThan(24 * 3_600_000 - 60_000);
+      expect(prisma.reportExport.rows.get(EXPORT)).toMatchObject({
+        status: S.sent,
+        errorCode: null,
+        objectKey: key,
+        leaseToken: lease,
+        recipientHash: recipientHash(SECRET, 'trader@example.com'),
+        recipientAuthVersion: 0,
+      });
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('deletes the file when the email is refused', async () => {
@@ -913,6 +935,8 @@ describe('ExportService.download', () => {
       (o: Rec) => (o.email = 'new@example.com'),
       (o: Rec) => (o.deletedAt = new Date()),
       (o: Rec) => (o.emailVerified = false),
+      // Same address, new sign-in details (password change or email away and back).
+      (o: Rec) => (o.authVersion = 1),
     ]) {
       const { service, prisma, storage, owner } = setup();
       const expiresAt = future();
@@ -928,6 +952,87 @@ describe('ExportService.download', () => {
         errorCode: 'export_link_revoked',
       });
     }
+  });
+
+  it('tells the app whether an issued link still works, by the same checks as the download', async () => {
+    const cases: [string, (o: Rec) => void, Rec, Rec][] = [
+      [
+        'a working link',
+        () => {},
+        {},
+        { linkUsable: true, linkEndedReason: null, sentToCurrentEmail: true },
+      ],
+      [
+        'new sign-in details at the same address',
+        (o) => (o.authVersion = 2),
+        { recipientAuthVersion: 1 },
+        {
+          linkUsable: false,
+          linkEndedReason: 'access_changed',
+          sentToCurrentEmail: true,
+        },
+      ],
+      [
+        'an email changed away and back',
+        (o) => (o.authVersion = 2),
+        {},
+        {
+          linkUsable: false,
+          linkEndedReason: 'access_changed',
+          sentToCurrentEmail: true,
+        },
+      ],
+      [
+        'a new address',
+        (o) => (o.email = 'new@example.com'),
+        {},
+        {
+          linkUsable: false,
+          linkEndedReason: 'email_changed',
+          sentToCurrentEmail: false,
+        },
+      ],
+      [
+        'a link past its 24 hours',
+        () => {},
+        { expiresAt: new Date(Date.now() - 1_000) },
+        { linkUsable: false, linkEndedReason: 'expired' },
+      ],
+      [
+        'a deleted file',
+        () => {},
+        { objectDeletedAt: new Date() },
+        { linkUsable: false, linkEndedReason: 'expired' },
+      ],
+    ];
+    for (const [label, change, row, expected] of cases) {
+      const { service, prisma, owner } = setup();
+      const expiresAt = future();
+      prisma.reportExport.seed(issued({ expiresAt, ...row }));
+      change(owner);
+      expect({ label, ...(await service.status(USER, EXPORT)) }).toMatchObject({
+        label,
+        ...expected,
+      });
+      // Where the status says the link works, it downloads; where not, it doesn't.
+      const out = await service.download(
+        signExportToken(SECRET, EXPORT, (row.expiresAt as Date) ?? expiresAt),
+      );
+      expect({ label, kind: out.kind }).toEqual({
+        label,
+        kind: expected.linkUsable ? 'redirect' : 'page',
+      });
+    }
+  });
+
+  it('has no link state before a link is issued', async () => {
+    const { service, prisma } = setup();
+    prisma.reportExport.seed({ status: S.queued });
+    expect(await service.status(USER, EXPORT)).toMatchObject({
+      linkUsable: null,
+      linkEndedReason: null,
+      sentToCurrentEmail: null,
+    });
   });
 
   it('shows the expired page in the export language', async () => {

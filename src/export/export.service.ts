@@ -107,6 +107,23 @@ export const exportFilename = (range: Range) =>
  * a signed link to the account's verified address only. The link resolves
  * here to a short-lived storage URL, or to a page offering a new export.
  */
+/** What decides whether an issued link still works, besides the export itself. */
+const LINK_USER = {
+  email: true,
+  emailVerified: true,
+  deletedAt: true,
+  authVersion: true,
+} as const;
+type LinkUser = {
+  email: string;
+  emailVerified: boolean;
+  deletedAt: Date | null;
+  authVersion: number;
+};
+type LinkState =
+  | { usable: true }
+  | { usable: false; reason: 'expired' | 'email_changed' | 'access_changed' };
+
 @Injectable()
 export class ExportService {
   /** Ledger records looked at per page, and pages per sweep. */
@@ -401,7 +418,51 @@ export class ExportService {
         { retryAfterSeconds: 60 },
       );
     }
-    return this.view(created, user.email);
+    return this.view(created, null, user.email);
+  }
+
+  /**
+   * Whether an issued link still downloads, and why not. The download uses
+   * these same checks, so the status never says a link works when it won't.
+   * Null when no link was issued.
+   */
+  private linkState(
+    row: {
+      status: string;
+      publishedAt?: Date | null;
+      objectKey?: string | null;
+      objectDeletedAt?: Date | null;
+      expiresAt: Date | null;
+      recipientHash?: string | null;
+      recipientAuthVersion?: number | null;
+    },
+    user: LinkUser,
+    now = new Date(),
+  ): LinkState | null {
+    if (!row.publishedAt || !this.config.linkSecret) return null;
+    const issued = row.status === S.sent || row.status === S.generating;
+    if (
+      !issued ||
+      !row.objectKey ||
+      row.objectDeletedAt ||
+      !row.expiresAt ||
+      row.expiresAt <= now
+    ) {
+      return { usable: false, reason: 'expired' };
+    }
+    if (
+      row.recipientHash !== recipientHash(this.config.linkSecret, user.email)
+    ) {
+      return { usable: false, reason: 'email_changed' };
+    }
+    if (
+      user.deletedAt ||
+      !user.emailVerified ||
+      user.authVersion !== row.recipientAuthVersion
+    ) {
+      return { usable: false, reason: 'access_changed' };
+    }
+    return { usable: true };
   }
 
   private view(
@@ -420,10 +481,16 @@ export class ExportService {
       tooLargeReason?: string | null;
       tooLargeMeasured?: number | null;
       tooLargeLimit?: number | null;
+      objectKey?: string | null;
+      objectDeletedAt?: Date | null;
+      recipientAuthVersion?: number | null;
     },
-    email: string,
+    /** The account now; null for a request just accepted, which has no link yet. */
+    user: LinkUser | null,
+    email: string = user?.email ?? '',
   ) {
     const range = { from: row.fromDate, to: row.toDate };
+    const link = user ? this.linkState(row, user) : null;
     return {
       id: row.id,
       status: row.status,
@@ -435,12 +502,15 @@ export class ExportService {
       maxRows: this.config.maxRows,
       // The account's current address: where the next export goes.
       email,
-      // For an issued link: whether it went to that same address. A link
-      // sent before an email change no longer works.
+      // For an issued link: whether it went to that same address.
       sentToCurrentEmail:
         row.publishedAt && row.recipientHash && this.config.linkSecret
           ? row.recipientHash === recipientHash(this.config.linkSecret, email)
           : null,
+      // For an issued link: whether it still downloads, by the same checks
+      // as the download itself, and why not.
+      linkUsable: link ? link.usable : null,
+      linkEndedReason: link && !link.usable ? link.reason : null,
       createdAt: row.createdAt,
       expiresAt: row.expiresAt,
       linkHours: EXPORT_LINK_TTL_MS / 3_600_000,
@@ -481,10 +551,10 @@ export class ExportService {
   async status(userId: string, exportId: string) {
     const row = await this.prisma.reportExport.findFirst({
       where: { id: exportId, userId },
-      include: { user: { select: { email: true } } },
+      include: { user: { select: LINK_USER } },
     });
     if (!row) throw new ExportError(HttpStatus.NOT_FOUND, 'export_not_found');
-    return this.view(row, row.user.email);
+    return this.view(row, row.user);
   }
 
   /** The newest export, so the screen can show one still in progress. */
@@ -492,9 +562,9 @@ export class ExportService {
     const row = await this.prisma.reportExport.findFirst({
       where: { userId },
       orderBy: { createdAt: 'desc' },
-      include: { user: { select: { email: true } } },
+      include: { user: { select: LINK_USER } },
     });
-    return row ? this.view(row, row.user.email) : null;
+    return row ? this.view(row, row.user) : null;
   }
 
   /**
@@ -1166,14 +1236,7 @@ export class ExportService {
     const row = await this.prisma.reportExport.findUnique({
       where: { id: check.exportId },
       include: {
-        user: {
-          select: {
-            email: true,
-            emailVerified: true,
-            deletedAt: true,
-            authVersion: true,
-          },
-        },
+        user: { select: LINK_USER },
       },
     });
     if (!row) return { kind: 'page', page: 'expired', language: null };
@@ -1191,15 +1254,10 @@ export class ExportService {
     ) {
       return { kind: 'page', page: 'expired', language: row.language };
     }
-    // The link belongs to the address it went to. If the account's email
-    // changed, or the account is being deleted, it stops working for good.
-    if (
-      row.user.deletedAt ||
-      !row.user.emailVerified ||
-      row.user.authVersion !== row.recipientAuthVersion ||
-      row.recipientHash !==
-        recipientHash(this.config.linkSecret, row.user.email)
-    ) {
+    // The link belongs to the address it went to and the account as it was.
+    // If the email or sign-in details changed, or the account is being
+    // deleted, it stops working for good.
+    if (!this.linkState(row, row.user)?.usable) {
       await this.revoke(row.id, row.objectKey);
       return { kind: 'page', page: 'expired', language: row.language };
     }
