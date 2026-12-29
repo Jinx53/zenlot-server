@@ -482,6 +482,17 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
     ).toMatchObject({ plainText: 'saved while undoing' });
     planSpy.mockRestore();
 
+    // Later previews still show the kept trade as a conflict (review).
+    const shown = await undo.preview(userId, first.receiptId);
+    expect(shown).toMatchObject({ remove: 0, restore: 0 });
+    expect(shown.conflicts).toEqual([
+      expect.objectContaining({
+        itemId: target.id,
+        action: 'remove',
+        reason: 'edited_after_import',
+      }),
+    ]);
+
     // Repeating Undo keeps reporting the conflict still in place.
     const current = await db.importReceipt.findUniqueOrThrow({
       where: { id: first.receiptId },

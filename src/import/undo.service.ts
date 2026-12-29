@@ -74,7 +74,10 @@ export class ImportUndoService {
     receiptId: string,
   ) {
     const items = await db.importItem.findMany({
-      where: { receiptId, disposition: { in: ['created', 'linked'] } },
+      where: {
+        receiptId,
+        disposition: { in: ['created', 'linked', 'undo_conflict'] },
+      },
       orderBy: { ordinal: 'asc' },
     });
     const trades = await db.trade.findMany({
@@ -93,8 +96,23 @@ export class ImportUndoService {
     });
     const byId = new Map(trades.map((t) => [t.id, t]));
     return items.map((item): UndoPlanItem => {
+      // A link keeps the manual values it replaced; a created trade has none.
       const action: UndoAction =
-        item.disposition === 'created' ? 'remove' : 'restore';
+        item.disposition === 'linked' ||
+        (item.disposition === 'undo_conflict' && item.priorValues !== null)
+          ? 'restore'
+          : 'remove';
+      // An earlier Undo kept this trade: it stays kept, and every later
+      // preview and retry says so instead of showing zero conflicts.
+      if (item.disposition === 'undo_conflict') {
+        return {
+          itemId: item.id,
+          tradeId: item.tradeId,
+          action,
+          outcome: 'conflict',
+          reason: item.reasonCode,
+        };
+      }
       const trade = item.tradeId ? byId.get(item.tradeId) : undefined;
       if (!trade)
         return {
