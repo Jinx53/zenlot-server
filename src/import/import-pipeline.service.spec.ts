@@ -29,39 +29,49 @@ describe('ImportPipelineService parser startup', () => {
       leaseOwner: null as string | null,
     };
     let loseLease = false;
-    const updateMany = jest.fn(async ({ where, data }) => {
-      if (where.OR) {
-        if (
-          ![S.queued, S.failedRetryable].includes(row.status as typeof S.queued)
-        )
-          return { count: 0 };
-        row.attempts++;
-      } else if (
-        where.leaseOwner &&
-        (loseLease || row.leaseOwner !== where.leaseOwner)
-      ) {
-        return { count: 0 };
-      }
-      for (const field of [
-        'status',
-        'storageKey',
-        'lastErrorCode',
-        'leaseOwner',
-      ] as const) {
-        if (field in data) Object.assign(row, { [field]: data[field] });
-      }
-      return { count: 1 };
-    });
+    const updateMany = jest.fn(
+      ({
+        where,
+        data,
+      }: {
+        where: { OR?: unknown; leaseOwner?: string };
+        data: Partial<typeof row>;
+      }) => {
+        if (where.OR) {
+          if (
+            ![S.queued, S.failedRetryable].includes(
+              row.status as typeof S.queued,
+            )
+          )
+            return Promise.resolve({ count: 0 });
+          row.attempts++;
+        } else if (
+          where.leaseOwner &&
+          (loseLease || row.leaseOwner !== where.leaseOwner)
+        ) {
+          return Promise.resolve({ count: 0 });
+        }
+        for (const field of [
+          'status',
+          'storageKey',
+          'lastErrorCode',
+          'leaseOwner',
+        ] as const) {
+          if (field in data) Object.assign(row, { [field]: data[field] });
+        }
+        return Promise.resolve({ count: 1 });
+      },
+    );
     const prisma = {
       importReceipt: {
         updateMany,
-        findUniqueOrThrow: jest.fn(async () => ({ ...row })),
-        findUnique: jest.fn(async () => ({ ...row })),
+        findUniqueOrThrow: jest.fn(() => Promise.resolve({ ...row })),
+        findUnique: jest.fn(() => Promise.resolve({ ...row })),
       },
     };
     const storage = {
-      get: jest.fn(async () => bytes),
-      delete: jest.fn(async () => undefined),
+      get: jest.fn(() => Promise.resolve(bytes)),
+      delete: jest.fn(() => Promise.resolve(undefined)),
     };
     const config = {
       maxRows: 10000,
@@ -127,9 +137,10 @@ describe('ImportPipelineService parser startup', () => {
         },
         'savePreview',
       )
-      .mockImplementation(async () => {
+      .mockImplementation(() => {
         row.status = S.previewReady;
         row.lastErrorCode = null;
+        return Promise.resolve();
       });
     await service.parse(id);
     expect(parser).toHaveBeenCalledTimes(2);
@@ -185,9 +196,9 @@ describe('ImportPipelineService parser startup', () => {
     const { service, storage, row, loseLease } = setup();
     jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
     row.attempts = 2;
-    parser.mockImplementationOnce(async () => {
+    parser.mockImplementationOnce(() => {
       loseLease();
-      return { ok: false, code: 'parser_unavailable' };
+      return Promise.resolve({ ok: false, code: 'parser_unavailable' });
     });
     await service.parse(id);
     expect(storage.delete).not.toHaveBeenCalled();
