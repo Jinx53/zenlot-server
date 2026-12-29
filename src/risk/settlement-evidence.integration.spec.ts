@@ -10,6 +10,7 @@ import type { EvaluationService } from '../evaluation/evaluation.service';
 import type { PostTradeGradingService } from '../evaluation/post-trade-grading.service';
 import type { QuoteGateway } from '../quote/quote.gateway';
 import type { Queue } from 'bullmq';
+import { TradeService } from '../trade/trade.service';
 
 // Runs only against a disposable local PostgreSQL:
 // SETTLEMENT_INTEGRATION=1 DATABASE_URL=postgresql://postgres:local_test_only@127.0.0.1:<port>/postgres
@@ -212,6 +213,106 @@ integration('settlement evidence with disposable PostgreSQL (SCRUM-94)', () => {
     expect(await balance(second.userId)).toEqual({
       profile: 10000,
       drawdown: 10000,
+    });
+  });
+
+  describe('generic edits and reopening (SCRUM-94 review)', () => {
+    const trades = () =>
+      new TradeService(db, {} as RiskCalculationService, service);
+    const snapshot = (tradeId: string) =>
+      db.trade.findUniqueOrThrow({ where: { id: tradeId } });
+
+    it('refuses a neutral close read before a concurrent realized close', async () => {
+      const { userId, tradeId } = await setup();
+      const svc = trades();
+      const stale = await snapshot(tradeId);
+      // The realized close lands while the neutral PUT is in flight.
+      await service.closeTrade(userId, tradeId, 1.105);
+      jest
+        .spyOn(svc, 'findOneForUser')
+        .mockResolvedValueOnce({ ...stale, journalCount: 0 } as never);
+      await expect(
+        svc.updateForUser(tradeId, userId, { status: 'closed' } as never),
+      ).rejects.toMatchObject({ response: { code: 'TRADE_CHANGED' } });
+      const row = await snapshot(tradeId);
+      expect(row.settlementState).toBe('verified_applied');
+      expect(Number(row.settledPnl)).toBe(100);
+      await expect(service.deleteTrade(userId, tradeId)).resolves.toMatchObject(
+        {
+          balanceReversed: true,
+        },
+      );
+      expect(await balance(userId)).toEqual({
+        profile: 10000,
+        drawdown: 10000,
+      });
+    });
+
+    it('refuses a stale open edit after a concurrent realized close', async () => {
+      const { userId, tradeId } = await setup();
+      const svc = trades();
+      const stale = await snapshot(tradeId);
+      await service.closeTrade(userId, tradeId, 1.105);
+      jest
+        .spyOn(svc, 'findOneForUser')
+        .mockResolvedValueOnce({ ...stale, journalCount: 0 } as never);
+      await expect(
+        svc.updateForUser(tradeId, userId, {
+          status: 'open',
+          plainText: 'stale note',
+        } as never),
+      ).rejects.toMatchObject({ response: { code: 'TRADE_CHANGED' } });
+      const row = await snapshot(tradeId);
+      expect(row.status).toBe('closed_in_profit');
+      expect(row.settlementState).toBe('verified_applied');
+    });
+
+    it('never settles twice through settled, neutral, open and settled again', async () => {
+      const { userId, tradeId } = await setup();
+      const svc = trades();
+      await service.closeTrade(userId, tradeId, 1.105);
+      await svc.updateForUser(tradeId, userId, { status: 'closed' } as never);
+      const relabelled = await snapshot(tradeId);
+      expect(relabelled.settlementState).toBe('verified_applied');
+      await expect(
+        svc.updateForUser(tradeId, userId, { status: 'open' } as never),
+      ).rejects.toThrow('Cannot reopen a settled trade');
+      expect(await balance(userId)).toEqual({
+        profile: 10100,
+        drawdown: 10100,
+      });
+      await expect(service.deleteTrade(userId, tradeId)).resolves.toMatchObject(
+        {
+          balanceReversed: true,
+        },
+      );
+      expect(await balance(userId)).toEqual({
+        profile: 10000,
+        drawdown: 10000,
+      });
+    });
+
+    it('never reopens a legacy close whose settlement is unknown', async () => {
+      const { userId, tradeId } = await setup();
+      await db.trade.update({
+        where: { id: tradeId },
+        data: { status: 'closed', settlementState: 'legacy_unknown', pnl: 100 },
+      });
+      await expect(
+        trades().updateForUser(tradeId, userId, { status: 'open' } as never),
+      ).rejects.toThrow('Cannot reopen a settled trade');
+      expect((await snapshot(tradeId)).settlementState).toBe('legacy_unknown');
+    });
+
+    it('still reopens a neutral close that applied nothing', async () => {
+      const { userId, tradeId } = await setup();
+      const svc = trades();
+      await svc.updateForUser(tradeId, userId, { status: 'closed' } as never);
+      const reopened = await svc.updateForUser(tradeId, userId, {
+        status: 'open',
+      } as never);
+      expect(reopened.status).toBe('open');
+      expect(reopened.settlementState).toBeNull();
     });
   });
 });
