@@ -40,6 +40,9 @@ function matches(r: Rec, where: Rec): boolean {
     if (v !== null && typeof v === 'object') {
       const op = v as Rec;
       if ('in' in op) return (op.in as unknown[]).includes(cur);
+      if ('isEmpty' in op) {
+        return (((cur as unknown[] | null) ?? []).length === 0) === op.isEmpty;
+      }
       if ('not' in op) return cur !== op.not;
       if ('lt' in op) return cur !== null && (cur as Date) < (op.lt as Date);
       if ('lte' in op) return cur !== null && (cur as Date) <= (op.lte as Date);
@@ -52,10 +55,14 @@ function matches(r: Rec, where: Rec): boolean {
 
 function apply(r: Rec, data: Rec) {
   for (const [k, v] of Object.entries(data)) {
-    r[k] =
-      v !== null && typeof v === 'object' && 'increment' in (v as Rec)
-        ? ((r[k] as number) ?? 0) + ((v as Rec).increment as number)
-        : v;
+    const op = v !== null && typeof v === 'object' ? (v as Rec) : null;
+    if (op && 'increment' in op) {
+      r[k] = ((r[k] as number) ?? 0) + (op.increment as number);
+    } else if (op && 'push' in op) {
+      r[k] = [...((r[k] as unknown[]) ?? []), op.push];
+    } else {
+      r[k] = v;
+    }
   }
 }
 
@@ -77,6 +84,10 @@ const BLANK_EXPORT: Rec = {
   claimedAt: null,
   publishedAt: null,
   recipientHash: null,
+  pendingKeys: [],
+  tooLargeReason: null,
+  tooLargeMeasured: null,
+  tooLargeLimit: null,
   createdAt: new Date(),
   completedAt: null,
   expiresAt: null,
@@ -138,6 +149,7 @@ function setup(cfg = config()) {
     language: 'en',
     deletedAt: null,
   };
+  const reportExport = exportTable(() => ({ ...owner }));
   const prisma = {
     user: {
       findUnique: jest.fn(() => Promise.resolve({ ...owner })),
@@ -150,9 +162,19 @@ function setup(cfg = config()) {
       count: jest.fn().mockResolvedValue(2),
       findMany: jest.fn().mockResolvedValue([journal()]),
     },
-    reportExport: exportTable(() => ({ ...owner })),
+    reportExport,
     $queryRaw: jest.fn().mockResolvedValue([]),
-    $executeRaw: jest.fn().mockResolvedValue(0),
+    // Handles the cleanup list's array_remove; other raw SQL is a lock.
+    $executeRaw: jest.fn((sql: TemplateStringsArray, ...values: unknown[]) => {
+      if (sql.join('').includes('array_remove')) {
+        const [key, id] = values as [string, string];
+        const r = reportExport.rows.get(id);
+        if (r)
+          r.pendingKeys = (r.pendingKeys as string[]).filter((k) => k !== key);
+        return Promise.resolve(r ? 1 : 0);
+      }
+      return Promise.resolve(0);
+    }),
     $transaction: jest.fn(),
   };
   prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) =>
@@ -1001,5 +1023,163 @@ describe('ExportService cleanup', () => {
     prisma.reportExport.seed({ status: S.sent, objectKey: KEY_A });
     await service.purgeUser(USER);
     expect(storage.delete).toHaveBeenCalledWith(KEY_A);
+  });
+});
+
+describe('ExportService size refusals', () => {
+  it('records which limit stopped the export, and shows it with a way forward', async () => {
+    const cases: [ExportConfig, Rec, Rec][] = [
+      [
+        config({ maxRows: 1 }),
+        { tooLargeReason: 'rows', tooLargeMeasured: 2, tooLargeLimit: 1 },
+        { limitKind: 'rows', rowCount: 2 },
+      ],
+      [
+        config({ maxTextChars: 5 }),
+        { tooLargeReason: 'text', tooLargeLimit: 5 },
+        { limitKind: 'text', rowCount: undefined },
+      ],
+      [
+        config({ maxBytes: 2_000 }),
+        { tooLargeReason: 'bytes', tooLargeLimit: 2_000 },
+        { limitKind: 'bytes', maxBytes: 2_000, rowCount: undefined },
+      ],
+    ];
+    for (const [cfg, stored, emailed] of cases) {
+      const { service, prisma, email } = setup(cfg);
+      prisma.reportExport.seed(generating());
+      prisma.trade.findMany.mockResolvedValue([trade(), trade()]);
+      await service.generate(EXPORT, false);
+      const saved = prisma.reportExport.rows.get(EXPORT)!;
+      expect(saved).toMatchObject({ status: S.tooLarge, ...stored });
+      expect(saved.tooLargeMeasured as number).toBeGreaterThan(
+        saved.tooLargeLimit as number,
+      );
+      expect(email.sendReportExportProblem).toHaveBeenCalledWith(
+        'trader@example.com',
+        expect.objectContaining({ reason: 'too_large', ...emailed }),
+      );
+      const view = await service.status(USER, EXPORT);
+      expect(view.tooLarge).toMatchObject({
+        reason: stored.tooLargeReason,
+        limit: stored.tooLargeLimit,
+        atLeast: saved.tooLargeMeasured,
+      });
+    }
+  });
+
+  it('suggests a range that fits from the receipt’s own dates', async () => {
+    const { service, prisma } = setup();
+    prisma.reportExport.seed({
+      status: S.tooLarge,
+      fromDate: '2026-12-01',
+      toDate: '2026-12-31',
+      tooLargeReason: 'bytes',
+      tooLargeMeasured: 40_000_000,
+      tooLargeLimit: 20_000_000,
+    });
+    expect((await service.status(USER, EXPORT)).tooLarge).toEqual({
+      reason: 'bytes',
+      atLeast: 40_000_000,
+      limit: 20_000_000,
+      suggestedDays: 15,
+    });
+  });
+});
+
+describe('ExportService file cleanup', () => {
+  it('keeps a file listed for cleanup when its delete fails, until it succeeds', async () => {
+    const { service, prisma, storage } = setup();
+    prisma.reportExport.seed(generating());
+    // The upload succeeds, issuing the link fails, and so does the delete.
+    prisma.$transaction.mockRejectedValueOnce(new Error('db blip'));
+    storage.delete.mockRejectedValueOnce(new Error('R2 down'));
+    await expect(service.generate(EXPORT, false)).rejects.toThrow('db blip');
+    const [key] = storage.put.mock.calls[0] as [string];
+    expect(prisma.reportExport.rows.get(EXPORT)).toMatchObject({
+      status: S.queued,
+      pendingKeys: [key],
+    });
+
+    // The retry succeeds with its own file; the sweep removes the first one.
+    await service.generate(EXPORT, false);
+    const [current] = storage.put.mock.calls[1] as [string];
+    expect(prisma.reportExport.rows.get(EXPORT)?.pendingKeys).toEqual([
+      key,
+      current,
+    ]);
+    await service.sweep();
+    expect(storage.delete).toHaveBeenLastCalledWith(key);
+    expect(prisma.reportExport.rows.get(EXPORT)).toMatchObject({
+      status: S.sent,
+      objectKey: current,
+      pendingKeys: [current],
+    });
+  });
+
+  it('never deletes the file an attempt is still uploading', async () => {
+    const { service, prisma, storage } = setup();
+    prisma.reportExport.seed(generating());
+    const paused = gate();
+    storage.put.mockImplementationOnce(() => paused.opened);
+    const attempt = service.generate(EXPORT, false);
+    while (!storage.put.mock.calls.length) await tick();
+    await service.sweep();
+    expect(storage.delete).not.toHaveBeenCalled();
+    paused.open();
+    await attempt;
+    expect(prisma.reportExport.rows.get(EXPORT)?.status).toBe(S.sent);
+  });
+
+  it('deletes every listed file on account deletion, and fails loudly if it can’t', async () => {
+    const { service, prisma, storage } = setup();
+    const keys = [`exports/${EXPORT}/a.xlsx`, `exports/${EXPORT}/b.xlsx`];
+    prisma.reportExport.seed({
+      status: S.sent,
+      objectKey: keys[1],
+      pendingKeys: keys,
+    });
+    storage.delete.mockRejectedValueOnce(new Error('R2 down'));
+    await expect(service.purgeUser(USER)).rejects.toThrow('R2 down');
+    expect(prisma.reportExport.rows.get(EXPORT)?.pendingKeys).toEqual(keys);
+    await service.purgeUser(USER);
+    expect(storage.delete).toHaveBeenCalledWith(keys[0]);
+    expect(storage.delete).toHaveBeenCalledWith(keys[1]);
+    expect(prisma.reportExport.rows.get(EXPORT)?.pendingKeys).toEqual([]);
+  });
+});
+
+describe('ExportService link lifetime', () => {
+  const KEY_A = `exports/${EXPORT}/a.xlsx`;
+  const seedIssued = (
+    prisma: ReturnType<typeof setup>['prisma'],
+    expiresAt: Date,
+  ) =>
+    prisma.reportExport.seed({
+      status: S.sent,
+      objectKey: KEY_A,
+      publishedAt: new Date(),
+      recipientHash: recipientHash(SECRET, 'trader@example.com'),
+      expiresAt,
+    });
+
+  it('never mints a storage URL that outlives the link', async () => {
+    const { service, prisma, storage } = setup();
+    const expiresAt = new Date(Date.now() + 15_500);
+    seedIssued(prisma, expiresAt);
+    await service.download(signExportToken(SECRET, EXPORT, expiresAt));
+    const ttl = storage.signedDownloadUrl.mock.calls[0][2] as number;
+    expect(ttl).toBeLessThanOrEqual(15);
+    expect(ttl).toBeGreaterThanOrEqual(14);
+  });
+
+  it('treats a link with under a second left as expired', async () => {
+    const { service, prisma, storage } = setup();
+    const expiresAt = new Date(Date.now() + 400);
+    seedIssued(prisma, expiresAt);
+    expect(
+      await service.download(signExportToken(SECRET, EXPORT, expiresAt)),
+    ).toMatchObject({ kind: 'page', page: 'expired' });
+    expect(storage.signedDownloadUrl).not.toHaveBeenCalled();
   });
 });

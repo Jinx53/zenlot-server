@@ -24,7 +24,10 @@ export interface WorkbookInput {
 
 /** Thrown when the file grows past its size limit while being written. */
 export class WorkbookTooLargeError extends Error {
-  constructor() {
+  constructor(
+    readonly measured: number,
+    readonly limit: number,
+  ) {
     super('Workbook exceeds its size limit');
     this.name = 'WorkbookTooLargeError';
   }
@@ -349,6 +352,6 @@ export async function buildWorkbook(
   }
   await wb.commit();
   await ended;
-  if (tooLarge) throw new WorkbookTooLargeError();
+  if (tooLarge) throw new WorkbookTooLargeError(size, maxBytes);
   return Buffer.concat(chunks);
 }

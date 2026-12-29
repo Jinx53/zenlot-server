@@ -45,6 +45,10 @@ the address can't be changed. It ships dark behind `EXPORT_ENABLED`.
   `export_rate_limited` / `export_capacity` (`429`, `retryAfterSeconds`).
 - `GET /export/v1/reports/:id` and `GET /export/v1/reports/latest` → status:
   `QUEUED`, `GENERATING`, `SENT`, `TOO_LARGE`, `FAILED`, `EMAIL_FAILED`, `EXPIRED`.
+  `email` is the account's current address (where the next export goes), and
+  `sentToCurrentEmail` says whether an issued link went to it. A `TOO_LARGE`
+  export carries `tooLarge: { reason: rows | text | bytes, atLeast, limit,
+suggestedDays }`, worked out from its own dates.
 - `GET /export/v1/download?token=…` (public; the link is the credential). A valid
   link redirects to a 5-minute R2 URL. An expired or invalid link shows a page
   (EN, FR, ES, HI) whose button opens the app at Export reports
@@ -61,6 +65,13 @@ the trader gets a short email saying why and what to try.
   or the sweep took over deletes only its own file and sends nothing. Only
   one attempt can issue the link. A worker that crashes after uploading can
   leave an orphan object, which the R2 lifecycle rule above removes.
+- **No file is lost to cleanup.** An attempt records its object key in
+  `pendingKeys` before uploading, and a key leaves that list only once its
+  delete succeeds. The sweep retries listed keys that no link or running
+  attempt needs, and account deletion fails (and retries) until every listed
+  file is gone.
+- **Storage URLs never outlive the link.** The presigned URL's lifetime is the
+  smaller of `EXPORT_DOWNLOAD_URL_TTL_SECONDS` and the link's remaining time.
 - **Expiry jobs are per attempt.** A job for an earlier attempt's file deletes
   only that file; a job that fires before the file's own expiry reschedules.
 - **The global cap is atomic.** Admission takes a short transaction-scoped

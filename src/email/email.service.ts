@@ -658,8 +658,10 @@ export class EmailService {
     to: string,
     details: Pick<ReportExportEmailDetails, 'fname' | 'language'> & {
       reason: 'too_large' | 'failed';
+      limitKind?: 'rows' | 'text' | 'bytes';
       rowCount?: number;
       maxRows?: number;
+      maxBytes?: number;
     },
   ): Promise<boolean> {
     try {

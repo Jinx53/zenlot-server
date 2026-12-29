@@ -71,6 +71,31 @@ describe('report export emails', () => {
     expect(html).toContain('href="https://zenlot.net/open?next=export"');
   });
 
+  it('names the real limit when size or note text stopped the export', () => {
+    const bytes = buildReportExportProblemTemplate({
+      fname: 'Ot',
+      language: 'fr',
+      supportEmail: 'support@zenlot.net',
+      reason: 'too_large',
+      limitKind: 'bytes',
+      maxRows: 50000,
+      maxBytes: 20 * 1024 * 1024,
+      appUrl: 'https://zenlot.net/open?next=export',
+    }).html;
+    expect(bytes).toContain('dépasserait 20 Mo');
+    expect(bytes).not.toContain('lignes');
+    const text = buildReportExportProblemTemplate({
+      fname: 'Ot',
+      language: 'en',
+      supportEmail: 'support@zenlot.net',
+      reason: 'too_large',
+      limitKind: 'text',
+      maxRows: 50000,
+      appUrl: 'https://zenlot.net/open?next=export',
+    }).html;
+    expect(text).toContain('more notes and journal text');
+  });
+
   it('explains a failed export', () => {
     const { html } = buildReportExportProblemTemplate({
       fname: 'Ot',

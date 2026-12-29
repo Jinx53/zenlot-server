@@ -257,6 +257,36 @@ integration('Report export against PostgreSQL (SCRUM-101)', () => {
     });
   });
 
+  it('keeps a file listed until its delete succeeds, then purges it with the account', async () => {
+    const user = await makeUser();
+    const row = await queuedExport(user.id);
+    const { service, storage } = build();
+    storage.delete.mockRejectedValueOnce(new Error('R2 down'));
+    // The account loses its verified email while the file uploads.
+    const paused = gate();
+    storage.put.mockImplementationOnce(() => paused.opened);
+    const attempt = service.generate(row.id, false);
+    await until(() => storage.put.mock.calls.length > 0);
+    await db.user.update({
+      where: { id: user.id },
+      data: { emailVerified: false },
+    });
+    paused.open();
+    await attempt;
+    const [key] = storage.put.mock.calls[0] as [string];
+    expect(
+      (await db.reportExport.findUniqueOrThrow({ where: { id: row.id } }))
+        .pendingKeys,
+    ).toEqual([key]);
+
+    await service.purgeUser(user.id);
+    expect(storage.delete).toHaveBeenLastCalledWith(key);
+    expect(
+      (await db.reportExport.findUniqueOrThrow({ where: { id: row.id } }))
+        .pendingKeys,
+    ).toEqual([]);
+  });
+
   it('revokes an issued link once the account email changes', async () => {
     const user = await makeUser();
     const row = await queuedExport(user.id);

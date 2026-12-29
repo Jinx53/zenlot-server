@@ -20,11 +20,16 @@ const RICH_BATCH = 50;
 const MAX_CELL_CHARS = 32_767;
 
 /**
- * The source data grew past a limit while loading. `rowCount` is set when
- * rows were the limit, and left out when the text was.
+ * The source data grew past a limit while loading: too many rows, or too
+ * much note text. `measured` is how far it got when it stopped, so it is a
+ * lower bound.
  */
 export class SourceTooLargeError extends Error {
-  constructor(readonly rowCount?: number) {
+  constructor(
+    readonly reason: 'rows' | 'text',
+    readonly measured: number,
+    readonly limit: number,
+  ) {
     super('Export source data exceeds its limit');
     this.name = 'SourceTooLargeError';
   }
@@ -46,7 +51,9 @@ export class LoadBudget {
 
   addRows(n: number) {
     this.rows += n;
-    if (this.rows > this.maxRows) throw new SourceTooLargeError(this.rows);
+    if (this.rows > this.maxRows) {
+      throw new SourceTooLargeError('rows', this.rows, this.maxRows);
+    }
   }
 
   text(value: string | null | undefined): string | null {
@@ -54,7 +61,9 @@ export class LoadBudget {
     const kept =
       value.length > MAX_CELL_CHARS ? value.slice(0, MAX_CELL_CHARS) : value;
     this.chars += kept.length;
-    if (this.chars > this.maxChars) throw new SourceTooLargeError();
+    if (this.chars > this.maxChars) {
+      throw new SourceTooLargeError('text', this.chars, this.maxChars);
+    }
     return kept;
   }
 }

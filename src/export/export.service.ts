@@ -79,6 +79,13 @@ const EXPORT_ADMISSION_LOCK = 94_000_101;
 /** A link issued this long ago without its send recorded is given up. */
 const PUBLISH_STUCK_AFTER_MS = 10 * 60_000;
 
+/** Which limit stopped an export, how far it got (a lower bound), and the limit. */
+type TooLarge = {
+  reason: 'rows' | 'text' | 'bytes';
+  measured: number;
+  limit: number;
+};
+
 /** This attempt lost the export to a newer attempt or the sweep. */
 class LeaseLostError extends Error {
   constructor() {
@@ -398,9 +405,15 @@ export class ExportService {
       rowCount: number | null;
       createdAt: Date;
       expiresAt: Date | null;
+      publishedAt?: Date | null;
+      recipientHash?: string | null;
+      tooLargeReason?: string | null;
+      tooLargeMeasured?: number | null;
+      tooLargeLimit?: number | null;
     },
     email: string,
   ) {
+    const range = { from: row.fromDate, to: row.toDate };
     return {
       id: row.id,
       status: row.status,
@@ -410,11 +423,48 @@ export class ExportService {
       to: row.toDate,
       rowCount: row.rowCount,
       maxRows: this.config.maxRows,
-      // The account's own address: the only place the link can go.
+      // The account's current address: where the next export goes.
       email,
+      // For an issued link: whether it went to that same address. A link
+      // sent before an email change no longer works.
+      sentToCurrentEmail:
+        row.publishedAt && row.recipientHash && this.config.linkSecret
+          ? row.recipientHash === recipientHash(this.config.linkSecret, email)
+          : null,
       createdAt: row.createdAt,
       expiresAt: row.expiresAt,
       linkHours: EXPORT_LINK_TTL_MS / 3_600_000,
+      tooLarge: this.tooLargeView(row, range),
+    };
+  }
+
+  /** Why a queued export was refused as too large, and a way forward. */
+  private tooLargeView(
+    row: {
+      status: string;
+      reports: string[];
+      tooLargeReason?: string | null;
+      tooLargeMeasured?: number | null;
+      tooLargeLimit?: number | null;
+    },
+    range: Range,
+  ) {
+    if (
+      row.status !== S.tooLarge ||
+      !row.tooLargeReason ||
+      !row.tooLargeMeasured ||
+      !row.tooLargeLimit
+    ) {
+      return null;
+    }
+    const days = daysInclusive(range.from, range.to);
+    // The measure is a lower bound, so this is an upper bound on what fits.
+    const fits = Math.floor((days * row.tooLargeLimit) / row.tooLargeMeasured);
+    return {
+      reason: row.tooLargeReason as TooLarge['reason'],
+      atLeast: row.tooLargeMeasured,
+      limit: row.tooLargeLimit,
+      suggestedDays: fits >= 1 && fits < days ? fits : null,
     };
   }
 
@@ -435,14 +485,6 @@ export class ExportService {
       include: { user: { select: { email: true } } },
     });
     return row ? this.view(row, row.user.email) : null;
-  }
-
-  /** Whether this attempt still owns the export. */
-  private async holds(exportId: string, lease: string): Promise<boolean> {
-    const n = await this.prisma.reportExport.count({
-      where: { id: exportId, leaseToken: lease, status: S.generating },
-    });
-    return n > 0;
   }
 
   /**
@@ -522,7 +564,7 @@ export class ExportService {
           ? analyticsRowCount(buildAnalytics(trades, row.timeZone, range))
           : 0);
       if (rowCount > this.config.maxRows) {
-        throw new SourceTooLargeError(rowCount);
+        throw new SourceTooLargeError('rows', rowCount, this.config.maxRows);
       }
       const bytes = await buildWorkbook(
         {
@@ -535,10 +577,15 @@ export class ExportService {
         },
         this.config.maxBytes,
       );
-      // A newer attempt or the sweep may own the export by now.
-      if (!(await this.holds(row.id, lease))) return;
-      await this.storage.put(key, bytes);
+      // Record the key before uploading, so cleanup can always find the file,
+      // and only while this attempt still owns the export.
+      const recorded = await this.prisma.reportExport.updateMany({
+        where: { id: row.id, leaseToken: lease, status: S.generating },
+        data: { pendingKeys: { push: key } },
+      });
+      if (recorded.count === 0) return;
       stored = true;
+      await this.storage.put(key, bytes);
       const expiresAt = new Date(Date.now() + EXPORT_LINK_TTL_MS);
       issued = await this.prisma.$transaction(async (tx) => {
         // An email change or deletion waits for this, or this sees it.
@@ -574,26 +621,23 @@ export class ExportService {
         return { email: owner.email, fname: owner.fname, expiresAt };
       });
       if (!issued) {
-        await this.storage.delete(key);
+        await this.discard(row.id, key);
         await this.finish(row.id, lease, S.failed, 'export_not_allowed');
         return;
       }
     } catch (error) {
-      if (stored && !issued) {
-        await this.storage.delete(key).catch(() => undefined);
-      }
+      if (stored && !issued) await this.discard(row.id, key);
       if (error instanceof LeaseLostError) return;
-      if (
-        error instanceof SourceTooLargeError ||
-        error instanceof WorkbookTooLargeError
-      ) {
-        await this.refuseTooLarge(
-          row.id,
-          lease,
-          user,
-          language,
-          error instanceof SourceTooLargeError ? error.rowCount : undefined,
-        );
+      if (error instanceof SourceTooLargeError) {
+        await this.refuseTooLarge(row.id, lease, user, language, error);
+        return;
+      }
+      if (error instanceof WorkbookTooLargeError) {
+        await this.refuseTooLarge(row.id, lease, user, language, {
+          reason: 'bytes',
+          measured: error.measured,
+          limit: error.limit,
+        });
         return;
       }
       this.logger.error(`Export ${row.id} failed: ${(error as Error).name}`);
@@ -666,14 +710,17 @@ export class ExportService {
     lease: string,
     user: { email: string; fname: string },
     language: SupportedLanguage,
-    rowCount: number | undefined,
+    limit: TooLarge,
   ) {
     const moved = await this.prisma.reportExport.updateMany({
       where: { id: exportId, leaseToken: lease, status: S.generating },
       data: {
         status: S.tooLarge,
         errorCode: 'export_too_large',
-        rowCount: rowCount ?? null,
+        rowCount: limit.reason === 'rows' ? limit.measured : null,
+        tooLargeReason: limit.reason,
+        tooLargeMeasured: limit.measured,
+        tooLargeLimit: limit.limit,
         completedAt: new Date(),
       },
     });
@@ -682,8 +729,10 @@ export class ExportService {
       fname: user.fname,
       language,
       reason: 'too_large',
-      rowCount,
+      limitKind: limit.reason,
+      rowCount: limit.reason === 'rows' ? limit.measured : undefined,
       maxRows: this.config.maxRows,
+      maxBytes: limit.reason === 'bytes' ? limit.limit : undefined,
     });
   }
 
@@ -701,12 +750,63 @@ export class ExportService {
     return moved.count > 0;
   }
 
+  /**
+   * Deletes a stored file, then removes it from the export's cleanup list.
+   * If the delete fails the key stays listed, so the sweep tries again.
+   */
   private async deleteObject(exportId: string, key: string) {
     await this.storage.delete(key);
+    await this.prisma
+      .$executeRaw`UPDATE "reportExport" SET "pendingKeys" = array_remove("pendingKeys", ${key}) WHERE "id" = ${exportId}`;
     await this.prisma.reportExport.updateMany({
       where: { id: exportId, objectKey: key },
       data: { objectDeletedAt: new Date() },
     });
+  }
+
+  /** As deleteObject, but a failure is left to the sweep instead of thrown. */
+  private async discard(exportId: string, key: string) {
+    try {
+      await this.deleteObject(exportId, key);
+    } catch (error) {
+      this.logger.warn(`Export ${exportId} file cleanup will retry`);
+      Sentry.captureException(error, {
+        extra: { exportId, context: 'ExportService.discard' },
+      });
+    }
+  }
+
+  /**
+   * Keys still listed for cleanup that no link or running attempt needs:
+   * earlier attempts' files, and the issued file once it has expired.
+   */
+  private unneededKeys(
+    row: {
+      id: string;
+      status: string;
+      leaseToken: string | null;
+      publishedAt: Date | null;
+      objectKey: string | null;
+      objectDeletedAt: Date | null;
+      expiresAt: Date | null;
+      pendingKeys: string[];
+    },
+    now: Date,
+  ): string[] {
+    const live =
+      row.publishedAt &&
+      row.objectKey &&
+      !row.objectDeletedAt &&
+      row.expiresAt &&
+      row.expiresAt > now &&
+      (row.status === S.sent || row.status === S.generating)
+        ? row.objectKey
+        : null;
+    const running =
+      row.status === S.generating && row.leaseToken
+        ? exportObjectKey(row.id, row.leaseToken)
+        : null;
+    return row.pendingKeys.filter((k) => k !== live && k !== running);
   }
 
   /**
@@ -735,7 +835,7 @@ export class ExportService {
       return;
     }
     if (ownKey && ownKey !== row.objectKey) {
-      await this.storage.delete(ownKey);
+      await this.deleteObject(row.id, ownKey);
       return;
     }
     const remaining = row.expiresAt ? row.expiresAt.getTime() - Date.now() : 0;
@@ -789,6 +889,16 @@ export class ExportService {
         });
       }
     }
+    // Files whose delete failed earlier, or that a crashed attempt left.
+    const listed = await this.prisma.reportExport.findMany({
+      where: { pendingKeys: { isEmpty: false } },
+      take: 200,
+    });
+    for (const row of listed) {
+      for (const key of this.unneededKeys(row, now)) {
+        await this.discard(row.id, key);
+      }
+    }
     const cutoff = new Date(now.getTime() - STUCK_AFTER_MS);
     const publishCutoff = new Date(now.getTime() - PUBLISH_STUCK_AFTER_MS);
     const stuck = await this.prisma.reportExport.findMany({
@@ -823,8 +933,11 @@ export class ExportService {
         },
       });
       if (!moved.count) continue;
-      if (row.objectKey) {
-        await this.deleteObject(row.id, row.objectKey).catch(() => undefined);
+      for (const key of new Set([
+        ...row.pendingKeys,
+        ...(row.objectKey ? [row.objectKey] : []),
+      ])) {
+        await this.discard(row.id, key);
       }
       // Once a link was issued it may have arrived; a second email saying
       // nothing was sent could be wrong, so only unpublished ones get one.
@@ -839,6 +952,7 @@ export class ExportService {
     await this.prisma.reportExport.deleteMany({
       where: {
         createdAt: { lt: new Date(now.getTime() - KEEP_ROWS_MS) },
+        pendingKeys: { isEmpty: true },
         OR: [{ objectKey: null }, { objectDeletedAt: { not: null } }],
       },
     });
@@ -863,10 +977,27 @@ export class ExportService {
   /** Account deletion: erase stored files before the cascade drops the rows. */
   async purgeUser(userId: string): Promise<void> {
     const rows = await this.prisma.reportExport.findMany({
-      where: { userId, objectKey: { not: null }, objectDeletedAt: null },
-      select: { id: true, objectKey: true },
+      where: {
+        userId,
+        OR: [
+          { pendingKeys: { isEmpty: false } },
+          { objectKey: { not: null }, objectDeletedAt: null },
+        ],
+      },
+      select: {
+        id: true,
+        objectKey: true,
+        objectDeletedAt: true,
+        pendingKeys: true,
+      },
     });
-    for (const row of rows) await this.deleteObject(row.id, row.objectKey!);
+    // A failed delete throws, so the account deletion retries rather than
+    // dropping the rows that say which files are left.
+    for (const row of rows) {
+      const keys = new Set(row.pendingKeys);
+      if (row.objectKey && !row.objectDeletedAt) keys.add(row.objectKey);
+      for (const key of keys) await this.deleteObject(row.id, key);
+    }
   }
 
   /** Resolves an emailed link (public, no session; the link is the key). */
@@ -919,12 +1050,17 @@ export class ExportService {
       await this.revoke(row.id, row.objectKey);
       return { kind: 'page', page: 'expired', language: row.language };
     }
+    // A storage URL never outlives the link it came from.
+    const remaining = Math.floor((row.expiresAt.getTime() - Date.now()) / 1000);
+    if (remaining < 1) {
+      return { kind: 'page', page: 'expired', language: row.language };
+    }
     const filename = exportFilename({ from: row.fromDate, to: row.toDate });
     try {
       const url = await this.storage.signedDownloadUrl(
         row.objectKey,
         filename,
-        this.config.downloadUrlTtlSeconds,
+        Math.min(this.config.downloadUrlTtlSeconds, remaining),
       );
       if (url) return { kind: 'redirect', url };
       return {
