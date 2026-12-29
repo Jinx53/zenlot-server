@@ -3,6 +3,7 @@ import {
   IsArray,
   IsBoolean,
   IsIn,
+  IsISO8601,
   IsInt,
   IsObject,
   IsOptional,
@@ -29,6 +30,15 @@ export class ItemDecisionDto {
   @ValidateIf((_, value) => value !== null)
   @IsIn(['import', 'link', 'keep_both', 'skip'])
   decision!: 'import' | 'link' | 'keep_both' | 'skip' | null;
+
+  /**
+   * For `link`: the revision of the manual trade the trader saw (the
+   * candidate's `revision` from the item list). A link approves only that
+   * version of the trade.
+   */
+  @IsOptional()
+  @IsISO8601()
+  candidateRevision?: string;
 }
 
 export class ReviewImportDto extends ExpectedVersionDto {

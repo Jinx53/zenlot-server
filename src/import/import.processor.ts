@@ -118,7 +118,7 @@ export class ImportProcessor extends WorkerHost implements OnModuleInit {
         },
         expiresAt: { lt: now },
       },
-      select: { id: true, storageKey: true },
+      select: { id: true, storageKey: true, status: true },
       take: 200,
     });
     for (const r of stale) {
@@ -138,12 +138,19 @@ export class ImportProcessor extends WorkerHost implements OnModuleInit {
       // removes the items and the uploaded file.
       if (!count) continue;
       await this.prisma.importItem.deleteMany({ where: { receiptId: r.id } });
-      await this.pipeline.deleteRawObject(r.id, r.storageKey);
+      // An upload may still be storing its report: the key stays, and the
+      // leftover pass below removes the object once the upload window passed.
+      if (r.status !== S.uploading)
+        await this.pipeline.deleteRawObject(r.id, r.storageKey);
     }
-    // Raw objects still referenced by finished or failed receipts.
+    // Raw objects still referenced by finished or failed receipts. A receipt
+    // that changed within the upload window is left for later: its report may
+    // still be in flight, and deleting now would let a late PUT land with no
+    // reference left to clean it up.
     const leftovers = await this.prisma.importReceipt.findMany({
       where: {
         storageKey: { not: null },
+        updatedAt: { lt: new Date(now.getTime() - this.config.uploadTtlMs) },
         status: {
           notIn: [S.uploading, S.queued, S.parsing, S.failedRetryable],
         },

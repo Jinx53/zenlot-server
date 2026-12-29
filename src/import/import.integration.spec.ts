@@ -45,9 +45,6 @@ const config: ImportConfig = {
   accountKeyVersion: 1,
 };
 
-const rmSafe = (storage: LocalImportStorage, key: string) =>
-  LocalImportStorage.prototype.delete.call(storage, key);
-
 integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
   jest.setTimeout(120_000);
   let db: PrismaService;
@@ -118,6 +115,25 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
     });
     return user.id;
   }
+
+  /** Moves a receipt's last change past the upload window, as time would. */
+  const pastUploadWindow = (receiptId: string) =>
+    db.$executeRaw`UPDATE "importReceipt" SET "updatedAt" = ${new Date(
+      Date.now() - config.uploadTtlMs - 60_000,
+    )} WHERE "id" = ${receiptId}`;
+
+  /** A link decision naming the candidate revision the trader is shown now. */
+  const linkOf = async (userId: string, receiptId: string, itemId: string) => {
+    const { items } = await imports.listItems(userId, receiptId, {
+      disposition: 'possible_match',
+    });
+    const shown = items.find((i) => i.id === itemId);
+    return {
+      itemId,
+      decision: 'link' as const,
+      candidateRevision: shown?.candidate?.revision,
+    };
+  };
 
   const upload = (userId: string, html: string, key = randomUUID()) =>
     imports.createSession(userId, {
@@ -235,7 +251,7 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
     expect(match.items[0].candidate?.id).toBe(manual.id);
     const decided = await imports.review(userId, preview.receiptId, {
       expectedVersion: reviewed.version,
-      decisions: [{ itemId: match.items[0].id, decision: 'link' }],
+      decisions: [await linkOf(userId, preview.receiptId, match.items[0].id)],
     });
 
     await imports.confirm(userId, preview.receiptId, decided.version);
@@ -620,10 +636,9 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
         await realPut(k, bytes);
       });
     const del = jest.spyOn(storage, 'delete');
-    // The upload's own delete after the PUT fails once.
-    del
-      .mockImplementationOnce((k) => rmSafe(storage, k))
-      .mockRejectedValueOnce(new Error('down'));
+    // The cancel leaves an in-flight upload's key alone; the upload's own
+    // delete after the PUT fails once.
+    del.mockRejectedValueOnce(new Error('down'));
     const session = await imports.createSession(userId, {
       surface: 'app',
       idempotencyKey: key,
@@ -648,6 +663,10 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
       { add: jest.fn() } as never,
       config,
     );
+    // Within the upload window cleanup waits: a PUT may still be landing.
+    await processor.cleanup();
+    await expect(storage.get(receipt.storageKey!)).resolves.toBeTruthy();
+    await pastUploadWindow(receipt.id);
     await processor.cleanup();
     const after = await db.importReceipt.findUniqueOrThrow({
       where: { id: receipt.id },
@@ -685,6 +704,7 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
     });
     expect(receipt.status).toBe('FAILED_TERMINAL');
     expect(receipt.storageKey).not.toBeNull();
+    await pastUploadWindow(receipt.id);
     await new ImportProcessor(
       db,
       pipeline,
@@ -697,6 +717,58 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
       (await db.importReceipt.findUniqueOrThrow({ where: { id: receipt.id } }))
         .storageKey,
     ).toBeNull();
+  });
+
+  it('keeps a cleanup key when a cancelled upload’s PUT stores the file and then fails (review)', async () => {
+    const userId = await newUser();
+    const storage = (imports as unknown as { storage: LocalImportStorage })
+      .storage;
+    const key = randomUUID();
+    const realPut = storage.put.bind(storage);
+    jest.spyOn(storage, 'put').mockImplementationOnce(async (k, bytes) => {
+      const pending = await db.importReceipt.findFirstOrThrow({
+        where: { userId, idempotencyKey: key },
+      });
+      // Cancelled while the PUT is in flight...
+      await imports.cancel(userId, pending.id);
+      // ...which then stores the report and reports a failure.
+      await realPut(k, bytes);
+      throw new Error('timeout after write');
+    });
+    await expect(
+      imports.createSession(userId, {
+        surface: 'app',
+        idempotencyKey: key,
+        read: () =>
+          Promise.resolve({
+            bytes: Buffer.from('<html></html>'),
+            truncated: false,
+          }),
+      }),
+    ).rejects.toMatchObject({
+      response: { code: 'import_storage_unavailable' },
+    });
+    const receipt = await db.importReceipt.findFirstOrThrow({
+      where: { userId, idempotencyKey: key },
+    });
+    // Not resurrected, and the stored file still has a reference.
+    expect(receipt.status).toBe('CANCELLED');
+    expect(receipt.storageKey).not.toBeNull();
+    await expect(storage.get(receipt.storageKey!)).resolves.toBeTruthy();
+    await pastUploadWindow(receipt.id);
+    await new ImportProcessor(
+      db,
+      pipeline,
+      imports,
+      { add: jest.fn() } as never,
+      config,
+    ).cleanup();
+    await expect(storage.get(receipt.storageKey!)).rejects.toThrow();
+    const after = await db.importReceipt.findUniqueOrThrow({
+      where: { id: receipt.id },
+    });
+    expect(after.storageKey).toBeNull();
+    expect(after.status).toBe('CANCELLED');
   });
 
   it('leaves a claimed receipt and its file alone during cleanup', async () => {
@@ -811,7 +883,7 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
     expect(again.counts).toMatchObject({ possibleMatch: 1, held: 0 });
     const linked = await imports.review(userId, first.receiptId, {
       expectedVersion: again.version,
-      decisions: [{ itemId: partial.id, decision: 'link' }],
+      decisions: [await linkOf(userId, first.receiptId, partial.id)],
     });
     expect(linked.counts).toMatchObject({
       possibleMatch: 1,
@@ -877,7 +949,7 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
     });
     const linked = await imports.review(userId, second.receiptId, {
       expectedVersion: again.version,
-      decisions: [{ itemId: removed.items[0].id, decision: 'link' }],
+      decisions: [await linkOf(userId, second.receiptId, removed.items[0].id)],
     });
     expect(linked.counts).toMatchObject({
       possibleMatch: 1,
@@ -972,7 +1044,7 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
       expect(matches.items).toHaveLength(1);
       const decided = await imports.review(userId, r.receiptId, {
         expectedVersion: r.version,
-        decisions: [{ itemId: matches.items[0].id, decision: 'link' }],
+        decisions: [await linkOf(userId, r.receiptId, matches.items[0].id)],
       });
       await imports.confirm(userId, r.receiptId, decided.version);
       await pipeline.commit(r.receiptId);
@@ -1032,6 +1104,45 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
       ).toBe(1);
     });
 
+    it('refuses a first link click on a trade edited since it was shown (review)', async () => {
+      const userId = await newUser();
+      const { html, n } = await brokerRow(userId, true);
+      const manual = await logManual(userId, n, 'closed_in_profit', 25);
+      const r = await reviewed(userId, html);
+      const stale = await linkOf(
+        userId,
+        r.receiptId,
+        (
+          await imports.listItems(userId, r.receiptId, {
+            disposition: 'possible_match',
+          })
+        ).items[0].id,
+      );
+      // The trader edits the manual trade in another tab, within tolerance.
+      await db.trade.update({ where: { id: manual.id }, data: { pnl: 26 } });
+      await expect(
+        imports.review(userId, r.receiptId, {
+          expectedVersion: r.version,
+          decisions: [stale],
+        }),
+      ).rejects.toMatchObject({ response: { code: 'candidate_changed' } });
+      const row = await db.importItem.findUniqueOrThrow({
+        where: { id: stale.itemId },
+      });
+      expect(row.decision).toBeNull();
+      // After reloading, the link approves the trade as it is now.
+      const fresh = await linkOf(userId, r.receiptId, stale.itemId);
+      expect(fresh.candidateRevision).not.toBe(stale.candidateRevision);
+      await imports.review(userId, r.receiptId, {
+        expectedVersion: r.version,
+        decisions: [fresh],
+      });
+      expect(
+        (await db.importItem.findUniqueOrThrow({ where: { id: stale.itemId } }))
+          .decision,
+      ).toBe('link');
+    });
+
     it('drops a carried-over link once the trader edits that trade (review)', async () => {
       const userId = await newUser();
       const { html, n } = await brokerRow(userId, true);
@@ -1044,7 +1155,7 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
       ).items;
       const linked = await imports.review(userId, r.receiptId, {
         expectedVersion: r.version,
-        decisions: [{ itemId: item.id, decision: 'link' }],
+        decisions: [await linkOf(userId, r.receiptId, item.id)],
       });
       // The trader edits the manual trade after approving the link, staying
       // within matching tolerance.
@@ -1065,7 +1176,7 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
       // Approving again approves the edited trade.
       const again = await imports.review(userId, r.receiptId, {
         expectedVersion: later.version,
-        decisions: [{ itemId: item.id, decision: 'link' }],
+        decisions: [await linkOf(userId, r.receiptId, item.id)],
       });
       expect(
         (await db.importItem.findUniqueOrThrow({ where: { id: item.id } }))
@@ -1132,7 +1243,7 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
     await expect(
       imports.review(userId, r.receiptId, {
         expectedVersion: r.version,
-        decisions: [{ itemId: matches.items[0].id, decision: 'link' }],
+        decisions: [await linkOf(userId, r.receiptId, matches.items[0].id)],
       }),
     ).rejects.toMatchObject({ response: { code: 'decision_not_allowed' } });
     const kept = await imports.review(userId, r.receiptId, {
@@ -1191,6 +1302,74 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
       (await db.importReceipt.findUniqueOrThrow({ where: { id: a.receiptId } }))
         .status,
     ).toBe('COMPLETED_WITH_REVIEW');
+  });
+
+  it('keeps out a deal deleted again after an older re-import approval (review)', async () => {
+    const userId = await newUser();
+    const { html } = buildMt4Statement({ closedTrades: 4 });
+    const prepare = async () => {
+      const p = await parsed(userId, html);
+      return imports.review(userId, p.receiptId, {
+        expectedVersion: p.version,
+        clockRule: { kind: 'fixed', offsetMinutes: 0 },
+        confirmClock: true,
+        confirmAccount: true,
+      });
+    };
+    const approveReimport = async (r: {
+      receiptId: string;
+      version: number;
+    }) => {
+      const [row] = (
+        await imports.listItems(userId, r.receiptId, {
+          disposition: 'previously_removed',
+        })
+      ).items;
+      return imports.review(userId, r.receiptId, {
+        expectedVersion: r.version,
+        decisions: [{ itemId: row.id, decision: 'import' }],
+      });
+    };
+    const first = await prepare();
+    await imports.confirm(userId, first.receiptId, first.version);
+    await pipeline.commit(first.receiptId);
+    const victim = await db.trade.findFirstOrThrow({
+      where: { userId, source: 'file_import' },
+      orderBy: { createdAt: 'asc' },
+    });
+    await tradeLog.deleteTrade(userId, victim.id);
+
+    // Receipt A approves bringing the deleted deal back, and waits.
+    const a = await approveReimport(await prepare());
+    // Receipt B re-imports it too; the trader then deletes it again.
+    const b = await approveReimport(await prepare());
+    await imports.confirm(userId, b.receiptId, b.version);
+    await pipeline.commit(b.receiptId);
+    const again = await db.trade.findFirstOrThrow({
+      where: { userId, brokerExecutionKey: victim.brokerExecutionKey },
+    });
+    await tradeLog.deleteTrade(userId, again.id);
+
+    // An unrelated review of A carries its old approval over.
+    const later = await imports.review(userId, a.receiptId, {
+      expectedVersion: a.version,
+      confirmAccount: true,
+    });
+    await imports.confirm(userId, a.receiptId, later.version);
+    await pipeline.commit(a.receiptId);
+    expect(
+      await db.trade.count({
+        where: { userId, brokerExecutionKey: victim.brokerExecutionKey },
+      }),
+    ).toBe(0);
+    expect(
+      await db.importItem.findFirstOrThrow({
+        where: {
+          receiptId: a.receiptId,
+          executionKey: victim.brokerExecutionKey,
+        },
+      }),
+    ).toMatchObject({ disposition: 'previously_removed', decision: null });
   });
 
   it('holds only the row the database refuses and leaves the import undoable', async () => {

@@ -42,7 +42,11 @@ export interface ReviewInput {
   confirmClock?: boolean;
   confirmAccount?: boolean;
   symbolMappings?: Record<string, string | null>;
-  decisions?: { itemId: string; decision: Decision | null }[];
+  decisions?: {
+    itemId: string;
+    decision: Decision | null;
+    candidateRevision?: string;
+  }[];
 }
 
 const PUBLIC_ITEM_FIELDS = {
@@ -69,6 +73,9 @@ const ALLOWED_DECISIONS: Record<string, Decision[]> = {
 
 /** Advisory lock key that serializes import slot reservations globally. */
 const IMPORT_CAPACITY_LOCK = 94_000_001;
+
+const sameRevision = (sent: string | undefined, current: Date | null) =>
+  !!sent && !!current && new Date(sent).getTime() === current.getTime();
 
 @Injectable()
 export class ImportService {
@@ -460,9 +467,17 @@ export class ImportService {
         pnl: true,
         status: true,
         accountCurrency: true,
+        updatedAt: true,
       },
     });
-    const byId = new Map(candidates.map((c) => [c.id, c]));
+    // `revision` is what a link decision sends back, so the approval names
+    // the version of the trade the trader looked at.
+    const byId = new Map(
+      candidates.map(({ updatedAt, ...c }) => [
+        c.id,
+        { ...c, revision: updatedAt.toISOString() },
+      ]),
+    );
     return {
       items: page.map((r) => {
         const stored = r.normalized as StoredTradeRow | null;
@@ -595,7 +610,9 @@ export class ImportService {
           where: { receiptId, normalized: { not: Prisma.DbNull } },
           orderBy: { ordinal: 'asc' },
         });
-        const freshDecisions = new Set<string>();
+        const now = new Date();
+        /** Decisions sent in this request, with the candidate revision a link names. */
+        const freshDecisions = new Map<string, string | undefined>();
         const decisions = new Map(
           items.map((i) => [i.id, i.decision as Decision | null]),
         );
@@ -638,7 +655,7 @@ export class ImportService {
             }
           }
           decisions.set(item.id, d.decision);
-          freshDecisions.add(item.id);
+          freshDecisions.set(item.id, d.candidateRevision);
         }
         const open = items.filter(
           (i) =>
@@ -692,6 +709,18 @@ export class ImportService {
           // version needs its own approval. A link chosen in this request
           // approves the trade as it is now.
           const decidedNow = freshDecisions.has(item.id);
+          // A link sent now must name the revision it was shown: if the trade
+          // changed since, the trader reloads and approves what is there now.
+          if (
+            decidedNow &&
+            decision === 'link' &&
+            c.candidateTradeId === item.candidateTradeId &&
+            !sameRevision(freshDecisions.get(item.id), c.expectedTradeRevision)
+          ) {
+            throw new ImportError(HttpStatus.CONFLICT, 'candidate_changed', {
+              itemId: item.id,
+            });
+          }
           const linkTargetChanged =
             decision === 'link' &&
             (c.candidateTradeId !== item.candidateTradeId ||
@@ -726,6 +755,9 @@ export class ImportService {
               // An approved partial close or re-import keeps its 'import'
               // decision, so later reviews do not quietly hold it again.
               decision: kept,
+              // Only an explicit choice in this request dates the decision.
+              decidedAt:
+                kept === null ? null : decidedNow ? now : item.decidedAt,
               openedAt: n.openedAt ? new Date(n.openedAt) : null,
               closedAt: n.closedAt ? new Date(n.closedAt) : null,
             },
@@ -843,7 +875,9 @@ export class ImportService {
         status: receipt.status,
       });
     await this.prisma.importItem.deleteMany({ where: { receiptId } });
-    if (receipt.storageKey) {
+    // While the report is still being stored, its PUT may land after this
+    // delete: keep the key so the upload path or cleanup removes the object.
+    if (receipt.storageKey && receipt.status !== S.uploading) {
       // Forget the file only once it is gone; otherwise cleanup keeps the
       // reference and tries again.
       const deleted = await this.storage

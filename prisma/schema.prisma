@@ -1025,6 +1025,9 @@ model importItem {
   disposition           String
   // import | link | keep_both | skip (user choice where one is needed)
   decision              String?
+  // When the trader last chose `decision` explicitly; a review that only
+  // carries it over leaves this as it was (SCRUM-94).
+  decidedAt             DateTime?
   normalized            Json?
   openedAt              DateTime?
   closedAt              DateTime?

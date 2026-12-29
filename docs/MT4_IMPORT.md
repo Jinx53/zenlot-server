@@ -9,11 +9,17 @@ flag defaults off.
 1. Deploy the settlement-evidence PR (`20261228180000_trade_settlement_evidence`)
    and its migration first. Nothing else depends on the import being on.
 2. Deploy this PR and run `20261228181000_mt4_import` (additive; plan fields
-   become nullable, manual validation is unchanged). Flags stay off.
+   become nullable, manual validation is unchanged) and
+   `20261229060000_import_item_decided_at` (adds a nullable column). Flags
+   stay off.
 3. Ship app builds that send `x-zenlot-trade-contract: 2`. Older builds never
    receive imported trades (they are filtered out of `/trade` responses).
 4. Turn on `IMPORT_ENABLED` for staging, verify, then `IMPORT_COMMIT_ENABLED`,
    then `IMPORT_WEB_ENABLED` once the web uploader is hosted.
+
+A `link` decision must send `candidateRevision` (the candidate's `revision`
+from the item list); a stale revision gets `409 candidate_changed` and the app
+reloads the rows.
 
 Merging to `dev` is not a production release.
 

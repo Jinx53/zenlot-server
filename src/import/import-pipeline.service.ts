@@ -574,7 +574,7 @@ export class ImportPipelineService {
       normalized: unknown;
       candidateTradeId: string | null;
       expectedTradeRevision: Date | null;
-      updatedAt: Date;
+      decidedAt: Date | null;
     },
     clockRule: unknown,
   ) {
@@ -636,7 +636,8 @@ export class ImportPipelineService {
     }
 
     // A deal the trader deleted after this preview was built comes back only
-    // with an explicit decision made after that delete. Checked under the
+    // with an explicit decision made after that delete (a review that merely
+    // carried the decision over does not count). Checked under the
     // same account lock as the delete, so preview and commit cannot disagree.
     const tombstone = await tx.importItem.findFirst({
       where: {
@@ -650,7 +651,8 @@ export class ImportPipelineService {
     if (
       tombstone &&
       (decision === null ||
-        item.updatedAt.getTime() < tombstone.updatedAt.getTime())
+        !item.decidedAt ||
+        item.decidedAt.getTime() < tombstone.updatedAt.getTime())
     ) {
       await tx.importItem.update({
         where: { id: item.id },
