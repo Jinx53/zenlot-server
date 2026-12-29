@@ -383,6 +383,25 @@ integration('SCRUM-88 actual PostgreSQL / Redis', () => {
       hasClosedTrades: true,
     });
   });
+  it('keeps imported trades out of the feed for builds without the imported-trade contract (review)', async () => {
+    const now = new Date('2026-12-27T00:00:00Z');
+    const owner = await makeUser();
+    const imported = await makeTrade(owner, 'closed_in_profit', now);
+    await db.trade.update({
+      where: { id: imported.id },
+      data: { source: 'file_import' },
+    });
+    expect(await service.needsReflection(owner, {}, now)).toEqual({
+      items: [],
+      total: 0,
+      hasClosedTrades: false,
+    });
+    const current = await service.needsReflection(owner, {}, now, {
+      includeImported: true,
+    });
+    expect(current).toMatchObject({ total: 1, hasClosedTrades: true });
+    expect(current.items.map(({ id }) => id)).toEqual([imported.id]);
+  });
   it('projects reflection-only trades, protects old deletion and keeps structured text and attachment ownership', async () => {
     const t = await makeTrade(u, 'closed', new Date(), null);
     await service.save(u, t.id, {
