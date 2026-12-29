@@ -198,8 +198,12 @@ function stats(trades: ExportTrade[], currency: string, symbol?: string) {
         : null,
     averageWin: wins.length ? money(grossProfit / wins.length) : null,
     averageLoss: losses.length ? money(grossLoss / losses.length) : null,
-    largestWin: wins.length ? money(Math.max(...wins)) : null,
-    largestLoss: losses.length ? money(Math.min(...losses)) : null,
+    largestWin: wins.length
+      ? money(wins.reduce((a, b) => Math.max(a, b)))
+      : null,
+    largestLoss: losses.length
+      ? money(losses.reduce((a, b) => Math.min(a, b)))
+      : null,
     averageR: rrs.length
       ? Math.round((sum(rrs) / rrs.length) * 100) / 100
       : null,
@@ -227,7 +231,9 @@ export function buildAnalytics(
     const map = new Map<string, ExportTrade[]>();
     for (const t of closed) {
       const k = key(t);
-      map.set(k, [...(map.get(k) ?? []), t]);
+      const group = map.get(k);
+      if (group) group.push(t);
+      else map.set(k, [t]);
     }
     return [...map.entries()].sort(([a], [b]) => a.localeCompare(b));
   };

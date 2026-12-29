@@ -152,4 +152,16 @@ describe('export report data', () => {
       reflectionPlainText: 'Reflection',
     });
   });
+
+  it('groups a long history quickly', () => {
+    const many = Array.from({ length: 50_000 }, (_, i) =>
+      trade({ pnl: i % 2 ? 10 : -5, symbol: i % 3 ? 'EURUSD' : 'GBPUSD' }),
+    );
+    const started = Date.now();
+    const { summary, bySymbol } = buildAnalytics(many, 'UTC', range);
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(summary[0].closedTrades).toBe(50_000);
+    expect(summary[0].largestWin).toBe(10);
+    expect(bySymbol).toHaveLength(2);
+  });
 });
