@@ -276,7 +276,7 @@ integration('settlement evidence with disposable PostgreSQL (SCRUM-94)', () => {
       expect(relabelled.settlementState).toBe('verified_applied');
       await expect(
         svc.updateForUser(tradeId, userId, { status: 'open' } as never),
-      ).rejects.toThrow('Cannot reopen a settled trade');
+      ).rejects.toThrow('Cannot reopen this trade');
       expect(await balance(userId)).toEqual({
         profile: 10100,
         drawdown: 10100,
@@ -300,8 +300,48 @@ integration('settlement evidence with disposable PostgreSQL (SCRUM-94)', () => {
       });
       await expect(
         trades().updateForUser(tradeId, userId, { status: 'open' } as never),
-      ).rejects.toThrow('Cannot reopen a settled trade');
+      ).rejects.toThrow('Cannot reopen this trade');
       expect((await snapshot(tradeId)).settlementState).toBe('legacy_unknown');
+    });
+
+    it('keeps an old-release close unknown when it is relabelled (review)', async () => {
+      const { userId, tradeId } = await setup();
+      const svc = trades();
+      // After the migration, a server still on the old release closes the
+      // trade, applies +100 and writes no evidence.
+      await db.trade.update({
+        where: { id: tradeId },
+        data: { status: 'closed_in_profit', pnl: 100, settlementState: null },
+      });
+      await db.riskProfile.update({
+        where: { userId },
+        data: { accountBalance: 10100 },
+      });
+      await svc.updateForUser(tradeId, userId, { status: 'closed' } as never);
+      expect((await snapshot(tradeId)).settlementState).toBe('legacy_unknown');
+      await expect(
+        svc.updateForUser(tradeId, userId, { status: 'open' } as never),
+      ).rejects.toThrow('Cannot reopen this trade');
+      await expect(
+        service.deleteTrade(userId, tradeId, 'delete_everything'),
+      ).resolves.toMatchObject({
+        balanceReversed: false,
+        balanceReviewRequired: true,
+        balanceReviewReason: 'legacy_unknown',
+      });
+      expect((await balance(userId)).profile).toBe(10100);
+    });
+
+    it('never reopens a legacy neutral close that carries a result (review)', async () => {
+      const { userId, tradeId } = await setup();
+      await db.trade.update({
+        where: { id: tradeId },
+        data: { status: 'closed', pnl: 100, settlementState: null },
+      });
+      await expect(
+        trades().updateForUser(tradeId, userId, { status: 'open' } as never),
+      ).rejects.toThrow('Cannot reopen this trade');
+      expect((await snapshot(tradeId)).status).toBe('closed');
     });
 
     it('still reopens a neutral close that applied nothing', async () => {

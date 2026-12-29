@@ -21,6 +21,7 @@ import { SETTLED_STATUSES, TradeLogService } from '../risk/trade-log.service';
 import {
   NOT_APPLIED_EVIDENCE,
   SETTLEMENT_STATES,
+  isUnprovenSettlement,
 } from '../risk/settlement-evidence';
 import { lockAccountCurrency } from '../risk/account-currency-integrity';
 import {
@@ -57,6 +58,14 @@ const GEOMETRY_AFFECTING_FIELDS = [
 ] as const;
 
 /**
+ * Deleting reverses the amount only when the app can prove it was applied
+ * in the current currency and balance; otherwise it asks for a balance review.
+ * So the advice is to reconcile first, never to delete and re-log blindly.
+ */
+export const REOPEN_SETTLED_MESSAGE =
+  'Cannot reopen this trade: its result may already be in your balance. Check your account balance first. Deleting the trade reverses its amount only when the app can confirm it was applied; otherwise it asks you to review the balance. Log the trade again only once the balance is right.';
+
+/**
  * A closed trade may be reopened only when nothing it did can reach the
  * balance again (SCRUM-94). Verified or unproven settlement evidence blocks
  * it whatever the status says, so a settled trade relabelled as a neutral
@@ -68,13 +77,11 @@ function assertReopenable(existing: trade): void {
       'Cannot reopen a closed trade while its balance is pending review.',
     );
   }
-  const evidenceApplied =
+  const mayBeInBalance =
     existing.settlementState === SETTLEMENT_STATES.applied ||
-    existing.settlementState === SETTLEMENT_STATES.legacyUnknown;
-  if (SETTLED_STATUSES.has(existing.status) || evidenceApplied) {
-    throw new BadRequestException(
-      'Cannot reopen a settled trade. Its result has already been applied to your balance; to correct it, delete the trade (its settled amount is reversed) and log it again.',
-    );
+    isUnprovenSettlement(existing);
+  if (SETTLED_STATUSES.has(existing.status) || mayBeInBalance) {
+    throw new BadRequestException(REOPEN_SETTLED_MESSAGE);
   }
 }
 
@@ -430,9 +437,19 @@ export class TradeService {
     const riskPatch =
       (await this.buildRiskRecompute(userId, existing, updateTradeDto)) ??
       this.neutralSettlementPatch(existing.status, finalStatus);
+    // A settled-status close with no evidence was closed by the previous
+    // release after the migration: it may have settled. Relabelling it keeps
+    // that warning instead of letting the new label read as unapplied.
+    const keepsUnknownEvidence =
+      existing.settlementState === null &&
+      SETTLED_STATUSES.has(existing.status) &&
+      finalStatus !== existing.status;
     const data: Prisma.tradeUpdateInput = {
       ...this.toUpdateData(updateTradeDto, preservePlannedRr),
       ...(riskPatch ?? {}),
+      ...(keepsUnknownEvidence && {
+        settlementState: SETTLEMENT_STATES.legacyUnknown,
+      }),
       ...(existing.status === 'open' &&
       ['close', 'closed'].includes(finalStatus)
         ? { closedAt: new Date() }
