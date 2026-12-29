@@ -1,8 +1,15 @@
 // Run after building the backend, so this exercises the actual compiled
 // child process and its production heap limit rather than Jest's inline path.
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
-const { existsSync } = require('node:fs');
+const { fork, spawnSync } = require('node:child_process');
+const { once } = require('node:events');
+const {
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+} = require('node:fs');
 const { join } = require('node:path');
 const { test } = require('node:test');
 
@@ -235,5 +242,93 @@ test(
     assert.deepEqual(hostile, { ok: false, code: 'parse_memory_limit' });
     assert.deepEqual(next, { ok: false, code: 'unsupported_layout' });
     assert.deepEqual(after, before);
+  },
+);
+
+test(
+  'Linux parser installs the crash-dump guard before receiving report bytes',
+  {
+    skip: process.platform !== 'linux',
+    timeout: 90_000,
+  },
+  async () => {
+    const childFile = join(parserDir, 'parse.child.js');
+    assert.ok(existsSync(join(parserDir, 'parser-dump-guard.node')));
+    const child = fork(childFile, [], {
+      execArgv: ['--max-old-space-size=128', '--max-semi-space-size=8'],
+      env: {},
+      serialization: 'advanced',
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    });
+    const exit = once(child, 'exit');
+    try {
+      // Race the exit so an absent or failed guard fails the test immediately.
+      const startup = await Promise.race([
+        once(child, 'message').then(([message]) => message),
+        exit.then(([code, signal]) => ({ code, signal })),
+      ]);
+      assert.equal(startup, 'parser_ready');
+
+      // PR_GET_DUMPABLE=0 is verified by the native addon itself, before
+      // emitting readiness. Also verify both actual process resource limits.
+      const limits = readFileSync(`/proc/${child.pid}/limits`, 'utf8');
+      assert.match(limits, /^Max core file size\s+0\s+0\s+bytes/m);
+
+      // Exercise the real SIGABRT path, not just a mocked outcome.
+      const hostile = Buffer.from(
+        '<table><tr><td>Account: 12345678</td><td>Currency: USD</td></tr></table>' +
+          '<i></i>'.repeat(1_000_000),
+      );
+      child.send({ bytes: hostile, limits: LIMITS });
+      assert.deepEqual(await exit, [null, 'SIGABRT']);
+
+      // The API-like parent survives; the next child can parse a valid report.
+      const next = await runParser(Buffer.from(statement(trade(0), 1)), LIMITS);
+      assert.equal(next.ok, true);
+    } finally {
+      child.kill('SIGKILL');
+    }
+  },
+);
+
+test(
+  'Linux parser exits without readiness when the guard is absent',
+  {
+    skip: process.platform !== 'linux',
+    timeout: 10_000,
+  },
+  async () => {
+    // Copy only the parser's compiled source directory into a disposable
+    // sibling, so require paths and dependencies are valid but the addon is absent.
+    const missing = mkdtempSync(join(parserDir, 'missing-guard-'));
+    try {
+      // Link the parse-statement dependency to its correct directory by writing
+      // a small module forwarding to the real compiled code. No report is sent.
+      copyFileSync(
+        join(parserDir, 'parse.child.js'),
+        join(missing, 'parse.child.js'),
+      );
+      // Other static imports are only node built-ins, plus parse-statement.
+      require('node:fs').writeFileSync(
+        join(missing, 'parse-statement.js'),
+        "module.exports = require('../parse-statement.js');",
+      );
+      const child = fork(join(missing, 'parse.child.js'), [], {
+        env: {},
+        stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+      });
+      let received = false;
+      child.on('message', () => {
+        received = true;
+      });
+      try {
+        assert.deepEqual(await once(child, 'exit'), [1, null]);
+        assert.equal(received, false);
+      } finally {
+        child.kill('SIGKILL');
+      }
+    } finally {
+      rmSync(missing, { recursive: true, force: true });
+    }
   },
 );

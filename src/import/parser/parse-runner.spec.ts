@@ -42,6 +42,12 @@ describe('runParser', () => {
 
   it('starts a child with its own heap limit and none of the API environment', async () => {
     const outcome = runParser(bytes, LIMITS);
+    expect(child.send).not.toHaveBeenCalled();
+    child.emit('message', 'parser_ready');
+    expect(child.send).toHaveBeenCalledWith(
+      expect.objectContaining({ bytes }),
+      expect.any(Function),
+    );
     child.emit('message', { ok: false, code: 'unsupported_layout' });
 
     await expect(outcome).resolves.toEqual({
@@ -64,10 +70,32 @@ describe('runParser', () => {
     'reports exit code %s / signal %s as %s',
     async (code, signal, expected) => {
       const outcome = runParser(bytes, LIMITS);
+      child.emit('message', 'parser_ready');
       child.emit('exit', code, signal);
       await expect(outcome).resolves.toEqual({ ok: false, code: expected });
     },
   );
+
+  it('never sends report bytes if the child exits before guard readiness', async () => {
+    const outcome = runParser(bytes, LIMITS);
+    child.emit('exit', 1, null);
+    await expect(outcome).resolves.toEqual({ ok: false, code: 'parse_failed' });
+    expect(child.send).not.toHaveBeenCalled();
+  });
+
+  it('reports an abort during startup as a failure and never sends bytes', async () => {
+    const outcome = runParser(bytes, LIMITS);
+    child.emit('exit', null, 'SIGABRT');
+    await expect(outcome).resolves.toEqual({ ok: false, code: 'parse_failed' });
+    expect(child.send).not.toHaveBeenCalled();
+  });
+
+  it('rejects an unexpected startup message without sending bytes', async () => {
+    const outcome = runParser(bytes, LIMITS);
+    child.emit('message', { ok: true });
+    await expect(outcome).resolves.toEqual({ ok: false, code: 'parse_failed' });
+    expect(child.send).not.toHaveBeenCalled();
+  });
 
   it('reports a child that cannot start', async () => {
     const outcome = runParser(bytes, LIMITS);
@@ -80,6 +108,23 @@ describe('runParser', () => {
       runParser(bytes, { ...LIMITS, timeoutMs: 5 }),
     ).resolves.toEqual({ ok: false, code: 'parse_timeout' });
     expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+    expect(child.send).not.toHaveBeenCalled();
+  });
+
+  it('fails closed if the deployed parser child is missing', async () => {
+    const oldNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      jest.mocked(existsSync).mockReturnValue(false);
+      await expect(runParser(bytes, LIMITS)).resolves.toEqual({
+        ok: false,
+        code: 'parse_failed',
+      });
+      expect(forkMock).not.toHaveBeenCalled();
+    } finally {
+      if (oldNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = oldNodeEnv;
+    }
   });
 
   it('parses inline when there is no compiled child', async () => {

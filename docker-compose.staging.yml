@@ -18,6 +18,12 @@ services:
     image: ${API_IMAGE:?set API_IMAGE to the image tag to deploy}
     restart: unless-stopped
     mem_limit: 512m
+    # Defense in depth; the parser independently disables Linux dumpability
+    # to prevent piped host collectors from receiving report memory.
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
     env_file: .env.staging
     environment:
       NODE_ENV: production

@@ -14,7 +14,8 @@ export interface RunnerLimits extends ParserLimits {
  * deadline. A timeout or out-of-memory ends the child and reports a code.
  * A worker thread can't be used: a process-wide --max-old-space-size (staging
  * sets one in NODE_OPTIONS) overrides a worker's resourceLimits.
- * Under ts-node/jest (no compiled child file) it parses inline.
+ * Under source-only ts-node/jest it parses inline; a missing compiled child
+ * in a deployed build fails closed.
  */
 export function runParser(
   bytes: Buffer,
@@ -23,10 +24,18 @@ export function runParser(
   const childFile = join(__dirname, 'parse.child.js');
   const { timeoutMs, memoryMb, ...parserLimits } = limits;
   if (!existsSync(childFile)) {
+    if (
+      __filename.endsWith('.js') ||
+      process.env.NODE_ENV === 'production' ||
+      process.env.NODE_ENV === 'prod'
+    ) {
+      return Promise.resolve({ ok: false, code: 'parse_failed' });
+    }
     return Promise.resolve(parseStatementBytes(bytes, parserLimits));
   }
   return new Promise((resolve) => {
     let settled = false;
+    let ready = false;
     const child = fork(childFile, [], {
       // Explicit flags and an empty environment: nothing is inherited from the
       // API process, neither its NODE_OPTIONS nor its secrets.
@@ -46,7 +55,23 @@ export function runParser(
       () => finish({ ok: false, code: 'parse_timeout' }),
       timeoutMs,
     );
-    child.once('message', (outcome) => finish(outcome as ParseOutcome));
+    child.on('message', (message) => {
+      if (settled) return;
+      if (!ready) {
+        // The child must have installed its crash-dump guard before any
+        // private report bytes enter its address space.
+        if (message !== 'parser_ready') {
+          finish({ ok: false, code: 'parse_failed' });
+          return;
+        }
+        ready = true;
+        child.send({ bytes, limits: parserLimits }, (error) => {
+          if (error) finish({ ok: false, code: 'parse_failed' });
+        });
+        return;
+      }
+      finish(message as ParseOutcome);
+    });
     child.on('error', () => finish({ ok: false, code: 'parse_failed' }));
     // V8 aborts when the heap limit is reached; the kernel's out-of-memory
     // killer sends SIGKILL. Our own kill only happens once already settled.
@@ -54,12 +79,11 @@ export function runParser(
       finish({
         ok: false,
         code:
-          signal === 'SIGABRT' || signal === 'SIGKILL' || code === 134
+          ready &&
+          (signal === 'SIGABRT' || signal === 'SIGKILL' || code === 134)
             ? 'parse_memory_limit'
             : 'parse_failed',
       }),
     );
-    // A failed send means the child is gone; 'exit' or 'error' reports it.
-    child.send({ bytes, limits: parserLimits }, () => undefined);
   });
 }

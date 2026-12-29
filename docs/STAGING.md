@@ -170,3 +170,29 @@ fingerprint in the Caddyfile and deploy it before running the live reset test.
   occasionally, or add a cleanup job later.
 - Nightly E2E runs and PR smoke runs hit this one small VM, so expect slower responses than
   production; if flows time out, raise `EXPO_PUBLIC_API_TIMEOUT_MS` before suspecting the app.
+
+### MT4 parser crash-dump release gate
+
+The Linux parser child must install its native `parser-dump-guard.node` addon
+before the API sends the report over IPC. The addon sets and reads back
+`PR_SET_DUMPABLE=0` / `PR_GET_DUMPABLE=0` and both `RLIMIT_CORE` values
+at zero. The staging API container also sets core ulimits to zero as defense in
+depth. A zero core-file limit alone is not sufficient for piped Linux host
+collectors (for example Apport). A missing or failed addon means the parser
+exits before receiving the report; a missing deployed child cannot fall back to
+inline parsing.
+
+The Linux build requires a C compiler and Node's development headers; the
+Docker build stage installs the compiler and compiles the addon for the same
+architecture as the runtime. No compiler or extra runtime package is needed.
+Run `yarn build && yarn test:import:memory` on Linux to check the actual
+compiled child, including its resource limits, deliberate synthetic SIGABRT,
+guard absence, and a subsequent valid report.
+
+Before production rollout, run the memory test in a disposable, network-isolated
+container of the exact candidate image, with no mounted user data or secrets.
+Verify the child emitted readiness (the native guard readback succeeded),
+verify the SIGABRT/recovery test, and check the host core collector did not
+receive or retain crash data for that synthetic child. Compare the production
+container and host configuration read-only. Absence of a core file due to a
+failed collector is not sufficient evidence.
