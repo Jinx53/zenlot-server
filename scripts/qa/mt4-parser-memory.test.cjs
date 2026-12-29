@@ -1,13 +1,14 @@
 // Run after building the backend, so this exercises the actual compiled
-// worker and its production resourceLimits rather than Jest's inline path.
+// child process and its production heap limit rather than Jest's inline path.
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
 const { existsSync } = require('node:fs');
 const { join } = require('node:path');
 const { test } = require('node:test');
 
 const parserDir = join(__dirname, '../../dist/src/import/parser');
 assert.ok(
-  existsSync(join(parserDir, 'parse.worker.js')),
+  existsSync(join(parserDir, 'parse.child.js')),
   'Build the backend before running the MT4 memory regression',
 );
 const { runParser } = require(join(parserDir, 'parse-runner.js'));
@@ -153,7 +154,7 @@ test(
 );
 
 test(
-  'bounded worker rejects row, column and depth excess without partial results',
+  'bounded parser rejects row, column and depth excess without partial results',
   { timeout: 90_000 },
   async () => {
     const cases = [
@@ -180,5 +181,59 @@ test(
         code,
       });
     }
+  },
+);
+
+test('a report that never finishes is stopped at the deadline', async () => {
+  assert.deepEqual(
+    await runParser(Buffer.from(statement(trade(0), 1)), {
+      ...LIMITS,
+      timeoutMs: 1,
+    }),
+    { ok: false, code: 'parse_timeout' },
+  );
+});
+
+test(
+  'staging NODE_OPTIONS: parser keeps its own ceiling and the API process is untouched',
+  { timeout: 90_000 },
+  () => {
+    // The hostile report needs more than 128 MB but fits in 320 MB, the
+    // staging process limit.
+    const script = `
+      const v8 = require('node:v8');
+      const { Worker } = require('node:worker_threads');
+      const { runParser } = require(${JSON.stringify(join(parserDir, 'parse-runner.js'))});
+      const limits = ${JSON.stringify(LIMITS)};
+      const mainLimit = () => v8.getHeapStatistics().heap_size_limit;
+      const workerLimit = () =>
+        new Promise((resolve, reject) => {
+          const worker = new Worker(
+            "require('node:worker_threads').parentPort.postMessage(require('node:v8').getHeapStatistics().heap_size_limit)",
+            { eval: true },
+          );
+          worker.once('message', resolve);
+          worker.once('error', reject);
+        });
+      const account = '<table><tr><td>Account: 12345678</td><td>Currency: USD</td></tr></table>';
+      (async () => {
+        const before = [mainLimit(), await workerLimit()];
+        const hostile = await runParser(
+          Buffer.from(account + '<i></i>'.repeat(1_000_000)),
+          limits,
+        );
+        const next = await runParser(Buffer.from(account), limits);
+        const after = [mainLimit(), await workerLimit()];
+        console.log(JSON.stringify({ hostile, next, before, after }));
+      })();`;
+    const child = spawnSync(process.execPath, ['-e', script], {
+      env: { ...process.env, NODE_OPTIONS: '--max-old-space-size=320' },
+      encoding: 'utf8',
+    });
+    assert.equal(child.status, 0, child.stderr);
+    const { hostile, next, before, after } = JSON.parse(child.stdout);
+    assert.deepEqual(hostile, { ok: false, code: 'parse_memory_limit' });
+    assert.deepEqual(next, { ok: false, code: 'unsupported_layout' });
+    assert.deepEqual(after, before);
   },
 );

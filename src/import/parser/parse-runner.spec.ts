@@ -1,0 +1,93 @@
+import { fork } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { existsSync } from 'node:fs';
+import { runParser } from './parse-runner';
+
+jest.mock('node:fs', () => ({
+  ...jest.requireActual<typeof import('node:fs')>('node:fs'),
+  existsSync: jest.fn(),
+}));
+jest.mock('node:child_process', () => ({
+  ...jest.requireActual<typeof import('node:child_process')>(
+    'node:child_process',
+  ),
+  fork: jest.fn(),
+}));
+
+const LIMITS = {
+  maxRows: 10,
+  maxCellsPerRow: 32,
+  maxDepth: 256,
+  timeoutMs: 1_000,
+  memoryMb: 128,
+};
+const bytes = Buffer.from('<p>not a report</p>');
+
+// The real child under a real heap limit is covered by
+// scripts/qa/mt4-parser-memory.test.cjs, which needs the compiled build.
+describe('runParser', () => {
+  const forkMock = jest.mocked(fork);
+  let child: EventEmitter & { kill: jest.Mock; send: jest.Mock };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.mocked(existsSync).mockReturnValue(true);
+    child = Object.assign(new EventEmitter(), {
+      kill: jest.fn(),
+      send: jest.fn(),
+    });
+    forkMock.mockReturnValue(child as unknown as ChildProcess);
+  });
+
+  it('starts a child with its own heap limit and none of the API environment', async () => {
+    const outcome = runParser(bytes, LIMITS);
+    child.emit('message', { ok: false, code: 'unsupported_layout' });
+
+    await expect(outcome).resolves.toEqual({
+      ok: false,
+      code: 'unsupported_layout',
+    });
+    const options = forkMock.mock.calls[0][2];
+    expect(options?.execArgv).toContain('--max-old-space-size=128');
+    expect(options?.env).toEqual({});
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+  });
+
+  it.each([
+    [null, 'SIGABRT', 'parse_memory_limit'],
+    [null, 'SIGKILL', 'parse_memory_limit'],
+    [134, null, 'parse_memory_limit'],
+    [1, null, 'parse_failed'],
+    [null, 'SIGSEGV', 'parse_failed'],
+  ])(
+    'reports exit code %s / signal %s as %s',
+    async (code, signal, expected) => {
+      const outcome = runParser(bytes, LIMITS);
+      child.emit('exit', code, signal);
+      await expect(outcome).resolves.toEqual({ ok: false, code: expected });
+    },
+  );
+
+  it('reports a child that cannot start', async () => {
+    const outcome = runParser(bytes, LIMITS);
+    child.emit('error', new Error('spawn failed'));
+    await expect(outcome).resolves.toEqual({ ok: false, code: 'parse_failed' });
+  });
+
+  it('kills the child at the deadline', async () => {
+    await expect(
+      runParser(bytes, { ...LIMITS, timeoutMs: 5 }),
+    ).resolves.toEqual({ ok: false, code: 'parse_timeout' });
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+  });
+
+  it('parses inline when there is no compiled child', async () => {
+    jest.mocked(existsSync).mockReturnValue(false);
+    await expect(runParser(bytes, LIMITS)).resolves.toEqual({
+      ok: false,
+      code: 'unsupported_layout',
+    });
+    expect(forkMock).not.toHaveBeenCalled();
+  });
+});
