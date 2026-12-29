@@ -1,14 +1,16 @@
-// Built into dist next to the compiled parser, never loaded by the API.
+// Generate a Nest source asset; Nest copies it beside the compiled parser.
+// Keeping it outside dist preserves it when Nest rebuilds or watches.
 const { existsSync, realpathSync, rmSync } = require('node:fs');
 const { join, dirname, resolve } = require('node:path');
 const { spawnSync } = require('node:child_process');
 
-if (process.platform !== 'linux') process.exit(0);
-
 const output = resolve(
   __dirname,
-  '../../dist/src/import/parser/parser-dump-guard.node',
+  '../../src/import/parser/parser-dump-guard.node',
 );
+rmSync(output, { force: true });
+if (process.platform !== 'linux') process.exit(0);
+
 const source = join(__dirname, 'parser-dump-guard.c');
 const include = [
   process.env.NODE_INCLUDE_DIR,
@@ -17,7 +19,6 @@ const include = [
   '/usr/local/include/node',
 ].find((dir) => dir && existsSync(join(dir, 'node_api.h')));
 
-rmSync(output, { force: true });
 if (!include) {
   throw new Error(
     'Node development headers are required for the Linux parser crash-dump guard',

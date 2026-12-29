@@ -184,7 +184,10 @@ inline parsing.
 
 The Linux build requires a C compiler and Node's development headers; the
 Docker build stage installs the compiler and compiles the addon for the same
-architecture as the runtime. No compiler or extra runtime package is needed.
+architecture as the runtime. Normal Nest build and development start/watch
+scripts also generate the ignored native source asset; Nest copies it beside
+the compiled child even after cleaning dist. No compiler or extra runtime
+package is needed in a deployed image.
 Run `yarn build && yarn test:import:memory` on Linux to check the actual
 compiled child, including its resource limits, deliberate synthetic SIGABRT,
 guard absence, and a subsequent valid report.

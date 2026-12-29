@@ -11,3 +11,6 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 
+
+# Generated native parser asset is compiled from source in the image.
+src/import/parser/parser-dump-guard.node
