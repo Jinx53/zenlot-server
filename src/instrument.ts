@@ -11,6 +11,7 @@ const {
   isPrivateAttachmentStorageUrl,
   isPrivateMarketingProviderUrl,
   isMarketingPreferenceUrl,
+  isImportRequestUrl,
   redactSensitiveRequestData,
 } = require('./telemetry/request-privacy');
 const {
@@ -78,6 +79,7 @@ Sentry.init({
       ignoreIncomingRequests: isTradeDateRangeUrl,
       ignoreIncomingRequestBody: (url: string) =>
         isPrivateAuthRoute(url) ||
+        isImportRequestUrl(url) ||
         isAttachmentRequestUrl(url) ||
         isJournalTagWriteUrl(url) ||
         isMarketingPreferenceUrl(url),

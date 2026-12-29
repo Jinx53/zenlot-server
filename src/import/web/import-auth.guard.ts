@@ -3,15 +3,28 @@ import {
   ExecutionContext,
   HttpStatus,
   Injectable,
+  SetMetadata,
 } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
 import { ImportError } from '../import.constants';
 import {
   IMPORT_SESSION_COOKIE,
   ImportWebSessionService,
 } from './web-session.service';
 
+export const IMPORT_WEB_ALLOWED = 'importWebAllowed';
+/**
+ * Marks the few /import/v1 routes the web uploader's cookie may call: the
+ * upload, its status and the capabilities (SCRUM-103). Review, confirm, undo,
+ * item lists and receipts stay app-only, because they change or show the
+ * trader's history and the browser session is not the app's sign-in.
+ */
+export const ImportWebAllowed = () => SetMetadata(IMPORT_WEB_ALLOWED, true);
+
 interface ImportRequest {
   user?: unknown;
+  /** Set when the caller is the web uploader's cookie session. */
+  importWeb?: boolean;
   method: string;
   headers: Record<string, string | string[] | undefined>;
 }
@@ -38,7 +51,10 @@ export function readCookie(
  */
 @Injectable()
 export class ImportAuthGuard implements CanActivate {
-  constructor(private readonly webSessions: ImportWebSessionService) {}
+  constructor(
+    private readonly webSessions: ImportWebSessionService,
+    private readonly reflector: Reflector,
+  ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const req = context.switchToHttp().getRequest<ImportRequest>();
@@ -51,7 +67,15 @@ export class ImportAuthGuard implements CanActivate {
         origin: header(req, 'origin'),
       });
       if (user) {
+        const allowed = this.reflector.getAllAndOverride<boolean>(
+          IMPORT_WEB_ALLOWED,
+          [context.getHandler(), context.getClass()],
+        );
+        if (!allowed) {
+          throw new ImportError(HttpStatus.FORBIDDEN, 'app_only');
+        }
         req.user = user;
+        req.importWeb = true;
         return true;
       }
     }

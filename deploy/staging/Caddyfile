@@ -26,6 +26,10 @@
 		respond "Open this password reset link on a device with the Zenlot staging preview installed." 200
 	}
 	handle {
-		reverse_proxy api:3000
+		reverse_proxy api:3000 {
+			# Overwrite any client-sent value: the web uploader's sign-in limits
+			# key on X-Real-IP (src/import/web/client-ip.ts).
+			header_up X-Real-IP {remote_host}
+		}
 	}
 }

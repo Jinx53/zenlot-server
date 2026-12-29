@@ -2,6 +2,7 @@ import { Type } from 'class-transformer';
 import {
   IsArray,
   IsBoolean,
+  IsEmail,
   IsIn,
   IsISO8601,
   IsInt,
@@ -11,7 +12,9 @@ import {
   IsUUID,
   Matches,
   Max,
+  MaxLength,
   Min,
+  MinLength,
   ValidateNested,
   ValidateIf,
 } from 'class-validator';
@@ -104,4 +107,16 @@ export class ExchangeCodeDto {
   @IsString()
   @Matches(/^[A-Za-z0-9_-]{20,64}$/)
   code!: string;
+}
+
+/** Web uploader sign-in on a direct visit (SCRUM-103). */
+export class WebSignInDto {
+  @IsEmail()
+  @MaxLength(320)
+  email!: string;
+
+  @IsString()
+  @MinLength(8)
+  @MaxLength(256)
+  password!: string;
 }

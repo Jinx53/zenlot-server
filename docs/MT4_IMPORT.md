@@ -78,8 +78,66 @@ accepted and an 11 MB one gets `413 file_too_large`.
 `PATCH /sessions/:id/review`, `POST /sessions/:id/confirm`,
 `POST /sessions/:id/cancel`, `GET /receipts`, `GET /receipts/:id`,
 `POST /receipts/:id/undo-preview`, `POST /receipts/:id/undo`,
-`POST /web-session/code`, `POST /web-session/exchange`, `POST /web-session/signout`.
+`POST /web-session/code`, `POST /web-session/exchange`, `POST /web-session/signin`,
+`POST /web-session/signout`.
 Errors carry a stable `code` for clients to localize.
+
+## Web uploader (SCRUM-103)
+
+The page is `https://zenlot.net/import`, served by the `zenlot-net` Worker in the
+app repo (`hosting/zenlot.net`). It talks to `https://api.zenlot.net` (staging:
+`https://staging.zenlot.net/import` talks to `https://staging-api.zenlot.net`).
+Both pairs are the same site, so the `SameSite=Strict` cookie is sent on the
+page's credentialed `fetch`.
+
+- **From the app:** `POST /web-session/code` (accessToken), then the app opens
+  `https://zenlot.net/import#code=…`. The page removes the fragment from the
+  address bar and history before anything else, then calls
+  `POST /web-session/exchange`.
+- **Direct visit:** `POST /web-session/signin` with email and password. It
+  opens the same import-only cookie and returns a CSRF token. It does not call
+  `/auth/signin`, because that revokes every refresh token and bumps
+  `authVersion`, which would sign the trader out of the app they review in.
+  For the same reason the page never calls `/auth/signout` (it would also
+  invalidate the import cookie): it calls `POST /web-session/signout`.
+  Failed and successful sign-ins are audited as `IMPORT_WEB_SIGNIN_FAILED` /
+  `IMPORT_WEB_SIGNIN_SUCCESS`. Per-IP limits: sign-in 8 and exchange 30 per
+  15 minutes, on top of the global limit.
+- Every write sends `x-csrf-token` from an allowed `Origin`; the CSRF token
+  lives only in the page's memory.
+- Each cookie names a server-side `importWebSession` row (migration
+  `20261229100000_import_web_session`, which also adds
+  `importWebSignInThrottle`). `POST /web-session/signout` needs the
+  page's `x-csrf-token` (`400 csrf_required` without it) and revokes that
+  row; it never sets a cookie, so a late answer can't clear a cookie that a
+  newer tab has set since. A revoked or replayed token is refused. The page
+  treats any answer other than `{ signedOut: true }` as not signed out and
+  offers a retry.
+- The cookie may call only `GET /capabilities`, `POST /sessions` (always
+  recorded as `surface: web`) and `GET /sessions/:id`. Both `POST /sessions`
+  (including an idempotent replay) and `GET /sessions/:id` return only
+  `receiptId`, `status` and `errorCode` to the cookie. Every other route answers
+  `403 app_only`: review, confirm, undo, items and receipts need the app's
+  access token.
+- Sign-in limits: 8 per 15 minutes per client address, and 5 attempts per
+  email per 15 minutes from any address, then `429 rate_limited`. Each
+  attempt is reserved in `importWebSignInThrottle` with one atomic upsert
+  before the password is checked, so parallel guesses can't exceed it, and a
+  correct password clears the count. It works the same for unknown emails and
+  doesn't depend on the audit log. The client address is the
+  proxy-owned `X-Real-IP` header (`IMPORT_CLIENT_IP_HEADER`), never the
+  client-supplied `X-Forwarded-For` chain that `req.ip` follows. Production
+  Nginx already overwrites `X-Real-IP` with `$remote_addr`; while Cloudflare
+  proxies `api.zenlot.net`, that is a Cloudflare address unless Nginx restores
+  the real IP from Cloudflare's ranges, so the per-email limit is the one to
+  rely on until then.
+- Telemetry: the web-session routes are dropped from Sentry like the private
+  auth routes, and every `/import/v1` request loses its body, cookies,
+  `x-csrf-token` and `Idempotency-Key` before sending.
+
+To turn it on in an environment: set `IMPORT_WEB_ORIGINS` to the page's
+origin (`https://zenlot.net`, or `https://staging.zenlot.net`), deploy, then
+set `IMPORT_WEB_ENABLED=true`. `IMPORT_ENABLED` must already be on.
 
 ## Re-grading linked trades
 

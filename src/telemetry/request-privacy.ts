@@ -37,13 +37,35 @@ export function isTradeDateRangeUrl(url: string): boolean {
 export function isSensitiveAuthRequestUrl(url: string): boolean {
   try {
     const path = decodeURIComponent(new URL(url, 'http://localhost').pathname);
-    return /^\/auth\/(?:email-change|email-verification|account-recovery)(?:\/|$)/.test(
-      path,
+    return (
+      /^\/auth\/(?:email-change|email-verification|account-recovery)(?:\/|$)/.test(
+        path,
+      ) || /^\/import\/v1\/web-session(?:\/|$)/.test(path)
     );
   } catch {
     return false;
   }
 }
+
+/**
+ * MT4 import API (SCRUM-94/103): bodies are broker reports, review choices or
+ * web-uploader credentials, and requests may carry the uploader's session
+ * cookie and CSRF token.
+ */
+export function isImportRequestUrl(url: string): boolean {
+  try {
+    const path = decodeURIComponent(new URL(url, 'http://localhost').pathname);
+    return /^\/import\/v1(?:\/|$)/.test(path);
+  } catch {
+    return false;
+  }
+}
+
+const IMPORT_SENSITIVE_HEADERS = new Set([
+  'cookie',
+  'x-csrf-token',
+  'idempotency-key',
+]);
 
 /** Keep diagnostic context, but omit app credentials and private trade filters. */
 export function redactSensitiveRequestData<T extends Event>(event: T): T {
@@ -54,11 +76,13 @@ export function redactSensitiveRequestData<T extends Event>(event: T): T {
   // guard uses the custom accessToken header. Match every casing.
   const url = request.url;
   const privateMarketing = !!url && isMarketingPreferenceUrl(url);
+  const importRequest = !!url && isImportRequestUrl(url);
   const sensitiveHeader = (name: string) => {
     const normalized = name.toLowerCase();
     return (
       normalized === 'accesstoken' ||
-      (privateMarketing && normalized.startsWith('webhook-'))
+      (privateMarketing && normalized.startsWith('webhook-')) ||
+      (importRequest && IMPORT_SENSITIVE_HEADERS.has(normalized))
     );
   };
   let headers = request.headers;
@@ -95,14 +119,18 @@ export function redactSensitiveRequestData<T extends Event>(event: T): T {
   const redactBody =
     url &&
     (isSensitiveAuthRequestUrl(url) ||
+      importRequest ||
       isAttachmentRequestUrl(url) ||
       isJournalTagWriteUrl(url) ||
       isMarketingPreferenceUrl(url)) &&
     'data' in request;
-  if (headers === request.headers && !redactBody) return event;
+  const redactCookies = importRequest && 'cookies' in request;
+  if (headers === request.headers && !redactBody && !redactCookies)
+    return event;
   const redactedRequest = { ...request };
   if (headers !== request.headers) redactedRequest.headers = headers;
   if (redactBody) delete redactedRequest.data;
+  if (redactCookies) delete redactedRequest.cookies;
   return { ...event, request: redactedRequest };
 }
 

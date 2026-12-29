@@ -10,6 +10,11 @@ describe('private auth telemetry', () => {
     '/auth/email-verification/request',
     '/auth/email-verification/confirm',
     '/auth/account-recovery/open',
+    '/import/v1/web-session/signin',
+    '/import/v1/web-session/code',
+    '/import/v1/web-session/exchange',
+    '/import/v1/web-session/signout',
+    '/import/v1/web-session%2Fsignin',
   ])('ignores %s at collection and at send time', (route) => {
     const url = `https://example.test${route}?source=mobile`;
     expect(isPrivateAuthRoute(url)).toBe(true);
@@ -23,5 +28,7 @@ describe('private auth telemetry', () => {
     const event = { request: { url: '/health' }, transaction: 'GET /health' };
     expect(dropPrivateAuthEvent(event)).toBe(event);
     expect(isPrivateAuthRoute('/auth/email-change-help')).toBe(false);
+    expect(isPrivateAuthRoute('/import/v1/web-sessions')).toBe(false);
+    expect(isPrivateAuthRoute('/import/v1/sessions')).toBe(false);
   });
 });
