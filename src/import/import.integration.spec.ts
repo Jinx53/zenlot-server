@@ -8,6 +8,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import type { QuoteGateway } from '../quote/quote.gateway';
 import { DrawdownService } from '../risk/drawdown.service';
 import { TradeLogService } from '../risk/trade-log.service';
+import { PostTradeGradingService } from '../evaluation/post-trade-grading.service';
 import { buildMt4Statement } from '../../test/fixtures/import/mt4-statement.fixture';
 import { ImportAccountCleanupService } from './import-account-cleanup.service';
 import { ImportPipelineService } from './import-pipeline.service';
@@ -52,6 +53,7 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
   let pipeline: ImportPipelineService;
   let undo: ImportUndoService;
   let tradeLog: TradeLogService;
+  let grading: PostTradeGradingService;
   const jobs: { name: string; receiptId: string }[] = [];
   const gateway = { emitHistoryRefresh: jest.fn() } as unknown as QuoteGateway;
 
@@ -67,8 +69,11 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
       }),
     } as unknown as Queue;
     imports = new ImportService(db, storage, queue, config);
-    pipeline = new ImportPipelineService(db, storage, gateway, config);
-    undo = new ImportUndoService(db, gateway);
+    grading = new PostTradeGradingService(db, {
+      enqueuePostTradeCoaching: jest.fn().mockResolvedValue(undefined),
+    } as never);
+    pipeline = new ImportPipelineService(db, storage, gateway, config, grading);
+    undo = new ImportUndoService(db, gateway, grading);
     tradeLog = new TradeLogService(
       db,
       {} as never,
@@ -1275,6 +1280,51 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
       });
       expect(linked.status).toBe('closed_in_profit');
       expect(linked.settlementState).toBe('legacy_unknown');
+    });
+
+    it('grades a graded manual trade again when the broker result replaces it, and after Undo (review)', async () => {
+      const userId = await newUser();
+      const { html, n } = await brokerRow(userId, true);
+      const manual = await logManual(userId, n, 'closed_in_profit', 25);
+      // Logged as a +1R win against a stop 20 pips away.
+      const stop = n.side === 'buy' ? n.entry - 0.002 : n.entry + 0.002;
+      await db.trade.update({
+        where: { id: manual.id },
+        data: { stopLoss: { value: stop, pips: 20 }, rMultiple: 1 },
+      });
+      await grading.gradeClosedTrade(userId, manual.id);
+      const before = await db.tradeVerdict.findFirstOrThrow({
+        where: { tradeId: manual.id },
+        orderBy: { createdAt: 'desc' },
+      });
+      expect(before.outcome).toBe('win');
+      const spy = jest.spyOn(grading, 'gradeClosedTrade');
+      const receiptId = await linkAndCommit(userId, html);
+      const linked = await db.tradeVerdict.findFirstOrThrow({
+        where: { tradeId: manual.id },
+        orderBy: { createdAt: 'desc' },
+      });
+      // The broker says it lost: the newest verdict agrees.
+      expect(linked.outcome).toBe('loss');
+      expect(spy).toHaveBeenCalledTimes(1);
+      const plan = await undo.preview(userId, receiptId);
+      await undo.undo(userId, receiptId, plan.version);
+      const restored = await db.tradeVerdict.findFirstOrThrow({
+        where: { tradeId: manual.id },
+        orderBy: { createdAt: 'desc' },
+      });
+      expect(restored.outcome).toBe('win');
+      spy.mockRestore();
+    });
+
+    it('leaves an ungraded manual trade ungraded when it is linked (review control)', async () => {
+      const userId = await newUser();
+      const { html, n } = await brokerRow(userId, true);
+      const manual = await logManual(userId, n, 'closed_in_profit', 25);
+      await linkAndCommit(userId, html);
+      expect(
+        await db.tradeVerdict.count({ where: { tradeId: manual.id } }),
+      ).toBe(0);
     });
 
     it.each([

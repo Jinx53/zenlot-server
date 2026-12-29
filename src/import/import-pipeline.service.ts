@@ -30,6 +30,8 @@ import {
 } from './parser/mt4-html.parser';
 import { runParser } from './parser/parse-runner';
 import { ImportStorage } from './storage/import-storage';
+import { PostTradeGradingService } from '../evaluation/post-trade-grading.service';
+import { regradeChangedTrades } from './import-regrade';
 
 export const IMPORT_CONFIG = Symbol('IMPORT_CONFIG');
 const LEASE_MS = 2 * 60_000;
@@ -135,6 +137,7 @@ export class ImportPipelineService {
     private readonly storage: ImportStorage,
     private readonly gateway: QuoteGateway,
     @Inject(IMPORT_CONFIG) private readonly config: ImportConfig,
+    private readonly grading: PostTradeGradingService,
   ) {}
 
   private async claim(
@@ -558,6 +561,14 @@ export class ImportPipelineService {
         },
       });
     });
+    // A graded manual trade whose result the link replaced is graded again.
+    await regradeChangedTrades(
+      this.prisma,
+      this.grading,
+      userId,
+      receiptId,
+      'linked',
+    );
     // History-only refresh; never a trade-closed or trade-created event.
     this.gateway.emitHistoryRefresh(userId, { receiptId });
   }

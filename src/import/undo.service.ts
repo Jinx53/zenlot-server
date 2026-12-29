@@ -15,6 +15,8 @@ import {
   RECEIPT_STATUS as S,
   UNDOABLE_STATUSES,
 } from './import.constants';
+import { PostTradeGradingService } from '../evaluation/post-trade-grading.service';
+import { regradeChangedTrades } from './import-regrade';
 
 type UndoAction = 'remove' | 'restore';
 interface UndoPlanItem {
@@ -60,6 +62,7 @@ export class ImportUndoService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly gateway: QuoteGateway,
+    private readonly grading: PostTradeGradingService,
   ) {}
 
   private async owned(userId: string, receiptId: string) {
@@ -333,6 +336,14 @@ export class ImportUndoService {
         });
       },
       { timeout: 60_000 },
+    );
+    // A restored manual trade gets its grade back in line with its own result.
+    await regradeChangedTrades(
+      this.prisma,
+      this.grading,
+      userId,
+      receiptId,
+      'undone',
     );
     this.gateway.emitHistoryRefresh(userId, { receiptId });
     const after = await this.prisma.importReceipt.findUniqueOrThrow({
