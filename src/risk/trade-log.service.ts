@@ -45,6 +45,8 @@ import {
 import {
   decideReversal,
   NOT_APPLIED_EVIDENCE,
+  UNKNOWN_EVIDENCE,
+  closeNeedsReconciliation,
   recordAppliedSettlement,
   ReversalReviewReason,
 } from './settlement-evidence';
@@ -342,9 +344,13 @@ export class TradeLogService {
     const { updated, before, after } = await this.prisma.$transaction(
       async (tx) => {
         const { accountCurrency } = await lockAccountCurrency(tx, userId);
+        // An open trade that may already have settled once is closed without
+        // settling again; its balance goes to review instead.
+        const reconcile = await closeNeedsReconciliation(tx, tradeId, userId);
         const balanceReviewRequired =
+          reconcile ||
           canonicalAccountCurrency(accountCurrency) !==
-          canonicalAccountCurrency(existing.accountCurrency);
+            canonicalAccountCurrency(existing.accountCurrency);
         const closeData = {
           closedPrice: exitPrice,
           closedExchangeRate: closeExchangeRate,
@@ -354,7 +360,7 @@ export class TradeLogService {
           status,
           closedAt: new Date(),
           closedReason: 'manual',
-          ...NOT_APPLIED_EVIDENCE,
+          ...(reconcile ? UNKNOWN_EVIDENCE : NOT_APPLIED_EVIDENCE),
         };
         // Claim the still-open row atomically. A concurrent close that loses
         // this conditional update must not settle PnL or mutate drawdown.
@@ -640,10 +646,14 @@ export class TradeLogService {
     const { updated, before, after } = await this.prisma.$transaction(
       async (tx) => {
         const { accountCurrency } = await lockAccountCurrency(tx, userId);
-        const balanceReviewRequired =
+        const reconcile =
           pnl !== null &&
-          canonicalAccountCurrency(accountCurrency) !==
-            canonicalAccountCurrency(existing.accountCurrency);
+          (await closeNeedsReconciliation(tx, existing.id, userId));
+        const balanceReviewRequired =
+          reconcile ||
+          (pnl !== null &&
+            canonicalAccountCurrency(accountCurrency) !==
+              canonicalAccountCurrency(existing.accountCurrency));
         const closeData = {
           ...data,
           // Trade amounts remain denominated in the immutable opening currency.
@@ -659,7 +669,7 @@ export class TradeLogService {
           pnl,
           rMultiple,
           balanceReviewRequired,
-          ...NOT_APPLIED_EVIDENCE,
+          ...(reconcile ? UNKNOWN_EVIDENCE : NOT_APPLIED_EVIDENCE),
         } as Prisma.tradeUpdateManyMutationInput;
         // Claim only an open trade owned by this user. This closes the race
         // between the caller's snapshot and settlement of realized PnL.

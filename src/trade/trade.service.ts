@@ -498,7 +498,11 @@ export class TradeService {
       return { ...NOT_APPLIED_EVIDENCE };
     }
     if (from !== 'open' && to === 'open') {
+      // A reopened trade has no result yet, so it never reads as one that
+      // may have settled before.
       return {
+        pnl: null,
+        closedAt: null,
         settlementState: null,
         settledPnl: null,
         settledCurrency: null,
