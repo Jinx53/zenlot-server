@@ -897,6 +897,57 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
     expect(kept.counts).toMatchObject({ awaitingDecision: 0 });
   });
 
+  it('holds a ready row whose deal was deleted after its preview was built', async () => {
+    const userId = await newUser();
+    const { html } = buildMt4Statement({ closedTrades: 2 });
+    const prepare = async () => {
+      const p = await parsed(userId, html);
+      return imports.review(userId, p.receiptId, {
+        expectedVersion: p.version,
+        clockRule: { kind: 'fixed', offsetMinutes: 0 },
+        confirmClock: true,
+        confirmAccount: true,
+      });
+    };
+    // Receipt A is previewed and left ready; receipt B imports the same deals.
+    const a = await prepare();
+    const b = await prepare();
+    await imports.confirm(userId, b.receiptId, b.version);
+    await pipeline.commit(b.receiptId);
+    const victim = await db.trade.findFirstOrThrow({
+      where: { userId, source: 'file_import' },
+      orderBy: { createdAt: 'asc' },
+    });
+    await tradeLog.deleteTrade(userId, victim.id);
+    const before = await db.trade.count({ where: { userId } });
+
+    const fresh = await imports.getSession(userId, a.receiptId);
+    await imports.confirm(userId, a.receiptId, fresh.version);
+    await pipeline.commit(a.receiptId);
+    // The deleted deal stays out; the other one is already imported.
+    expect(await db.trade.count({ where: { userId } })).toBe(before);
+    expect(
+      await db.trade.count({
+        where: { userId, brokerExecutionKey: victim.brokerExecutionKey },
+      }),
+    ).toBe(0);
+    const held = await db.importItem.findFirstOrThrow({
+      where: {
+        receiptId: a.receiptId,
+        executionKey: victim.brokerExecutionKey,
+      },
+    });
+    expect(held).toMatchObject({
+      disposition: 'previously_removed',
+      reasonCode: 'removed_by_user',
+      decision: null,
+    });
+    expect(
+      (await db.importReceipt.findUniqueOrThrow({ where: { id: a.receiptId } }))
+        .status,
+    ).toBe('COMPLETED_WITH_REVIEW');
+  });
+
   it('resolves a skipped previously removed execution on commit', async () => {
     const userId = await newUser();
     const { html } = buildMt4Statement({ closedTrades: 3 });

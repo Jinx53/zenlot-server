@@ -476,6 +476,7 @@ export class ImportPipelineService {
       normalized: unknown;
       candidateTradeId: string | null;
       expectedTradeRevision: Date | null;
+      updatedAt: Date;
     },
     clockRule: unknown,
   ) {
@@ -532,6 +533,34 @@ export class ImportPipelineService {
               disposition: 'conflict',
               reasonCode: 'changed_since_last_import',
             },
+      });
+      return;
+    }
+
+    // A deal the trader deleted after this preview was built comes back only
+    // with an explicit decision made after that delete. Checked under the
+    // same account lock as the delete, so preview and commit cannot disagree.
+    const tombstone = await tx.importItem.findFirst({
+      where: {
+        disposition: 'removed_by_user',
+        executionKey: n.executionKey,
+        receipt: { userId },
+      },
+      orderBy: { updatedAt: 'desc' },
+      select: { updatedAt: true },
+    });
+    if (
+      tombstone &&
+      (decision === null ||
+        item.updatedAt.getTime() < tombstone.updatedAt.getTime())
+    ) {
+      await tx.importItem.update({
+        where: { id: item.id },
+        data: {
+          disposition: 'previously_removed',
+          reasonCode: 'removed_by_user',
+          decision: null,
+        },
       });
       return;
     }
