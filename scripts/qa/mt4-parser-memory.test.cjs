@@ -202,6 +202,73 @@ test('a child that cannot become ready before its deadline is unavailable', asyn
 });
 
 test(
+  'a protected real child stalled after report transfer starts times out and is reaped',
+  { skip: process.platform !== 'linux', timeout: 30_000 },
+  async (t) => {
+    const childProcess = require('node:child_process');
+    const report = Buffer.from(
+      statement(
+        Array.from({ length: 9005 }, (_, i) => trade(i)).join(''),
+        9005,
+      ),
+    );
+    let child;
+    let exited;
+    let ready = false;
+    let protectedLimits = false;
+    let sent = false;
+    let stopped = false;
+    const intercept = t.mock.method(childProcess, 'fork', (...args) => {
+      child = fork(...args);
+      exited = once(child, 'exit');
+      // Observe the actual compiled child's guard-verified readiness before
+      // the runner handles it. No production protocol or timer is replaced.
+      child.prependListener('message', (message) => {
+        if (message === 'parser_ready') {
+          ready = true;
+          protectedLimits = /^Max core file size\s+0\s+0\s+bytes/m.test(
+            readFileSync(`/proc/${child.pid}/limits`, 'utf8'),
+          );
+        }
+      });
+      const send = child.send.bind(child);
+      child.send = (message, ...sendArgs) => {
+        // Start the real IPC transfer, then deliberately stall that child.
+        // The deadline is generous for startup, not a timing race against
+        // how fast a particular CI machine parses a large report.
+        const accepted = send(message, ...sendArgs);
+        sent = ready && message.bytes === report;
+        stopped = child.kill('SIGSTOP');
+        return accepted;
+      };
+      return child;
+    });
+    try {
+      assert.deepEqual(
+        await runParser(report, { ...LIMITS, timeoutMs: 10_000 }),
+        { ok: false, code: 'parse_timeout' },
+      );
+      assert.equal(ready, true);
+      assert.equal(protectedLimits, true);
+      assert.equal(sent, true);
+      assert.equal(stopped, true);
+      assert.deepEqual(await exited, [null, 'SIGKILL']);
+    } finally {
+      // Always restore the test interception and reap the synthetic child,
+      // even if an assertion fails while it is stopped.
+      intercept.mock.restore();
+      if (child && child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+      }
+      if (exited) await exited;
+    }
+    // Recovery uses an unmodified fork and real parser.
+    const next = await runParser(Buffer.from(statement(trade(0), 1)), LIMITS);
+    assert.equal(next.ok, true);
+  },
+);
+
+test(
   'staging NODE_OPTIONS: parser keeps its own ceiling and the API process is untouched',
   { timeout: 90_000 },
   () => {
