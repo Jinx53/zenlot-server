@@ -23,7 +23,9 @@ import { ImportService, UploadedReport } from '../src/import/import.service';
 import { ImportUndoService } from '../src/import/undo.service';
 import { ImportAuthGuard } from '../src/import/web/import-auth.guard';
 import { ImportWebSessionService } from '../src/import/web/web-session.service';
+import { AuditService } from '../src/audit/audit.service';
 import { PrismaService } from '../src/prisma/prisma.service';
+import { UserService } from '../src/user/user.service';
 
 /**
  * HTTP boundary of the MT4 import (SCRUM-94): multipart limits as registered
@@ -77,6 +79,19 @@ const prisma = {
   },
   user: { findUnique: jest.fn().mockResolvedValue(user) },
 };
+const users = {
+  validateUser: jest.fn((email: string, password: string) =>
+    Promise.resolve(
+      email === 'trader@zenlot.test' && password === 'right-password'
+        ? { ...user }
+        : null,
+    ),
+  ),
+  findByEmail: jest.fn((email: string) =>
+    Promise.resolve(email === 'trader@zenlot.test' ? user : null),
+  ),
+};
+const audit = { log: jest.fn().mockResolvedValue(undefined) };
 
 describe('MT4 import HTTP boundary (e2e)', () => {
   let app: NestFastifyApplication;
@@ -106,6 +121,8 @@ describe('MT4 import HTTP boundary (e2e)', () => {
         { provide: ImportService, useValue: imports },
         { provide: ImportUndoService, useValue: {} },
         { provide: PrismaService, useValue: prisma },
+        { provide: UserService, useValue: users },
+        { provide: AuditService, useValue: audit },
         {
           provide: ConfigService,
           useValue: new ConfigService({ JWT_SECRET: 'e2e-only-secret' }),
@@ -295,5 +312,97 @@ describe('MT4 import HTTP boundary (e2e)', () => {
       headers: { cookie: jar },
     });
     expect(revoked.statusCode).toBe(401);
+  });
+  it('signs in a direct visit to an import-only cookie without ending app sessions', async () => {
+    user.authVersion = 7;
+    const body = { email: 'trader@zenlot.test', password: 'right-password' };
+
+    const wrongOrigin = await app.inject({
+      method: 'POST',
+      url: '/import/v1/web-session/signin',
+      payload: body,
+      headers: { origin: 'https://evil.test' },
+    });
+    expect(wrongOrigin.statusCode).toBe(403);
+    expect(wrongOrigin.json()).toMatchObject({ code: 'origin_not_allowed' });
+    expect(users.validateUser).not.toHaveBeenCalled();
+
+    const wrongPassword = await app.inject({
+      method: 'POST',
+      url: '/import/v1/web-session/signin',
+      payload: { ...body, password: 'wrong-password' },
+      headers: { origin: WEB_ORIGIN },
+    });
+    expect(wrongPassword.statusCode).toBe(401);
+    expect(wrongPassword.json()).toMatchObject({ code: 'invalid_credentials' });
+    expect(wrongPassword.headers['set-cookie']).toBeUndefined();
+    expect(audit.log).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        action: 'IMPORT_WEB_SIGNIN_FAILED',
+        userId: user.id,
+      }),
+    );
+    expect(JSON.stringify(audit.log.mock.calls)).not.toContain(
+      'wrong-password',
+    );
+
+    const ok = await app.inject({
+      method: 'POST',
+      url: '/import/v1/web-session/signin',
+      payload: body,
+      headers: { origin: WEB_ORIGIN },
+    });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.headers['cache-control']).toBe('no-store');
+    const cookie = String(ok.headers['set-cookie']);
+    expect(cookie).toMatch(
+      /^zl_import=[^;]+; Path=\/import\/v1; HttpOnly; Secure; SameSite=Strict; Max-Age=1800$/,
+    );
+    const { csrfToken } = ok.json<{ csrfToken: string }>();
+    expect(csrfToken).toMatch(/^[A-Za-z0-9_-]{32}$/);
+    // No app token is issued, and the app's sessions are untouched.
+    expect(Object.keys(ok.json<object>()).sort()).toEqual([
+      'csrfToken',
+      'expiresInSeconds',
+    ]);
+    expect(user.authVersion).toBe(7);
+    expect(audit.log).toHaveBeenLastCalledWith(
+      expect.objectContaining({ action: 'IMPORT_WEB_SIGNIN_SUCCESS' }),
+    );
+
+    const jar = cookie.split(';')[0];
+    const read = await app.inject({
+      method: 'GET',
+      url: '/import/v1/capabilities',
+      headers: { cookie: jar },
+    });
+    expect(read.statusCode).toBe(200);
+
+    const out = await app.inject({
+      method: 'POST',
+      url: '/import/v1/web-session/signout',
+      headers: { cookie: jar, origin: WEB_ORIGIN },
+    });
+    expect(out.statusCode).toBe(200);
+    expect(String(out.headers['set-cookie'])).toMatch(
+      /^zl_import=; .*Max-Age=0$/,
+    );
+  });
+
+  it('refuses web sign-in while the web uploader is off', async () => {
+    const config = app.get<{ webEnabled: boolean }>(IMPORT_CONFIG);
+    config.webEnabled = false;
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/import/v1/web-session/signin',
+        payload: { email: 'trader@zenlot.test', password: 'right-password' },
+        headers: { origin: WEB_ORIGIN },
+      });
+      expect(res.statusCode).toBe(403);
+      expect(res.json()).toMatchObject({ code: 'import_web_disabled' });
+    } finally {
+      config.webEnabled = true;
+    }
   });
 });

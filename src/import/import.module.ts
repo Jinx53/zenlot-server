@@ -1,9 +1,11 @@
 import { Module } from '@nestjs/common';
 import { BullModule } from '@nestjs/bullmq';
 import { ConfigService } from '@nestjs/config';
+import { AuditModule } from '../audit/audit.module';
 import { EvaluationModule } from '../evaluation/evaluation.module';
 import { PrismaModule } from '../prisma/prisma.module';
 import { QuoteModule } from '../quote/quote.module';
+import { UserModule } from '../user/user.module';
 import {
   ImportController,
   ImportWebSessionController,
@@ -28,6 +30,8 @@ import { ImportWebSessionService } from './web/web-session.service';
     PrismaModule,
     QuoteModule,
     EvaluationModule,
+    UserModule,
+    AuditModule,
     BullModule.registerQueue({ name: IMPORT_QUEUE }),
   ],
   controllers: [ImportController, ImportWebSessionController],

@@ -7,7 +7,9 @@ import {
   randomBytes,
   timingSafeEqual,
 } from 'node:crypto';
+import { AuditService } from '../../audit/audit.service';
 import { PrismaService } from '../../prisma/prisma.service';
+import { UserService } from '../../user/user.service';
 import { IMPORT_CONFIG } from '../import-pipeline.service';
 import type { ImportConfig } from '../import.config';
 import { ImportError } from '../import.constants';
@@ -41,6 +43,8 @@ export class ImportWebSessionService {
     private readonly prisma: PrismaService,
     config: ConfigService,
     @Inject(IMPORT_CONFIG) private readonly importConfig: ImportConfig,
+    private readonly users: UserService,
+    private readonly audit: AuditService,
   ) {
     const base = config.get<string>('JWT_SECRET');
     // A purpose-bound key: an import session can't pass as an access token.
@@ -102,10 +106,54 @@ export class ImportWebSessionService {
     if (!user || user.deletedAt || user.authVersion !== row.authVersion) {
       throw new ImportError(HttpStatus.UNAUTHORIZED, 'invalid_code');
     }
+    return this.issue(user.id, user.authVersion);
+  }
+
+  /**
+   * Direct visit to the web uploader (SCRUM-103): email and password open an
+   * import-only cookie session. Unlike /auth/signin this issues no access or
+   * refresh token and leaves authVersion alone, so the trader's phone stays
+   * signed in; signing out clears only this cookie.
+   */
+  async signIn(
+    email: string,
+    password: string,
+    meta: { origin?: string; ip?: string; userAgent?: string },
+  ) {
+    this.assertEnabled();
+    if (!this.isAllowedOrigin(meta.origin))
+      throw new ImportError(HttpStatus.FORBIDDEN, 'origin_not_allowed');
+    const user = await this.users.validateUser(email, password);
+    if (!user) {
+      const known = await this.users.findByEmail(email);
+      await this.audit.log({
+        userId: known?.id,
+        action: 'IMPORT_WEB_SIGNIN_FAILED',
+        resource: 'import',
+        resourceId: known?.id,
+        changes: { reason: 'invalid_credentials' },
+        ipAddress: meta.ip,
+        userAgent: meta.userAgent,
+      });
+      throw new ImportError(HttpStatus.UNAUTHORIZED, 'invalid_credentials');
+    }
+    const session = await this.issue(user.id, user.authVersion);
+    await this.audit.log({
+      userId: user.id,
+      action: 'IMPORT_WEB_SIGNIN_SUCCESS',
+      resource: 'import',
+      resourceId: user.id,
+      ipAddress: meta.ip,
+      userAgent: meta.userAgent,
+    });
+    return session;
+  }
+
+  private async issue(userId: string, authVersion: number) {
     const csrf = randomBytes(24).toString('base64url');
     const claims: ImportSessionClaims = {
-      sub: user.id,
-      av: user.authVersion,
+      sub: userId,
+      av: authVersion,
       csrf,
       purpose: 'import_web',
     };

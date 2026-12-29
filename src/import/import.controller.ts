@@ -14,6 +14,7 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common';
+import { RouteConfig } from '@nestjs/platform-fastify';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { Public } from '../custom_decorator/public.decorator';
@@ -24,6 +25,7 @@ import {
   ListItemsQueryDto,
   ListReceiptsQueryDto,
   ReviewImportDto,
+  WebSignInDto,
 } from './dto/import.dto';
 import { ImportError } from './import.constants';
 import { ImportService, UploadedReport } from './import.service';
@@ -32,6 +34,11 @@ import { ImportAuthGuard } from './web/import-auth.guard';
 import { ImportWebSessionService } from './web/web-session.service';
 
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{8,128}$/;
+
+// Per IP, on top of the global limit: a password guess and a code guess are
+// both cheap to send.
+const WEB_SIGNIN_RATE_LIMIT = { max: 8, timeWindow: '15 minutes' };
+const WEB_EXCHANGE_RATE_LIMIT = { max: 30, timeWindow: '15 minutes' };
 
 function requireKey(key: string | undefined): string {
   if (!key || !IDEMPOTENCY_KEY.test(key)) {
@@ -213,6 +220,7 @@ export class ImportWebSessionController {
   @Public()
   @Post('exchange')
   @HttpCode(HttpStatus.OK)
+  @RouteConfig({ rateLimit: WEB_EXCHANGE_RATE_LIMIT })
   async exchange(
     @Body() dto: ExchangeCodeDto,
     @Headers('origin') origin: string | undefined,
@@ -228,10 +236,38 @@ export class ImportWebSessionController {
   }
 
   @Public()
+  @Post('signin')
+  @HttpCode(HttpStatus.OK)
+  @RouteConfig({ rateLimit: WEB_SIGNIN_RATE_LIMIT })
+  @ApiOperation({
+    summary:
+      'Direct visit: email and password for an import-only cookie (no app sign-out)',
+  })
+  async signIn(
+    @Body() dto: WebSignInDto,
+    @Headers('origin') origin: string | undefined,
+    @Req() req: FastifyRequest,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ) {
+    const session = await this.sessions.signIn(dto.email, dto.password, {
+      origin,
+      ip: req.ip,
+      userAgent: req.headers['user-agent'],
+    });
+    void reply.header('Set-Cookie', this.sessions.cookie(session.token));
+    void reply.header('Cache-Control', 'no-store');
+    return {
+      csrfToken: session.csrf,
+      expiresInSeconds: session.expiresInSeconds,
+    };
+  }
+
+  @Public()
   @Post('signout')
   @HttpCode(HttpStatus.OK)
   signout(@Res({ passthrough: true }) reply: FastifyReply) {
     void reply.header('Set-Cookie', this.sessions.cookie(null));
+    void reply.header('Cache-Control', 'no-store');
     return { signedOut: true };
   }
 }

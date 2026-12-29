@@ -78,8 +78,37 @@ accepted and an 11 MB one gets `413 file_too_large`.
 `PATCH /sessions/:id/review`, `POST /sessions/:id/confirm`,
 `POST /sessions/:id/cancel`, `GET /receipts`, `GET /receipts/:id`,
 `POST /receipts/:id/undo-preview`, `POST /receipts/:id/undo`,
-`POST /web-session/code`, `POST /web-session/exchange`, `POST /web-session/signout`.
+`POST /web-session/code`, `POST /web-session/exchange`, `POST /web-session/signin`,
+`POST /web-session/signout`.
 Errors carry a stable `code` for clients to localize.
+
+## Web uploader (SCRUM-103)
+
+The page is `https://zenlot.net/import`, served by the `zenlot-net` Worker in the
+app repo (`hosting/zenlot.net`). It talks to `https://api.zenlot.net` (staging:
+`https://staging.zenlot.net/import` talks to `https://staging-api.zenlot.net`).
+Both pairs are the same site, so the `SameSite=Strict` cookie is sent on the
+page's credentialed `fetch`.
+
+- **From the app:** `POST /web-session/code` (accessToken), then the app opens
+  `https://zenlot.net/import#code=…`. The page removes the fragment from the
+  address bar and history before anything else, then calls
+  `POST /web-session/exchange`.
+- **Direct visit:** `POST /web-session/signin` with email and password. It
+  opens the same import-only cookie and returns a CSRF token. It does not call
+  `/auth/signin`, because that revokes every refresh token and bumps
+  `authVersion`, which would sign the trader out of the app they review in.
+  For the same reason the page never calls `/auth/signout` (it would also
+  invalidate the import cookie): it calls `POST /web-session/signout`.
+  Failed and successful sign-ins are audited as `IMPORT_WEB_SIGNIN_FAILED` /
+  `IMPORT_WEB_SIGNIN_SUCCESS`. Per-IP limits: sign-in 8 and exchange 30 per
+  15 minutes, on top of the global limit.
+- Every write sends `x-csrf-token` from an allowed `Origin`; the CSRF token
+  lives only in the page's memory.
+
+To turn it on in an environment: set `IMPORT_WEB_ORIGINS` to the page's
+origin (`https://zenlot.net`, or `https://staging.zenlot.net`), deploy, then
+set `IMPORT_WEB_ENABLED=true`. `IMPORT_ENABLED` must already be on.
 
 ## Re-grading linked trades
 
