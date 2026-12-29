@@ -109,6 +109,12 @@ export const exportFilename = (range: Range) =>
  */
 @Injectable()
 export class ExportService {
+  /** Ledger records looked at per page, and pages per sweep. */
+  static CLEANUP_PAGE = 500;
+  static CLEANUP_PAGES = 20;
+  /** Where the last sweep's cleanup stopped; it carries on from there. */
+  private cleanupAfter: { createdAt: Date; key: string } | null = null;
+
   private readonly logger = new Logger(ExportService.name);
   private health: { ok: boolean; at: number } | null = null;
   private readonly source: ExportSource;
@@ -914,32 +920,56 @@ export class ExportService {
    * an upload that lands after an earlier delete is still caught.
    */
   private async cleanUpObjects(now: Date) {
-    const objects = await this.prisma.reportExportObject.findMany({
-      orderBy: { createdAt: 'asc' },
-      take: 500,
-    });
-    if (!objects.length) return;
-    const exports = await this.prisma.reportExport.findMany({
-      where: { id: { in: [...new Set(objects.map((o) => o.exportId))] } },
-    });
-    const byId = new Map(exports.map((e) => [e.id, e]));
     const settledBefore = new Date(now.getTime() - EXPORT_LATE_WRITE_MS);
-    for (const object of objects) {
-      const row = byId.get(object.exportId) ?? null;
-      if (this.needed(row, object.key, now)) continue;
-      try {
-        await this.deleteObject(object.exportId, object.key);
-        if (object.createdAt < settledBefore) {
-          await this.prisma.reportExportObject.deleteMany({
-            where: { key: object.key },
+    for (let page = 0; page < ExportService.CLEANUP_PAGES; page++) {
+      const after = this.cleanupAfter;
+      // Seek past what was looked at, so records still in use (live links,
+      // running attempts) never hold back the ones behind them.
+      const objects = await this.prisma.reportExportObject.findMany({
+        where: after
+          ? {
+              OR: [
+                { createdAt: { gt: after.createdAt } },
+                { createdAt: after.createdAt, key: { gt: after.key } },
+              ],
+            }
+          : {},
+        orderBy: [{ createdAt: 'asc' }, { key: 'asc' }],
+        take: ExportService.CLEANUP_PAGE,
+      });
+      const last = objects.at(-1);
+      // A short page is the end of the ledger: start from the top next time.
+      this.cleanupAfter =
+        last && objects.length === ExportService.CLEANUP_PAGE
+          ? { createdAt: last.createdAt, key: last.key }
+          : null;
+      if (!objects.length) return;
+      const exports = await this.prisma.reportExport.findMany({
+        where: { id: { in: [...new Set(objects.map((o) => o.exportId))] } },
+      });
+      const byId = new Map(exports.map((e) => [e.id, e]));
+      for (const object of objects) {
+        const row = byId.get(object.exportId) ?? null;
+        if (this.needed(row, object.key, now)) continue;
+        try {
+          await this.deleteObject(object.exportId, object.key);
+          if (object.createdAt < settledBefore) {
+            await this.prisma.reportExportObject.deleteMany({
+              where: { key: object.key },
+            });
+          }
+        } catch (error) {
+          // The record stays, so the next pass deletes it again.
+          this.logger.warn(`Export ${object.exportId} file cleanup will retry`);
+          Sentry.captureException(error, {
+            extra: {
+              exportId: object.exportId,
+              context: 'ExportService.sweep',
+            },
           });
         }
-      } catch (error) {
-        this.logger.warn(`Export ${object.exportId} file cleanup will retry`);
-        Sentry.captureException(error, {
-          extra: { exportId: object.exportId, context: 'ExportService.sweep' },
-        });
       }
+      if (!this.cleanupAfter) return;
     }
   }
 

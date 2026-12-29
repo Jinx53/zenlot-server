@@ -6,6 +6,7 @@ import type { EmailService } from '../email/email.service';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { ExportConfig } from './export.config';
 import { EXPORT_STATUS as S } from './export.constants';
+import { BLANK_TEXT_PATTERN, isBlank } from './export-source';
 import { ExportService } from './export.service';
 import { signExportToken } from './export-token';
 import { Workbook } from 'exceljs';
@@ -365,6 +366,131 @@ integration('Report export against PostgreSQL (SCRUM-101)', () => {
       tooLargeLimit: 1_000,
     });
     expect(email.sendReportExportProblem).toHaveBeenCalled();
+  });
+
+  const textExport = (userId: string) =>
+    db.reportExport.create({
+      data: {
+        userId,
+        reports: ['journal'],
+        fromDate: today,
+        toDate: today,
+        timeZone: 'UTC',
+        language: 'en',
+        status: S.queued,
+      },
+    });
+  /** A rich editor state of about `bytes` bytes, holding very little text. */
+  const bigState = (bytes: number) =>
+    JSON.stringify({
+      root: {
+        children: [
+          { type: 'paragraph', children: [{ type: 'text', text: 'hi' }] },
+        ],
+        padding: 'x'.repeat(bytes),
+      },
+    });
+
+  it('treats a whitespace-only note as blank, as the loader does, and refuses its large state unread', async () => {
+    const user = await makeUser();
+    await db.journal.create({
+      data: {
+        userId: user.id,
+        symbol: 'EURUSD',
+        title: 'T',
+        tags: [],
+        plainText: '\t\n\u00a0\u3000',
+        editorState: bigState(50_000),
+      },
+    });
+    const row = await textExport(user.id);
+    // 100 characters of text allows 400 bytes of rich state.
+    const { service, storage } = build(config({ maxTextChars: 100 }));
+    const reads = jest.spyOn(db.journal, 'findMany');
+    await service.generate(row.id, false);
+    expect(reads).not.toHaveBeenCalled();
+    reads.mockRestore();
+    expect(storage.put).not.toHaveBeenCalled();
+    expect(
+      await db.reportExport.findUnique({ where: { id: row.id } }),
+    ).toMatchObject({
+      status: S.tooLarge,
+      tooLargeReason: 'text',
+      // The rich state's byte limit.
+      tooLargeLimit: 400,
+    });
+  });
+
+  it('refuses a rich state that grew after the database measured it, before reading it', async () => {
+    const user = await makeUser();
+    const note = await db.journal.create({
+      data: {
+        userId: user.id,
+        symbol: 'EURUSD',
+        title: 'T',
+        tags: [],
+        plainText: 'hello',
+      },
+    });
+    const row = await textExport(user.id);
+    const { service, storage } = build(config({ maxTextChars: 100 }));
+    const realFindMany = db.journal.findMany.bind(db.journal);
+    const reads = jest
+      .spyOn(db.journal, 'findMany')
+      // The note is emptied and given a large state while the page loads.
+      .mockImplementationOnce((async (args: unknown) => {
+        const rows = (await realFindMany(args as never)) as {
+          plainText: string | null;
+        }[];
+        await db.journal.update({
+          where: { id: note.id },
+          data: { plainText: '', editorState: bigState(50_000) },
+        });
+        return rows.map((r) => ({ ...r, plainText: '' }));
+      }) as never);
+    await service.generate(row.id, false);
+    // Only the page was read; the state never was.
+    expect(reads).toHaveBeenCalledTimes(1);
+    reads.mockRestore();
+    expect(storage.put).not.toHaveBeenCalled();
+    expect(
+      await db.reportExport.findUnique({ where: { id: row.id } }),
+    ).toMatchObject({ status: S.tooLarge, tooLargeReason: 'text' });
+  });
+
+  it('agrees with JavaScript on which text is blank', async () => {
+    const samples = [
+      '',
+      ' ',
+      '\t',
+      '\n',
+      '\v',
+      '\f',
+      '\r',
+      '\u00a0',
+      '\u1680',
+      '\u2000',
+      '\u200a',
+      '\u2028',
+      '\u2029',
+      '\u202f',
+      '\u205f',
+      '\u3000',
+      '\ufeff',
+      '\t \n\u3000',
+      'a',
+      ' a ',
+      '\u200b',
+      '\u0085',
+      '\u180e',
+      '-',
+    ];
+    for (const text of samples) {
+      const [r] = await db.$queryRaw<{ blank: boolean }[]>`
+        SELECT ${text} ~ ${BLANK_TEXT_PATTERN} AS blank`;
+      expect({ text, blank: r.blank }).toEqual({ text, blank: !text.trim() });
+      expect(isBlank(text)).toBe(!text.trim());
+    }
   });
 
   it('revokes an issued link once the account email changes', async () => {

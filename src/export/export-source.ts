@@ -53,6 +53,22 @@ export class LoadBudget {
   ) {}
 
   /** The database's measure of everything the export would read. */
+  /** Rich state bytes about to be read, counted before they are fetched. */
+  richRead = 0;
+  /** A state read twice (a trade's note for both history and journal) counts once. */
+  private readonly richSeen = new Set<string>();
+
+  checkRich(sizes: { key: string; bytes: number }[]) {
+    for (const { key, bytes } of sizes) {
+      if (this.richSeen.has(key)) continue;
+      this.richSeen.add(key);
+      this.richRead += bytes;
+    }
+    if (this.richRead > this.maxRichBytes) {
+      throw new SourceTooLargeError('text', this.richRead, this.maxRichBytes);
+    }
+  }
+
   checkTotals(chars: number, richBytes: number) {
     if (chars > this.maxChars) {
       throw new SourceTooLargeError('text', chars, this.maxChars);
@@ -81,7 +97,18 @@ export class LoadBudget {
   }
 }
 
-const isBlank = (value: string | null | undefined) => !value?.trim();
+/**
+ * The characters JavaScript's `trim()` removes, written so PostgreSQL's
+ * regular expressions read them the same way. A note made only of these is
+ * blank: its text comes from the rich state instead. The database's measure
+ * and the loader both use this one definition.
+ */
+export const BLANK_TEXT_PATTERN =
+  '^[\\t\\n\\v\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]*$';
+const BLANK_TEXT = new RegExp(BLANK_TEXT_PATTERN);
+
+export const isBlank = (value: string | null | undefined) =>
+  !value || BLANK_TEXT.test(value);
 
 function batches<T>(items: T[], size: number): T[][] {
   const out: T[][] = [];
@@ -366,8 +393,8 @@ export class ExportSource {
         SELECT
           COALESCE(SUM(COALESCE(length("plainText"), 0) + COALESCE(length("reflectionPlainText"), 0)), 0) AS chars,
           COALESCE(SUM(
-            CASE WHEN btrim(COALESCE("plainText", '')) = '' THEN COALESCE(octet_length("editorState"), 0) ELSE 0 END +
-            CASE WHEN btrim(COALESCE("reflectionPlainText", '')) = '' THEN COALESCE(octet_length("reflection"), 0) ELSE 0 END
+            CASE WHEN COALESCE("plainText", '') ~ ${BLANK_TEXT_PATTERN} THEN COALESCE(octet_length("editorState"), 0) ELSE 0 END +
+            CASE WHEN COALESCE("reflectionPlainText", '') ~ ${BLANK_TEXT_PATTERN} THEN COALESCE(octet_length("reflection"), 0) ELSE 0 END
           ), 0) AS rich
         FROM "trade" WHERE "userId" = ${userId} AND ${tradeWindow}`),
     );
@@ -376,7 +403,7 @@ export class ExportSource {
         ...(await this.prisma.$queryRaw<typeof totals>`
           SELECT
             COALESCE(SUM(COALESCE(length("plainText"), 0) + COALESCE(length("title"), 0)), 0) AS chars,
-            COALESCE(SUM(CASE WHEN btrim(COALESCE("plainText", '')) = '' THEN COALESCE(octet_length("editorState"), 0) ELSE 0 END), 0) AS rich
+            COALESCE(SUM(CASE WHEN COALESCE("plainText", '') ~ ${BLANK_TEXT_PATTERN} THEN COALESCE(octet_length("editorState"), 0) ELSE 0 END), 0) AS rich
           FROM "journal"
           WHERE "userId" = ${userId} AND "createdAt" >= ${window.gte} AND "createdAt" < ${window.lt}`),
       );
@@ -425,7 +452,24 @@ export class ExportSource {
     budget: LoadBudget,
   ): Promise<Map<string, Rich>> {
     const out = new Map<string, Rich>();
+    const table = Prisma.raw(model === 'journal' ? '"journal"' : '"trade"');
+    const column = Prisma.raw(
+      field === 'reflection' ? '"reflection"' : '"editorState"',
+    );
     for (const chunk of batches(ids, RICH_BATCH)) {
+      // Count the states' size first: the rows may have changed since the
+      // database measured them, and a state is never read past the budget.
+      const sizes = await this.prisma.$queryRaw<
+        { id: string; bytes: bigint | number | null }[]
+      >`
+        SELECT "id", COALESCE(octet_length(${column}), 0) AS bytes
+        FROM ${table} WHERE "userId" = ${userId} AND "id" IN (${Prisma.join(chunk)})`;
+      budget.checkRich(
+        (sizes ?? []).map((r) => ({
+          key: `${model}:${field}:${r.id}`,
+          bytes: Number(r.bytes ?? 0),
+        })),
+      );
       const rows: { id: string; state: string | null }[] =
         model === 'journal'
           ? (

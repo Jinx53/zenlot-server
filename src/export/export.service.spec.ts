@@ -44,6 +44,7 @@ function matches(r: Rec, where: Rec): boolean {
         return (((cur as unknown[] | null) ?? []).length === 0) === op.isEmpty;
       }
       if ('not' in op) return cur !== op.not;
+      if ('gt' in op) return cur !== null && (cur as Date) > (op.gt as Date);
       if ('lt' in op) return cur !== null && (cur as Date) < (op.lt as Date);
       if ('lte' in op) return cur !== null && (cur as Date) <= (op.lte as Date);
       if ('gte' in op) return cur !== null && (cur as Date) >= (op.gte as Date);
@@ -152,8 +153,18 @@ function objectTable() {
       rows.set(rec.key as string, rec);
       return Promise.resolve({ ...rec });
     }),
-    findMany: jest.fn(({ where }: { where?: Rec } = {}) =>
-      Promise.resolve(all(where).map((r) => ({ ...r }))),
+    findMany: jest.fn(
+      ({ where, take }: { where?: Rec; take?: number } = {}) => {
+        // Ordered by (createdAt, key), as the service asks.
+        const sorted = all(where).sort(
+          (a, b) =>
+            (a.createdAt as Date).getTime() - (b.createdAt as Date).getTime() ||
+            String(a.key).localeCompare(String(b.key)),
+        );
+        return Promise.resolve(
+          sorted.slice(0, take ?? sorted.length).map((r) => ({ ...r })),
+        );
+      },
     ),
     updateMany: jest.fn(({ where, data }: { where: Rec; data: Rec }) => {
       const hit = all(where);
@@ -452,11 +463,12 @@ describe('ExportService.generate', () => {
     expect(queue.add).toHaveBeenCalledWith(
       'expire',
       { exportId: EXPORT, objectKey: key },
-      expect.objectContaining({
-        jobId: `${EXPORT}__expire__${lease}`,
-        delay: 24 * 3_600_000,
-      }),
+      expect.objectContaining({ jobId: `${EXPORT}__expire__${lease}` }),
     );
+    // What is left of the 24-hour link when the job is scheduled.
+    const { delay } = queue.add.mock.calls[0][2] as { delay: number };
+    expect(delay).toBeLessThanOrEqual(24 * 3_600_000);
+    expect(delay).toBeGreaterThan(24 * 3_600_000 - 60_000);
     const [to, details] = email.sendReportExportReady.mock.calls[0];
     expect(to).toBe('trader@example.com');
     expect(details).toMatchObject({
@@ -1136,6 +1148,71 @@ describe('ExportService file cleanup', () => {
     ctx.storage.delete.mockImplementation(store.delete);
     return store;
   };
+
+  /** 500 records of live links, then one file nothing points to, recorded last. */
+  const liveThenOrphan = (ctx: ReturnType<typeof setup>) => {
+    const store = withFiles(ctx);
+    const base = Date.now() - 60 * 60_000;
+    for (let i = 0; i < 500; i++) {
+      const id = `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+      const key = `exports/${id}/11111111-1111-4111-8111-111111111111.xlsx`;
+      ctx.prisma.reportExport.seed({
+        ...BLANK_EXPORT,
+        id,
+        status: 'SENT',
+        publishedAt: new Date(base),
+        objectKey: key,
+        objectDeletedAt: null,
+        expiresAt: new Date(Date.now() + 12 * 3_600_000),
+      });
+      ctx.prisma.reportExportObject.rows.set(key, {
+        key,
+        exportId: id,
+        userId: USER,
+        createdAt: new Date(base + i),
+        lastDeletedAt: null,
+      });
+      store.files.add(key);
+    }
+    const orphan =
+      'exports/99999999-9999-4999-8999-999999999999/22222222-2222-4222-8222-222222222222.xlsx';
+    ctx.prisma.reportExportObject.rows.set(orphan, {
+      key: orphan,
+      exportId: '99999999-9999-4999-8999-999999999999',
+      userId: USER,
+      createdAt: new Date(base + 1_000),
+      lastDeletedAt: null,
+    });
+    store.files.add(orphan);
+    return { store, orphan };
+  };
+
+  it('looks past 500 records of live links to the file behind them', async () => {
+    const ctx = setup();
+    const { store, orphan } = liveThenOrphan(ctx);
+    await ctx.service.sweep();
+    expect(store.files.has(orphan)).toBe(false);
+    expect(ctx.prisma.reportExportObject.rows.has(orphan)).toBe(false);
+    // Only the orphan was deleted; every live link keeps its file.
+    expect(ctx.storage.delete).toHaveBeenCalledTimes(1);
+    expect(store.files.size).toBe(500);
+  });
+
+  it('carries on from where the last sweep stopped', async () => {
+    const pages = ExportService.CLEANUP_PAGES;
+    ExportService.CLEANUP_PAGES = 1;
+    try {
+      const ctx = setup();
+      const { store, orphan } = liveThenOrphan(ctx);
+      await ctx.service.sweep();
+      expect(store.files.has(orphan)).toBe(true);
+      await ctx.service.sweep();
+      expect(store.files.has(orphan)).toBe(false);
+      expect(store.files.size).toBe(500);
+    } finally {
+      ExportService.CLEANUP_PAGES = pages;
+    }
+  });
 
   it('records each file before its upload starts', async () => {
     const ctx = setup();
