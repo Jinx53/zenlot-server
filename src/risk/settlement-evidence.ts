@@ -97,17 +97,30 @@ interface DeletedTradeEvidence {
  * Anything that may have touched the balance but cannot be proven is flagged
  * for the user to review instead of guessed. `pnl` is never reversed.
  */
+/**
+ * Whether a closed trade may have reached the balance without proof either
+ * way (SCRUM-94): legacy evidence; no evidence on a settled-status close
+ * (closed by a server still on the previous release after the migration);
+ * or no evidence on a neutral close that carries a result, which the
+ * previous release may have settled and then relabelled.
+ */
+export function isUnprovenSettlement(t: {
+  status: string;
+  settlementState: string | null;
+  pnl: number | null;
+}): boolean {
+  if (t.settlementState === SETTLEMENT_STATES.legacyUnknown) return true;
+  if (t.settlementState !== null || t.status === 'open') return false;
+  return SETTLING_STATUSES.has(t.status) || (t.pnl !== null && t.pnl !== 0);
+}
+
 export function decideReversal(
   deleted: DeletedTradeEvidence,
   current: { accountCurrency: string; balanceEpoch: number | null },
 ): ReversalDecision {
-  // No evidence on a settled-status close: e.g. closed by a server still on
-  // the previous release after this migration ran. It may have settled, so
-  // treat it like legacy rather than as provably unapplied.
-  const unproven =
-    deleted.settlementState === SETTLEMENT_STATES.legacyUnknown ||
-    (deleted.settlementState === null && SETTLING_STATUSES.has(deleted.status));
-  if (unproven) {
+  // It may have settled, so treat it like legacy rather than as provably
+  // unapplied.
+  if (isUnprovenSettlement(deleted)) {
     return deleted.pnl
       ? { kind: 'review', reason: 'legacy_unknown' }
       : { kind: 'none' };

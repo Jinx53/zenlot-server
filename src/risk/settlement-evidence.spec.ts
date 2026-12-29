@@ -9,13 +9,23 @@ const base = {
 };
 
 describe('decideReversal for rows the migration left without evidence', () => {
-  it('changes nothing for a legacy neutral close', () => {
+  it('changes nothing for a legacy neutral close with no result', () => {
+    expect(
+      decideReversal(
+        { ...base, pnl: null, status: 'closed', settlementState: null },
+        current,
+      ),
+    ).toEqual({ kind: 'none' });
+  });
+
+  it('asks for review for a legacy neutral close that carries a result (review)', () => {
+    // The previous release may have settled it, then relabelled it neutral.
     expect(
       decideReversal(
         { ...base, status: 'closed', settlementState: null },
         current,
       ),
-    ).toEqual({ kind: 'none' });
+    ).toEqual({ kind: 'review', reason: 'legacy_unknown' });
   });
 
   it('asks for review when the previous release later settled that close', () => {
