@@ -26,18 +26,36 @@ export const emailPanel = (
 };
 
 const tags = {
-  en: { security: 'ACCOUNT SECURITY', welcome: 'GETTING STARTED' },
-  fr: { security: 'SÉCURITÉ DU COMPTE', welcome: 'BIEN DÉMARRER' },
-  es: { security: 'SEGURIDAD DE LA CUENTA', welcome: 'PRIMEROS PASOS' },
-  hi: { security: 'अकाउंट की सिक्योरिटी', welcome: 'शुरुआत' },
+  en: {
+    security: 'ACCOUNT SECURITY',
+    welcome: 'GETTING STARTED',
+    reports: 'YOUR REPORTS',
+  },
+  fr: {
+    security: 'SÉCURITÉ DU COMPTE',
+    welcome: 'BIEN DÉMARRER',
+    reports: 'VOS RAPPORTS',
+  },
+  es: {
+    security: 'SEGURIDAD DE LA CUENTA',
+    welcome: 'PRIMEROS PASOS',
+    reports: 'TUS INFORMES',
+  },
+  hi: {
+    security: 'अकाउंट की सिक्योरिटी',
+    welcome: 'शुरुआत',
+    reports: 'आपकी रिपोर्ट',
+  },
 } as const satisfies Record<
   SupportedEmailLanguage,
-  { security: string; welcome: string }
+  { security: string; welcome: string; reports: string }
 >;
+
+export type CustomerEmailCategory = keyof (typeof tags)['en'];
 
 export const renderCustomerEmail = (
   locale: SupportedEmailLanguage,
-  category: 'security' | 'welcome',
+  category: CustomerEmailCategory,
   title: string,
   heading: string,
   body: string,

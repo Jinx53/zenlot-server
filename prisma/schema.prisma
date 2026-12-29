@@ -317,6 +317,7 @@ model user {
   importReceipts               importReceipt[]
   importWebCodes               importWebCode[]
   importWebSessions            importWebSession[]
+  reportExports                reportExport[]
   broadcastRecipients          adminBroadcastRecipient[]
   testBroadcasts               adminBroadcast[]              @relation("BroadcastTestRecipient")
   notificationPreference       notificationPreference?
@@ -1092,4 +1093,35 @@ model importWebCode {
 
   @@index([userId])
   @@index([expiresAt])
+}
+
+/// Excel report export (SCRUM-101). One row per request: the file lives in
+/// R2 at `objectKey` until `expiresAt` (24 hours), and the emailed link is
+/// signed over the id and that expiry. Rows stay after expiry so an old link
+/// can say it expired, and so the hourly rate limit can count requests.
+model reportExport {
+  id              String    @id @default(uuid())
+  user            user      @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  userId          String
+  /// Chosen sheets: trade_history | journal | calendar | analytics
+  reports         String[]
+  /// Inclusive local dates (YYYY-MM-DD) in `timeZone`.
+  fromDate        String
+  toDate          String
+  timeZone        String
+  language        String
+  /// QUEUED | GENERATING | SENT | TOO_LARGE | FAILED | EMAIL_FAILED | EXPIRED
+  status          String
+  errorCode       String?
+  rowCount        Int?
+  byteSize        Int?
+  objectKey       String?
+  attempts        Int       @default(0)
+  createdAt       DateTime  @default(now())
+  completedAt     DateTime?
+  expiresAt       DateTime?
+  objectDeletedAt DateTime?
+
+  @@index([userId, createdAt])
+  @@index([status, expiresAt])
 }

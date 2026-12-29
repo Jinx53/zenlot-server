@@ -1,4 +1,5 @@
 import { ImportAccountCleanupService } from '../import/import-account-cleanup.service';
+import { ExportService } from '../export/export.service';
 import { Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
 import * as Sentry from '@sentry/nestjs';
@@ -11,6 +12,7 @@ export class DeletionProcessor extends WorkerHost {
   constructor(
     private readonly userService: UserService,
     private readonly importCleanup: ImportAccountCleanupService,
+    private readonly exports: ExportService,
   ) {
     super();
   }
@@ -36,7 +38,9 @@ export class DeletionProcessor extends WorkerHost {
       }
       if (name === 'permanent-deletion') {
         // Raw MT4 statements are erased before the cascade drops receipts.
-        await this.importCleanup.purgeUser(userId);
+        const purged = await this.importCleanup.purgeUser(userId);
+        // Excel exports are erased too, but only for an account still due.
+        if (purged) await this.exports.purgeUser(userId);
         await this.userService.permanentlyDeleteUser(userId);
         this.logger.log(`Account permanently deleted for user ID: ${userId}`);
       }

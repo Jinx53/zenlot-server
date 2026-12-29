@@ -3,6 +3,7 @@ import { BullModule } from '@nestjs/bullmq';
 import { DeletionProcessor } from './deletion.processor';
 import { UserModule } from '../user/user.module';
 import { ImportModule } from '../import/import.module';
+import { ExportModule } from '../export/export.module';
 
 @Module({
   imports: [
@@ -11,6 +12,7 @@ import { ImportModule } from '../import/import.module';
     }),
     UserModule,
     ImportModule,
+    ExportModule,
   ],
   providers: [DeletionProcessor],
 })

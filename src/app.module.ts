@@ -32,6 +32,7 @@ import { TagsModule } from './tags/tags.module';
 import { CalendarModule } from './calendar/calendar.module';
 import { MarketingModule } from './marketing/marketing.module';
 import { ImportModule } from './import/import.module';
+import { ExportModule } from './export/export.module';
 
 // Run every @Processor on the shared worker connection (see
 // createBullMqConnections) instead of the queue connection.
@@ -112,6 +113,7 @@ function getEnvFilePath(): string[] {
     TagsModule,
     MarketingModule,
     ImportModule,
+    ExportModule,
   ],
   controllers: [AppController],
   providers: [
