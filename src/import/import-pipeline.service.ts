@@ -191,7 +191,7 @@ export class ImportPipelineService {
     code: string,
     terminal: boolean,
   ) {
-    await this.prisma.importReceipt.updateMany({
+    const { count } = await this.prisma.importReceipt.updateMany({
       where: this.heldByMe(receiptId, status),
       data: {
         status: terminal ? S.failedTerminal : S.failedRetryable,
@@ -201,6 +201,7 @@ export class ImportPipelineService {
         version: { increment: 1 },
       },
     });
+    return count === 1;
   }
 
   /** QUEUED → PARSING → PREVIEW_READY (or a visible failure). */
@@ -233,8 +234,23 @@ export class ImportPipelineService {
       memoryMb: this.config.parserMemoryMb,
     });
     if (!outcome.ok) {
-      await this.fail(receiptId, S.parsing, outcome.code, true);
-      await this.deleteRawObject(receiptId, receipt.storageKey);
+      const unavailable = outcome.code === 'parser_unavailable';
+      if (unavailable) {
+        // No report content, storage locator, or raw exception in this diagnostic.
+        this.logger.error(
+          'Import parser unavailable before readiness; verify compiled child and crash-dump guard deployment',
+        );
+      }
+      const terminal = !unavailable || receipt.attempts >= MAX_ATTEMPTS;
+      const failed = await this.fail(
+        receiptId,
+        S.parsing,
+        outcome.code,
+        terminal,
+      );
+      if (terminal && failed) {
+        await this.deleteRawObject(receiptId, receipt.storageKey);
+      }
       return;
     }
     if (!this.config.accountKeySecret) {

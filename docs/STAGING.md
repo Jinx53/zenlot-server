@@ -188,6 +188,16 @@ architecture as the runtime. Normal Nest build and development start/watch
 scripts also generate the ignored native source asset; Nest copies it beside
 the compiled child even after cleaning dist. No compiler or extra runtime
 package is needed in a deployed image.
+
+The bare-host production package command (`yarn build:with:package`) must run
+on Linux on the same CPU architecture as the deployment target. It rejects
+Mac/Windows and can enforce the target CPU with
+`PARSER_PACKAGE_TARGET_ARCH=x64` or `PARSER_PACKAGE_TARGET_ARCH=arm64`; set this
+to the actual target CPU verified by the operator, not the developer Mac.
+There is no non-Linux production override. Before copying/package-finalization
+the build launches a disposable Node process with an empty environment and
+requires the actual compiled addon to load and verify its Linux guard.
+Do not transfer a Mac development dist directory to Linux.
 Run `yarn build && yarn test:import:memory` on Linux to check the actual
 compiled child, including its resource limits, deliberate synthetic SIGABRT,
 guard absence, and a subsequent valid report.

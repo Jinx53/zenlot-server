@@ -191,13 +191,13 @@ test(
   },
 );
 
-test('a report that never finishes is stopped at the deadline', async () => {
+test('a child that cannot become ready before its deadline is unavailable', async () => {
   assert.deepEqual(
     await runParser(Buffer.from(statement(trade(0), 1)), {
       ...LIMITS,
       timeoutMs: 1,
     }),
-    { ok: false, code: 'parse_timeout' },
+    { ok: false, code: 'parser_unavailable' },
   );
 });
 
@@ -312,6 +312,20 @@ test(
       require('node:fs').writeFileSync(
         join(missing, 'parse-statement.js'),
         "module.exports = require('../parse-statement.js');",
+      );
+      copyFileSync(
+        join(parserDir, 'parse-runner.js'),
+        join(missing, 'parse-runner.js'),
+      );
+      const { runParser: runWithoutGuard } = require(
+        join(missing, 'parse-runner.js'),
+      );
+      assert.deepEqual(
+        await runWithoutGuard(Buffer.from(statement(trade(0), 1)), LIMITS),
+        {
+          ok: false,
+          code: 'parser_unavailable',
+        },
       );
       const child = fork(join(missing, 'parse.child.js'), [], {
         env: {},

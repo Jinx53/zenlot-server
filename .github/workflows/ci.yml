@@ -52,6 +52,9 @@ jobs:
       - name: MT4 parser memory regression
         run: yarn test:import:memory
 
+      - name: MT4 parser production package regression
+        run: yarn test:import:package
+
       - name: Detect changed source files
         id: changed
         run: |

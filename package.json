@@ -7,7 +7,7 @@
   "license": "UNLICENSED",
   "scripts": {
     "build": "prisma generate && node scripts/native/build-parser-dump-guard.cjs && nest build",
-    "build:with:package": "NODE_OPTIONS=--max_old_space_size=4096 yarn build && yarn copy:env:for:package && yarn copy:prisma && yarn copy:migrations && yarn copy:package && yarn sentry:sourcemaps:optional",
+    "build:with:package": "node scripts/native/build-parser-dump-guard.cjs --package-preflight && NODE_OPTIONS=--max_old_space_size=4096 yarn build && node scripts/native/build-parser-dump-guard.cjs --verify-package && yarn copy:env:for:package && yarn copy:prisma && yarn copy:migrations && yarn copy:package && yarn sentry:sourcemaps:optional",
     "copy:env": "cp .env dist/.env",
     "copy:env:for:package": "sh -c 'if [ -n \"${BUILD_ENV_FILE:-}\" ] && [ -f \"$BUILD_ENV_FILE\" ]; then cp \"$BUILD_ENV_FILE\" dist/.env; elif [ -f .env ]; then cp .env dist/.env; else touch dist/.env; fi'",
     "copy:prisma": "cp ./prisma/schema.prisma dist/prisma/schema.prisma",
@@ -27,6 +27,7 @@
     "test:cov": "jest --coverage",
     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
     "test:import:memory": "node --test scripts/qa/mt4-parser-memory.test.cjs",
+    "test:import:package": "node --test scripts/qa/mt4-parser-package.test.cjs",
     "test:e2e": "jest --config ./test/jest-e2e.json",
     "db:migrate": "prisma migrate dev --config prisma/prisma.config.ts",
     "db:migrate:local": "NODE_ENV=local ts-node scripts/migrate-prod.ts",

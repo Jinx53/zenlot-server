@@ -79,35 +79,48 @@ describe('runParser', () => {
   it('never sends report bytes if the child exits before guard readiness', async () => {
     const outcome = runParser(bytes, LIMITS);
     child.emit('exit', 1, null);
-    await expect(outcome).resolves.toEqual({ ok: false, code: 'parse_failed' });
+    await expect(outcome).resolves.toEqual({
+      ok: false,
+      code: 'parser_unavailable',
+    });
     expect(child.send).not.toHaveBeenCalled();
   });
 
   it('reports an abort during startup as a failure and never sends bytes', async () => {
     const outcome = runParser(bytes, LIMITS);
     child.emit('exit', null, 'SIGABRT');
-    await expect(outcome).resolves.toEqual({ ok: false, code: 'parse_failed' });
+    await expect(outcome).resolves.toEqual({
+      ok: false,
+      code: 'parser_unavailable',
+    });
     expect(child.send).not.toHaveBeenCalled();
   });
 
   it('rejects an unexpected startup message without sending bytes', async () => {
     const outcome = runParser(bytes, LIMITS);
     child.emit('message', { ok: true });
-    await expect(outcome).resolves.toEqual({ ok: false, code: 'parse_failed' });
+    await expect(outcome).resolves.toEqual({
+      ok: false,
+      code: 'parser_unavailable',
+    });
     expect(child.send).not.toHaveBeenCalled();
   });
 
   it('reports a child that cannot start', async () => {
     const outcome = runParser(bytes, LIMITS);
     child.emit('error', new Error('spawn failed'));
-    await expect(outcome).resolves.toEqual({ ok: false, code: 'parse_failed' });
+    await expect(outcome).resolves.toEqual({
+      ok: false,
+      code: 'parser_unavailable',
+    });
   });
 
-  it('kills the child at the deadline', async () => {
+  it('classifies startup deadline as unavailable', async () => {
     await expect(
       runParser(bytes, { ...LIMITS, timeoutMs: 5 }),
-    ).resolves.toEqual({ ok: false, code: 'parse_timeout' });
+    ).resolves.toEqual({ ok: false, code: 'parser_unavailable' });
     expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+    child.emit('message', 'parser_ready');
     expect(child.send).not.toHaveBeenCalled();
   });
 
@@ -118,13 +131,45 @@ describe('runParser', () => {
       jest.mocked(existsSync).mockReturnValue(false);
       await expect(runParser(bytes, LIMITS)).resolves.toEqual({
         ok: false,
-        code: 'parse_failed',
+        code: 'parser_unavailable',
       });
       expect(forkMock).not.toHaveBeenCalled();
     } finally {
       if (oldNodeEnv === undefined) delete process.env.NODE_ENV;
       else process.env.NODE_ENV = oldNodeEnv;
     }
+  });
+
+  it('handles synchronous fork failure without leaking an exception', async () => {
+    forkMock.mockImplementationOnce(() => {
+      throw new Error('fork failed');
+    });
+    await expect(runParser(bytes, LIMITS)).resolves.toEqual({
+      ok: false,
+      code: 'parser_unavailable',
+    });
+  });
+
+  it('preserves timeout once the child is ready', async () => {
+    const outcome = runParser(bytes, { ...LIMITS, timeoutMs: 5 });
+    child.emit('message', 'parser_ready');
+    await expect(outcome).resolves.toEqual({
+      ok: false,
+      code: 'parse_timeout',
+    });
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+  });
+
+  it('settles if sending throws or killing a departed child throws', async () => {
+    child.send.mockImplementationOnce(() => {
+      throw new Error('send failed');
+    });
+    child.kill.mockImplementationOnce(() => {
+      throw new Error('child exited');
+    });
+    const outcome = runParser(bytes, LIMITS);
+    child.emit('message', 'parser_ready');
+    await expect(outcome).resolves.toEqual({ ok: false, code: 'parse_failed' });
   });
 
   it('parses inline when there is no compiled child', async () => {
