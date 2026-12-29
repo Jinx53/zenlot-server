@@ -1,7 +1,6 @@
-import { Worker } from 'node:worker_threads';
+import { fork } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { setFlagsFromString } from 'node:v8';
 import type { ParserLimits } from './mt4-html.parser';
 import { ParseOutcome, parseStatementBytes } from './parse-statement';
 
@@ -11,54 +10,56 @@ export interface RunnerLimits extends ParserLimits {
 }
 
 /**
- * Runs the parser in a worker thread with a heap ceiling and a wall-clock
- * deadline. A timeout or out-of-memory ends the worker and reports a code.
- * Under ts-node/jest (no compiled worker file) it parses inline.
+ * Runs the parser in a child process with a heap ceiling and a wall-clock
+ * deadline. A timeout or out-of-memory ends the child and reports a code.
+ * A worker thread can't be used: a process-wide --max-old-space-size (staging
+ * sets one in NODE_OPTIONS) overrides a worker's resourceLimits.
+ * Under ts-node/jest (no compiled child file) it parses inline.
  */
 export function runParser(
   bytes: Buffer,
   limits: RunnerLimits,
 ): Promise<ParseOutcome> {
-  const workerFile = join(__dirname, 'parse.worker.js');
+  const childFile = join(__dirname, 'parse.child.js');
   const { timeoutMs, memoryMb, ...parserLimits } = limits;
-  if (!existsSync(workerFile)) {
+  if (!existsSync(childFile)) {
     return Promise.resolve(parseStatementBytes(bytes, parserLimits));
   }
   return new Promise((resolve) => {
     let settled = false;
+    const child = fork(childFile, [], {
+      // Explicit flags and an empty environment: nothing is inherited from the
+      // API process, neither its NODE_OPTIONS nor its secrets.
+      execArgv: [`--max-old-space-size=${memoryMb}`, '--max-semi-space-size=8'],
+      env: {},
+      serialization: 'advanced',
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    });
     const finish = (outcome: ParseOutcome) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      void worker.terminate();
+      child.kill('SIGKILL');
       resolve(outcome);
     };
-    // A process-wide --max-old-space-size (e.g. from NODE_OPTIONS) overrides a
-    // worker's resourceLimits. Clear it so the ceiling below applies; the main
-    // thread's heap was sized at startup and keeps its own limit.
-    setFlagsFromString('--max-old-space-size=0');
-    const worker = new Worker(workerFile, {
-      workerData: { bytes: new Uint8Array(bytes), limits: parserLimits },
-      resourceLimits: {
-        maxOldGenerationSizeMb: memoryMb,
-        maxYoungGenerationSizeMb: Math.max(8, Math.floor(memoryMb / 8)),
-        stackSizeMb: 4,
-      },
-    });
     const timer = setTimeout(
       () => finish({ ok: false, code: 'parse_timeout' }),
       timeoutMs,
     );
-    worker.once('message', (outcome: ParseOutcome) => finish(outcome));
-    worker.once('error', (error: Error & { code?: string }) =>
+    child.once('message', (outcome) => finish(outcome as ParseOutcome));
+    child.on('error', () => finish({ ok: false, code: 'parse_failed' }));
+    // V8 aborts when the heap limit is reached; the kernel's out-of-memory
+    // killer sends SIGKILL. Our own kill only happens once already settled.
+    child.once('exit', (code, signal) =>
       finish({
         ok: false,
         code:
-          error.code === 'ERR_WORKER_OUT_OF_MEMORY'
+          signal === 'SIGABRT' || signal === 'SIGKILL' || code === 134
             ? 'parse_memory_limit'
             : 'parse_failed',
       }),
     );
-    worker.once('exit', () => finish({ ok: false, code: 'parse_failed' }));
+    // A failed send means the child is gone; 'exit' or 'error' reports it.
+    child.send({ bytes, limits: parserLimits }, () => undefined);
   });
 }

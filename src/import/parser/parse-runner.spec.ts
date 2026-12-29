@@ -1,22 +1,18 @@
+import { fork } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
-import { setFlagsFromString } from 'node:v8';
-import { Worker } from 'node:worker_threads';
 import { runParser } from './parse-runner';
 
 jest.mock('node:fs', () => ({
   ...jest.requireActual<typeof import('node:fs')>('node:fs'),
   existsSync: jest.fn(),
 }));
-jest.mock('node:v8', () => ({
-  ...jest.requireActual<typeof import('node:v8')>('node:v8'),
-  setFlagsFromString: jest.fn(),
-}));
-jest.mock('node:worker_threads', () => ({
-  ...jest.requireActual<typeof import('node:worker_threads')>(
-    'node:worker_threads',
+jest.mock('node:child_process', () => ({
+  ...jest.requireActual<typeof import('node:child_process')>(
+    'node:child_process',
   ),
-  Worker: jest.fn(),
+  fork: jest.fn(),
 }));
 
 const LIMITS = {
@@ -28,61 +24,70 @@ const LIMITS = {
 };
 const bytes = Buffer.from('<p>not a report</p>');
 
-// The real worker under a real heap limit is covered by
+// The real child under a real heap limit is covered by
 // scripts/qa/mt4-parser-memory.test.cjs, which needs the compiled build.
 describe('runParser', () => {
-  const setFlags = jest.mocked(setFlagsFromString);
-  const WorkerMock = jest.mocked(Worker);
-  let worker: EventEmitter & { terminate: jest.Mock };
+  const forkMock = jest.mocked(fork);
+  let child: EventEmitter & { kill: jest.Mock; send: jest.Mock };
 
   beforeEach(() => {
     jest.clearAllMocks();
     jest.mocked(existsSync).mockReturnValue(true);
-    worker = Object.assign(new EventEmitter(), { terminate: jest.fn() });
-    WorkerMock.mockImplementation(() => worker as unknown as Worker);
+    child = Object.assign(new EventEmitter(), {
+      kill: jest.fn(),
+      send: jest.fn(),
+    });
+    forkMock.mockReturnValue(child as unknown as ChildProcess);
   });
 
-  it('clears the process-wide heap flag before starting the limited worker', async () => {
+  it('starts a child with its own heap limit and none of the API environment', async () => {
     const outcome = runParser(bytes, LIMITS);
-    worker.emit('message', { ok: false, code: 'unsupported_layout' });
+    child.emit('message', { ok: false, code: 'unsupported_layout' });
 
     await expect(outcome).resolves.toEqual({
       ok: false,
       code: 'unsupported_layout',
     });
-    expect(setFlags).toHaveBeenCalledWith('--max-old-space-size=0');
-    expect(setFlags.mock.invocationCallOrder[0]).toBeLessThan(
-      WorkerMock.mock.invocationCallOrder[0],
-    );
-    expect(WorkerMock.mock.calls[0][1]?.resourceLimits).toMatchObject({
-      maxOldGenerationSizeMb: 128,
-      maxYoungGenerationSizeMb: 16,
-    });
-    expect(worker.terminate).toHaveBeenCalled();
+    const options = forkMock.mock.calls[0][2];
+    expect(options?.execArgv).toContain('--max-old-space-size=128');
+    expect(options?.env).toEqual({});
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
   });
 
   it.each([
-    ['ERR_WORKER_OUT_OF_MEMORY', 'parse_memory_limit'],
-    ['ERR_OTHER', 'parse_failed'],
-  ])('reports worker error %s as %s', async (code, expected) => {
+    [null, 'SIGABRT', 'parse_memory_limit'],
+    [null, 'SIGKILL', 'parse_memory_limit'],
+    [134, null, 'parse_memory_limit'],
+    [1, null, 'parse_failed'],
+    [null, 'SIGSEGV', 'parse_failed'],
+  ])(
+    'reports exit code %s / signal %s as %s',
+    async (code, signal, expected) => {
+      const outcome = runParser(bytes, LIMITS);
+      child.emit('exit', code, signal);
+      await expect(outcome).resolves.toEqual({ ok: false, code: expected });
+    },
+  );
+
+  it('reports a child that cannot start', async () => {
     const outcome = runParser(bytes, LIMITS);
-    worker.emit('error', Object.assign(new Error('worker'), { code }));
-    await expect(outcome).resolves.toEqual({ ok: false, code: expected });
+    child.emit('error', new Error('spawn failed'));
+    await expect(outcome).resolves.toEqual({ ok: false, code: 'parse_failed' });
   });
 
-  it('terminates the worker at the deadline', async () => {
+  it('kills the child at the deadline', async () => {
     await expect(
       runParser(bytes, { ...LIMITS, timeoutMs: 5 }),
     ).resolves.toEqual({ ok: false, code: 'parse_timeout' });
-    expect(worker.terminate).toHaveBeenCalled();
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
   });
 
-  it('parses inline when there is no compiled worker', async () => {
+  it('parses inline when there is no compiled child', async () => {
     jest.mocked(existsSync).mockReturnValue(false);
     await expect(runParser(bytes, LIMITS)).resolves.toEqual({
       ok: false,
       code: 'unsupported_layout',
     });
-    expect(WorkerMock).not.toHaveBeenCalled();
+    expect(forkMock).not.toHaveBeenCalled();
   });
 });
