@@ -37,7 +37,17 @@ describe('TradeService', () => {
         TradeService,
         {
           provide: PrismaService,
-          useValue: { trade: { create, update, findFirst, findMany } },
+          useValue: {
+            trade: { create, update, findFirst, findMany },
+            // Generic edits run under the account lock and re-read the row.
+            $transaction: (fn: (tx: unknown) => unknown) =>
+              fn({
+                $queryRaw: jest
+                  .fn()
+                  .mockResolvedValue([{ accountCurrency: 'USD' }]),
+                trade: { findFirst, update },
+              }),
+          },
         },
         {
           provide: RiskCalculationService,
@@ -561,8 +571,29 @@ describe('TradeService', () => {
         expect((dataOf(update).closedAt as Date).getTime()).toBeLessThanOrEqual(
           Date.now(),
         );
+        // A neutral close provably applied nothing to the balance (SCRUM-94).
+        expect(dataOf(update)).toMatchObject({
+          settlementState: 'verified_not_applied',
+          settledPnl: null,
+        });
       },
     );
+
+    it('clears settlement evidence when a neutral close is reopened', async () => {
+      findFirst.mockResolvedValue({
+        ...openTrade,
+        status: 'closed',
+        settlementState: 'verified_not_applied',
+      });
+      await service.updateForUser('t1', 'u1', {
+        id: 't1',
+        status: 'open',
+      } as unknown as UpdateTradeDto);
+      expect(dataOf(update)).toMatchObject({
+        settlementState: null,
+        settledPnl: null,
+      });
+    });
 
     it('does NOT settle when the trade was already closed', async () => {
       findFirst.mockResolvedValue({

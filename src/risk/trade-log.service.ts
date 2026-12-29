@@ -42,6 +42,14 @@ import {
   canonicalAccountCurrency,
   lockAccountCurrency,
 } from './account-currency-integrity';
+import {
+  decideReversal,
+  NOT_APPLIED_EVIDENCE,
+  UNKNOWN_EVIDENCE,
+  closeNeedsReconciliation,
+  recordAppliedSettlement,
+  ReversalReviewReason,
+} from './settlement-evidence';
 
 /**
  * Trade statuses whose close settled realized PnL onto the account balance +
@@ -336,9 +344,13 @@ export class TradeLogService {
     const { updated, before, after } = await this.prisma.$transaction(
       async (tx) => {
         const { accountCurrency } = await lockAccountCurrency(tx, userId);
+        // An open trade that may already have settled once is closed without
+        // settling again; its balance goes to review instead.
+        const reconcile = await closeNeedsReconciliation(tx, tradeId, userId);
         const balanceReviewRequired =
+          reconcile ||
           canonicalAccountCurrency(accountCurrency) !==
-          canonicalAccountCurrency(existing.accountCurrency);
+            canonicalAccountCurrency(existing.accountCurrency);
         const closeData = {
           closedPrice: exitPrice,
           closedExchangeRate: closeExchangeRate,
@@ -348,6 +360,7 @@ export class TradeLogService {
           status,
           closedAt: new Date(),
           closedReason: 'manual',
+          ...(reconcile ? UNKNOWN_EVIDENCE : NOT_APPLIED_EVIDENCE),
         };
         // Claim the still-open row atomically. A concurrent close that loses
         // this conditional update must not settle PnL or mutate drawdown.
@@ -380,7 +393,17 @@ export class TradeLogService {
           },
         });
         // Increment balance + recompute drawdown atomically with the close.
-        await this.drawdownService.settleRealizedPnL(tx, userId, pnl);
+        const applied = await this.drawdownService.settleRealizedPnL(
+          tx,
+          userId,
+          pnl,
+        );
+        await recordAppliedSettlement(
+          tx,
+          tradeId,
+          applied,
+          existing.accountCurrency,
+        );
         const after = await tx.drawdownState.findUnique({
           where: { userId },
           select: {
@@ -392,7 +415,13 @@ export class TradeLogService {
           },
         });
 
-        return { updated, before, after };
+        // Settlement evidence was written after the claim; return the row
+        // the client will see from now on.
+        const settled = applied
+          ? ((await tx.trade.findUnique({ where: { id: updated.id } })) ??
+            updated)
+          : updated;
+        return { updated: settled, before, after };
       },
     );
 
@@ -617,10 +646,18 @@ export class TradeLogService {
     const { updated, before, after } = await this.prisma.$transaction(
       async (tx) => {
         const { accountCurrency } = await lockAccountCurrency(tx, userId);
+        // Checked even when this close has no result of its own: an earlier
+        // settlement stays on record either way.
+        const reconcile = await closeNeedsReconciliation(
+          tx,
+          existing.id,
+          userId,
+        );
         const balanceReviewRequired =
-          pnl !== null &&
-          canonicalAccountCurrency(accountCurrency) !==
-            canonicalAccountCurrency(existing.accountCurrency);
+          reconcile ||
+          (pnl !== null &&
+            canonicalAccountCurrency(accountCurrency) !==
+              canonicalAccountCurrency(existing.accountCurrency));
         const closeData = {
           ...data,
           // Trade amounts remain denominated in the immutable opening currency.
@@ -636,6 +673,7 @@ export class TradeLogService {
           pnl,
           rMultiple,
           balanceReviewRequired,
+          ...(reconcile ? UNKNOWN_EVIDENCE : NOT_APPLIED_EVIDENCE),
         } as Prisma.tradeUpdateManyMutationInput;
         // Claim only an open trade owned by this user. This closes the race
         // between the caller's snapshot and settlement of realized PnL.
@@ -666,7 +704,17 @@ export class TradeLogService {
           },
         });
         // Increment balance + recompute drawdown atomically with the close.
-        await this.drawdownService.settleRealizedPnL(tx, userId, pnl);
+        const applied = await this.drawdownService.settleRealizedPnL(
+          tx,
+          userId,
+          pnl,
+        );
+        await recordAppliedSettlement(
+          tx,
+          existing.id,
+          applied,
+          existing.accountCurrency,
+        );
         const after = await tx.drawdownState.findUnique({
           where: { userId },
           select: {
@@ -678,7 +726,13 @@ export class TradeLogService {
           },
         });
 
-        return { updated, before, after };
+        // Settlement evidence was written after the claim; return the row
+        // the client will see from now on.
+        const settled = applied
+          ? ((await tx.trade.findUnique({ where: { id: updated.id } })) ??
+            updated)
+          : updated;
+        return { updated: settled, before, after };
       },
     );
 
@@ -708,31 +762,28 @@ export class TradeLogService {
   }
 
   /**
-   * Deletes a trade and, when that trade had already settled realized PnL onto
-   * the account, reverses that settlement atomically so the circuit
-   * breaker/drawdown state reflects reality.
+   * Deletes a trade and reverses only the settlement it can prove it applied
+   * (SCRUM-94). The reversal amount is the trade's verified `settledPnl`,
+   * never `pnl`, and only in the currency and balance epoch it was applied in.
    *
-   * Only trades closed through a PnL-settling path are reversed. Those are the
-   * statuses that called {@link DrawdownService#settleRealizedPnL}: the manual
-   * close (`closed_in_profit`/`closed_in_loss`) and the auto-close job
-   * (`reached_tp`/`reached_sl`). Open trades and the neutral `'closed'` status
-   * (set via the legacy update path, which never settles PnL) carry no realized
-   * PnL, so they are deleted without touching balance/drawdown — exposure and
-   * open-trade-count auto-update from the live open-trade snapshot.
+   * - Open trades, neutral closes, closes that skipped settlement and imported
+   *   history (`verified_not_applied`) change no balance.
+   * - A verified settlement in the current currency and balance epoch is
+   *   reversed atomically: balance decremented, drawdown recomputed.
+   * - A settlement that cannot be proven (`legacy_unknown`, a later manual
+   *   balance rebase, a currency change or a missing risk profile) is not
+   *   guessed: the delete succeeds, the balance is left alone and the response
+   *   asks the user to review it.
    *
-   * Reversal is the inverse of `settleRealizedPnL`: decrement
-   * `riskProfile.accountBalance` by `pnl` and recompute drawdown via
-   * `applyBalanceDelta(tx, userId, -pnl)`. Reversing a null/0 PnL is a safe
-   * no-op. Note sticky breach flags are not un-tripped here (they clear only on
-   * the period reset) — only the balance and drawdown percentages are
-   * recomputed.
+   * Sticky breach flags are not un-tripped here (they clear only on the period
+   * reset); only the balance and drawdown percentages are recomputed.
    */
   async deleteTrade(
     userId: string,
     tradeId: string,
     disposition?: JournalDisposition,
     expectedHasJournal?: false,
-  ): Promise<{ deleted: true; keptJournalId?: string }> {
+  ): Promise<DeleteTradeResult> {
     return this.prisma.$transaction(async (tx) => {
       const { accountCurrency } = await lockAccountCurrency(tx, userId);
       // Lock before reading the trade and its relations. Finalize uses the
@@ -750,8 +801,18 @@ export class TradeLogService {
             })
           : null;
         if (!receipt) throw new NotFoundException('Trade not found');
+        // A retried delete: the balance step already ran (or didn't) the
+        // first time and is never repeated; its outcome is replayed.
         return {
           deleted: true as const,
+          balanceReversed: receipt.balanceReversed,
+          balanceReviewRequired: receipt.balanceReviewReason !== null,
+          ...(receipt.balanceReviewReason
+            ? {
+                balanceReviewReason:
+                  receipt.balanceReviewReason as ReversalReviewReason,
+              }
+            : {}),
           ...(receipt.keptJournalId
             ? { keptJournalId: receipt.keptJournalId }
             : {}),
@@ -764,50 +825,83 @@ export class TradeLogService {
         expectedHasJournal,
       );
       const deleted = await tx.trade.delete({ where: { id: tradeId, userId } });
+      // Decide from the committed row, not the pre-lock snapshot: a close can
+      // win the user-row lock while this deletion is waiting for it.
+      const profile = await tx.riskProfile.findUnique({ where: { userId } });
+      const decision = decideReversal(deleted, {
+        accountCurrency,
+        balanceEpoch: profile ? (profile.balanceEpoch ?? 0) : null,
+      });
+      const kept = keptJournalId ? { keptJournalId } : {};
       if (disposition) {
         await tx.tradeDeletionReceipt.create({
-          data: { tradeId, userId, disposition, keptJournalId },
+          data: {
+            tradeId,
+            userId,
+            disposition,
+            keptJournalId,
+            balanceReversed: decision.kind === 'reverse',
+            balanceReviewReason:
+              decision.kind === 'review' ? decision.reason : null,
+          },
         });
       }
-      // Use the committed row, not the pre-lock snapshot: a close can win the
-      // user-row lock while this deletion is waiting for it.
-      const reversePnl =
-        SETTLED_STATUSES.has(deleted.status) && deleted.pnl
-          ? Math.round((deleted.pnl + Number.EPSILON) * 100) / 100
-          : 0;
 
-      if (
-        reversePnl !== 0 &&
-        !deleted.balanceReviewRequired &&
-        canonicalAccountCurrency(accountCurrency) ===
-          canonicalAccountCurrency(deleted.accountCurrency)
-      ) {
-        // Mirror settleRealizedPnL's profile gate: settlement is a no-op when the
-        // user has no risk profile (e.g. an auto-closed trade whose settlement was
-        // skipped because no profile existed). With no settlement to undo, there
-        // is nothing to reverse — and `riskProfile.update` would throw P2025 on a
-        // missing row, failing the whole delete.
-        const profile = await tx.riskProfile.findUnique({ where: { userId } });
-        if (profile) {
-          // Inverse of settleRealizedPnL: undo the balance increment and recompute
-          // drawdown against the rolled-back balance.
-          await this.drawdownService.applyBalanceDelta(tx, userId, -reversePnl);
-          await tx.riskProfile.update({
-            where: { userId },
-            data: {
-              accountBalance: { decrement: reversePnl },
-              lastBalanceSource: 'trade_close',
-              lastBalanceSetAt: new Date(),
-            },
-          });
-        }
+      if (decision.kind === 'reverse') {
+        // Inverse of settleRealizedPnL: undo the balance increment and
+        // recompute drawdown against the rolled-back balance.
+        await this.drawdownService.applyBalanceDelta(
+          tx,
+          userId,
+          -decision.amount,
+        );
+        await tx.riskProfile.update({
+          where: { userId },
+          data: {
+            accountBalance: { decrement: decision.amount },
+            lastBalanceSource: 'trade_close',
+            lastBalanceSetAt: new Date(),
+          },
+        });
+        return {
+          deleted: true as const,
+          balanceReversed: true,
+          balanceReviewRequired: false,
+          ...kept,
+        };
+      }
+      if (decision.kind === 'review') {
+        this.logger.log(
+          `Trade ${tradeId} deleted without balance reversal (${decision.reason})`,
+        );
+        return {
+          deleted: true as const,
+          balanceReversed: false,
+          balanceReviewRequired: true,
+          balanceReviewReason: decision.reason,
+          ...kept,
+        };
       }
       return {
         deleted: true as const,
-        ...(keptJournalId ? { keptJournalId } : {}),
+        balanceReversed: false,
+        balanceReviewRequired: false,
+        ...kept,
       };
     });
   }
+}
+
+export interface DeleteTradeResult {
+  deleted: true;
+  /** The trade's verified settlement was taken back off the live balance. */
+  balanceReversed: boolean;
+  /** The trade may have reached the balance but that cannot be proven; the
+   * balance was left unchanged and the user should check it. */
+  balanceReviewRequired: boolean;
+  balanceReviewReason?: ReversalReviewReason;
+  /** Set when the trade's journal was kept as a standalone note. */
+  keptJournalId?: string;
 }
 
 interface BreachFlags {
