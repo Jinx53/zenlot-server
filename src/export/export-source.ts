@@ -3,6 +3,7 @@ import {
   READY_ATTACHMENT_COUNT,
   TRADE_HAS_OWN_CONTENT,
 } from '../attachments/attachment-projections';
+import { Prisma } from '../../prisma/generated/prisma/client';
 import type { PrismaService } from '../prisma/prisma.service';
 import { CLOSED_TRADE_STATUSES, type ExportReport } from './export.constants';
 import { editorStateText } from './workbook/editor-text';
@@ -47,7 +48,19 @@ export class LoadBudget {
   constructor(
     private readonly maxRows: number,
     private readonly maxChars: number,
+    /** Rich editor JSON read to recover blank notes, in bytes. */
+    private readonly maxRichBytes = maxChars * 4,
   ) {}
+
+  /** The database's measure of everything the export would read. */
+  checkTotals(chars: number, richBytes: number) {
+    if (chars > this.maxChars) {
+      throw new SourceTooLargeError('text', chars, this.maxChars);
+    }
+    if (richBytes > this.maxRichBytes) {
+      throw new SourceTooLargeError('text', richBytes, this.maxRichBytes);
+    }
+  }
 
   addRows(n: number) {
     this.rows += n;
@@ -158,6 +171,7 @@ export class ExportSource {
     window: Window,
     budget: LoadBudget,
   ): Promise<{ trades: ExportTrade[]; journals: ExportJournal[] }> {
+    await this.checkText(userId, reports, window, budget);
     const trades = await this.trades(userId, reports, window, budget);
     if (!reports.includes('journal')) return { trades, journals: [] };
     const journals = [
@@ -320,6 +334,56 @@ export class ExportSource {
       if (rows.length < PAGE) return out;
       cursor = rows[rows.length - 1].id;
     }
+  }
+
+  /**
+   * Measures, in the database, all the text this export would read: full
+   * lengths (not cut to a cell), and the rich states that blank notes would
+   * fall back to. Nothing is read when it is over the limit, so no page can
+   * hold more text than the budget allows. Rows saved after this check still
+   * count against the budget as they load.
+   */
+  private async checkText(
+    userId: string,
+    reports: ExportReport[],
+    window: Window,
+    budget: LoadBudget,
+  ) {
+    const history = reports.includes('trade_history');
+    const journal = reports.includes('journal');
+    if (!history && !journal) return;
+    const totals: {
+      chars: bigint | number | null;
+      rich: bigint | number | null;
+    }[] = [];
+    // Trade notes are read for trade history (opened or closed in range) and,
+    // as journal entries, for trades opened in range: the first covers both.
+    const tradeWindow = history
+      ? Prisma.sql`(("createdAt" >= ${window.gte} AND "createdAt" < ${window.lt}) OR ("closedAt" >= ${window.gte} AND "closedAt" < ${window.lt}))`
+      : Prisma.sql`("createdAt" >= ${window.gte} AND "createdAt" < ${window.lt})`;
+    totals.push(
+      ...(await this.prisma.$queryRaw<typeof totals>`
+        SELECT
+          COALESCE(SUM(COALESCE(length("plainText"), 0) + COALESCE(length("reflectionPlainText"), 0)), 0) AS chars,
+          COALESCE(SUM(
+            CASE WHEN btrim(COALESCE("plainText", '')) = '' THEN COALESCE(octet_length("editorState"), 0) ELSE 0 END +
+            CASE WHEN btrim(COALESCE("reflectionPlainText", '')) = '' THEN COALESCE(octet_length("reflection"), 0) ELSE 0 END
+          ), 0) AS rich
+        FROM "trade" WHERE "userId" = ${userId} AND ${tradeWindow}`),
+    );
+    if (journal) {
+      totals.push(
+        ...(await this.prisma.$queryRaw<typeof totals>`
+          SELECT
+            COALESCE(SUM(COALESCE(length("plainText"), 0) + COALESCE(length("title"), 0)), 0) AS chars,
+            COALESCE(SUM(CASE WHEN btrim(COALESCE("plainText", '')) = '' THEN COALESCE(octet_length("editorState"), 0) ELSE 0 END), 0) AS rich
+          FROM "journal"
+          WHERE "userId" = ${userId} AND "createdAt" >= ${window.gte} AND "createdAt" < ${window.lt}`),
+      );
+    }
+    const sum = (k: 'chars' | 'rich') =>
+      totals.reduce((n, t) => n + Number(t?.[k] ?? 0), 0);
+    budget.checkTotals(sum('chars'), sum('rich'));
   }
 
   /** Fills `field` from the rich state for the rows where it is blank. */

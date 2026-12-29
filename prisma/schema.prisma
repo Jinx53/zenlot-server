@@ -1124,8 +1124,8 @@ model reportExport {
   publishedAt     DateTime?
   /// HMAC of the address the link went to; the link stops working if the account email changes.
   recipientHash   String?
-  /// Every object key an attempt stored, until its deletion is confirmed: what cleanup still has to delete.
-  pendingKeys     String[]  @default([])
+  /// The account's authVersion when the link was issued; any email or credential change ends the link.
+  recipientAuthVersion Int?
   /// For TOO_LARGE: rows | text | bytes, how far it got when stopped (at least), and that limit.
   tooLargeReason  String?
   tooLargeMeasured Int?
@@ -1137,4 +1137,20 @@ model reportExport {
 
   @@index([userId, createdAt])
   @@index([status, expiresAt])
+}
+
+/// Every file a report export attempt may have stored (SCRUM-101), recorded
+/// before the upload starts. It has no relation on purpose: it outlives the
+/// export and the account until the file is confirmed gone after the last
+/// moment a late upload could still land.
+model reportExportObject {
+  key           String    @id
+  exportId      String
+  userId        String
+  createdAt     DateTime  @default(now())
+  lastDeletedAt DateTime?
+
+  @@index([exportId])
+  @@index([userId])
+  @@index([createdAt])
 }

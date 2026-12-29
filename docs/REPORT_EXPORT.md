@@ -8,7 +8,8 @@ the address can't be changed. It ships dark behind `EXPORT_ENABLED`.
 
 ## Order
 
-1. Deploy and run `20261229120000_report_export` (additive: one new table).
+1. Deploy and run `20261229120000_report_export` (additive: two new tables,
+   `reportExport` and `reportExportObject`).
 2. Set the environment below on staging, keep `EXPORT_ENABLED=false`, deploy.
 3. Add an R2 lifecycle rule as a backstop: delete objects with prefix
    `exports/` after 1 day. The worker already deletes each file when its link
@@ -65,11 +66,14 @@ the trader gets a short email saying why and what to try.
   or the sweep took over deletes only its own file and sends nothing. Only
   one attempt can issue the link. A worker that crashes after uploading can
   leave an orphan object, which the R2 lifecycle rule above removes.
-- **No file is lost to cleanup.** An attempt records its object key in
-  `pendingKeys` before uploading, and a key leaves that list only once its
-  delete succeeds. The sweep retries listed keys that no link or running
-  attempt needs, and account deletion fails (and retries) until every listed
-  file is gone.
+- **No file is lost to cleanup.** An attempt records its object in
+  `reportExportObject` before the upload starts. That table has no relation to
+  the export or the account, so it outlives both. The sweep deletes every
+  recorded file that no link or running attempt needs, and drops a record
+  only after a delete that comes 30 minutes after the record was made, when
+  no upload of it can still land (uploads time out after 5 minutes). Account
+  deletion deletes every recorded file and fails, then retries, if one delete
+  fails.
 - **Storage URLs never outlive the link.** The presigned URL's lifetime is the
   smaller of `EXPORT_DOWNLOAD_URL_TTL_SECONDS` and the link's remaining time.
 - **Expiry jobs are per attempt.** A job for an earlier attempt's file deletes
@@ -77,15 +81,28 @@ the trader gets a short email saying why and what to try.
 - **The global cap is atomic.** Admission takes a short transaction-scoped
   advisory lock (`pg_advisory_xact_lock(94000101)`), so `EXPORT_MAX_QUEUED`
   holds across users.
-- **The link is bound to the recipient.** The link is issued in a transaction
-  that share-locks the user row and re-reads the account, and stores an HMAC
-  of the address it went to. A download is refused, and the file deleted, if
-  the account's email has changed, is unverified, or deletion has started.
-- **Memory is bounded.** Source rows are read in pages and counted, with note
-  text, against `EXPORT_MAX_ROWS` and `EXPORT_MAX_TEXT_CHARS`; calendar and
+- **The link is bound to the recipient.** The expiry job is scheduled first;
+  then one transaction share-locks the user row, re-reads the account and
+  issues the link with an HMAC of the address and the account's
+  `authVersion`, which every email or credential change moves. Just before
+  the email goes, the worker checks again that it still owns the export and
+  the account is unchanged, and sends nothing otherwise. A download is
+  refused, and the file deleted, if the email or `authVersion` changed, the
+  email is unverified, or deletion has started, so a link doesn't come back
+  if the email is changed back. Problem emails go to the account's address as
+  it is when they are sent. The sweep only fails an export in the exact state
+  it read.
+- **Memory is bounded.** Before reading, the database measures the full
+  length of every note, title and reflection the export would read, and the
+  rich editor JSON blank notes would fall back to; over `EXPORT_MAX_TEXT_CHARS`
+  (or four times that in JSON bytes) nothing is read. Source rows are then
+  read in pages and counted, with note text, against `EXPORT_MAX_ROWS` and
+  `EXPORT_MAX_TEXT_CHARS`; calendar and
   analytics read closed trades without any note text; rich editor states are
   read only for rows with no plain text, 50 at a time. The workbook is
-  streamed and stops at `EXPORT_MAX_BYTES`. The worker builds one export at a
+  streamed, pauses every 250 rows so other requests are served, and stops
+  shortly after it passes `EXPORT_MAX_BYTES` (the zip output trails the rows
+  by its buffers). The worker builds one export at a
   time per API process. Measured locally against PostgreSQL: a 40,000-trade
   export with notes added about 95 MB to the process at its peak, and a
   refused export at the text limit about 120 MB.

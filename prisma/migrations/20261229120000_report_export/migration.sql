@@ -1,4 +1,4 @@
--- Excel report export requests (SCRUM-101). Additive.
+-- Excel report export requests (SCRUM-101). Additive: two new tables.
 -- CreateTable
 CREATE TABLE "reportExport" (
     "id" TEXT NOT NULL,
@@ -18,7 +18,7 @@ CREATE TABLE "reportExport" (
     "claimedAt" TIMESTAMP(3),
     "publishedAt" TIMESTAMP(3),
     "recipientHash" TEXT,
-    "pendingKeys" TEXT[] DEFAULT ARRAY[]::TEXT[],
+    "recipientAuthVersion" INTEGER,
     "tooLargeReason" TEXT,
     "tooLargeMeasured" INTEGER,
     "tooLargeLimit" INTEGER,
@@ -38,3 +38,23 @@ CREATE INDEX "reportExport_status_expiresAt_idx" ON "reportExport"("status", "ex
 
 -- AddForeignKey
 ALTER TABLE "reportExport" ADD CONSTRAINT "reportExport_userId_fkey" FOREIGN KEY ("userId") REFERENCES "user"("id") ON DELETE CASCADE ON UPDATE NO ACTION;
+
+-- CreateTable: files stored by export attempts, kept until confirmed deleted.
+CREATE TABLE "reportExportObject" (
+    "key" TEXT NOT NULL,
+    "exportId" TEXT NOT NULL,
+    "userId" TEXT NOT NULL,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "lastDeletedAt" TIMESTAMP(3),
+
+    CONSTRAINT "reportExportObject_pkey" PRIMARY KEY ("key")
+);
+
+-- CreateIndex
+CREATE INDEX "reportExportObject_exportId_idx" ON "reportExportObject"("exportId");
+
+-- CreateIndex
+CREATE INDEX "reportExportObject_userId_idx" ON "reportExportObject"("userId");
+
+-- CreateIndex
+CREATE INDEX "reportExportObject_createdAt_idx" ON "reportExportObject"("createdAt");

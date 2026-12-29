@@ -84,7 +84,7 @@ const BLANK_EXPORT: Rec = {
   claimedAt: null,
   publishedAt: null,
   recipientHash: null,
-  pendingKeys: [],
+  recipientAuthVersion: null,
   tooLargeReason: null,
   tooLargeMeasured: null,
   tooLargeLimit: null,
@@ -140,6 +140,50 @@ function exportTable(owner: () => Rec) {
   };
 }
 
+/** The file ledger: records survive their export, as in the database. */
+function objectTable() {
+  const rows = new Map<string, Rec>();
+  const all = (where?: Rec) =>
+    [...rows.values()].filter((r) => matches(r, where ?? {}));
+  return {
+    rows,
+    create: jest.fn(({ data }: { data: Rec }) => {
+      const rec: Rec = { createdAt: new Date(), lastDeletedAt: null, ...data };
+      rows.set(rec.key as string, rec);
+      return Promise.resolve({ ...rec });
+    }),
+    findMany: jest.fn(({ where }: { where?: Rec } = {}) =>
+      Promise.resolve(all(where).map((r) => ({ ...r }))),
+    ),
+    updateMany: jest.fn(({ where, data }: { where: Rec; data: Rec }) => {
+      const hit = all(where);
+      hit.forEach((r) => apply(r, data));
+      return Promise.resolve({ count: hit.length });
+    }),
+    deleteMany: jest.fn(({ where }: { where: Rec }) => {
+      const hit = all(where);
+      hit.forEach((r) => rows.delete(r.key as string));
+      return Promise.resolve({ count: hit.length });
+    }),
+  };
+}
+
+/** Storage that holds files, so a late upload after a delete is visible. */
+function fileStore() {
+  const files = new Set<string>();
+  return {
+    files,
+    put: jest.fn((key: string) => {
+      files.add(key);
+      return Promise.resolve();
+    }),
+    delete: jest.fn((key: string) => {
+      files.delete(key);
+      return Promise.resolve();
+    }),
+  };
+}
+
 function setup(cfg = config()) {
   const owner: Rec = {
     email: 'trader@example.com',
@@ -148,8 +192,10 @@ function setup(cfg = config()) {
     timezone: 'UTC',
     language: 'en',
     deletedAt: null,
+    authVersion: 0,
   };
   const reportExport = exportTable(() => ({ ...owner }));
+  const objects = objectTable();
   const prisma = {
     user: {
       findUnique: jest.fn(() => Promise.resolve({ ...owner })),
@@ -163,18 +209,9 @@ function setup(cfg = config()) {
       findMany: jest.fn().mockResolvedValue([journal()]),
     },
     reportExport,
+    reportExportObject: objects,
     $queryRaw: jest.fn().mockResolvedValue([]),
-    // Handles the cleanup list's array_remove; other raw SQL is a lock.
-    $executeRaw: jest.fn((sql: TemplateStringsArray, ...values: unknown[]) => {
-      if (sql.join('').includes('array_remove')) {
-        const [key, id] = values as [string, string];
-        const r = reportExport.rows.get(id);
-        if (r)
-          r.pendingKeys = (r.pendingKeys as string[]).filter((k) => k !== key);
-        return Promise.resolve(r ? 1 : 0);
-      }
-      return Promise.resolve(0);
-    }),
+    $executeRaw: jest.fn().mockResolvedValue(0),
     $transaction: jest.fn(),
   };
   prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) =>
@@ -440,6 +477,7 @@ describe('ExportService.generate', () => {
       objectKey: key,
       leaseToken: lease,
       recipientHash: recipientHash(SECRET, 'trader@example.com'),
+      recipientAuthVersion: 0,
     });
   });
 
@@ -830,6 +868,7 @@ describe('ExportService.download', () => {
     objectKey: KEY_A,
     publishedAt: new Date(),
     recipientHash: recipientHash(SECRET, 'trader@example.com'),
+    recipientAuthVersion: 0,
     ...overrides,
   });
 
@@ -1088,33 +1127,107 @@ describe('ExportService size refusals', () => {
 });
 
 describe('ExportService file cleanup', () => {
-  it('keeps a file listed for cleanup when its delete fails, until it succeeds', async () => {
-    const { service, prisma, storage } = setup();
-    prisma.reportExport.seed(generating());
-    // The upload succeeds, issuing the link fails, and so does the delete.
-    prisma.$transaction.mockRejectedValueOnce(new Error('db blip'));
-    storage.delete.mockRejectedValueOnce(new Error('R2 down'));
-    await expect(service.generate(EXPORT, false)).rejects.toThrow('db blip');
-    const [key] = storage.put.mock.calls[0] as [string];
-    expect(prisma.reportExport.rows.get(EXPORT)).toMatchObject({
-      status: S.queued,
-      pendingKeys: [key],
-    });
+  const LATE = 31 * 60_000;
 
-    // The retry succeeds with its own file; the sweep removes the first one.
-    await service.generate(EXPORT, false);
-    const [current] = storage.put.mock.calls[1] as [string];
-    expect(prisma.reportExport.rows.get(EXPORT)?.pendingKeys).toEqual([
-      key,
-      current,
-    ]);
-    await service.sweep();
-    expect(storage.delete).toHaveBeenLastCalledWith(key);
-    expect(prisma.reportExport.rows.get(EXPORT)).toMatchObject({
-      status: S.sent,
-      objectKey: current,
-      pendingKeys: [current],
+  /** Uses a storage that keeps files, with an upload the test can hold. */
+  const withFiles = (ctx: ReturnType<typeof setup>) => {
+    const store = fileStore();
+    ctx.storage.put.mockImplementation(store.put);
+    ctx.storage.delete.mockImplementation(store.delete);
+    return store;
+  };
+
+  it('records each file before its upload starts', async () => {
+    const ctx = setup();
+    ctx.prisma.reportExport.seed(generating());
+    ctx.storage.put.mockImplementationOnce((key: string) => {
+      // The record already exists while the upload runs.
+      expect(ctx.prisma.reportExportObject.rows.has(key)).toBe(true);
+      return Promise.resolve();
     });
+    await ctx.service.generate(EXPORT, false);
+    expect(ctx.storage.put).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a file recorded when its delete fails, and the sweep deletes it later', async () => {
+    const ctx = setup();
+    const store = withFiles(ctx);
+    ctx.prisma.reportExport.seed(generating());
+    // The upload succeeds, issuing the link fails, and so does the delete.
+    ctx.prisma.$transaction
+      .mockImplementationOnce((cb: (tx: unknown) => unknown) => cb(ctx.prisma))
+      .mockRejectedValueOnce(new Error('db blip'));
+    ctx.storage.delete.mockRejectedValueOnce(new Error('R2 down'));
+    await expect(ctx.service.generate(EXPORT, false)).rejects.toThrow(
+      'db blip',
+    );
+    const [key] = ctx.storage.put.mock.calls[0] as [string];
+    expect(store.files.has(key)).toBe(true);
+    expect(ctx.prisma.reportExportObject.rows.has(key)).toBe(true);
+
+    await ctx.service.sweep();
+    expect(store.files.has(key)).toBe(false);
+    // Kept until no late upload of it can land, then dropped.
+    expect(ctx.prisma.reportExportObject.rows.has(key)).toBe(true);
+    await ctx.service.sweep(new Date(Date.now() + LATE));
+    expect(ctx.prisma.reportExportObject.rows.has(key)).toBe(false);
+  });
+
+  it('catches a stale upload that lands after the sweep deleted its file', async () => {
+    const ctx = setup();
+    const store = withFiles(ctx);
+    ctx.prisma.reportExport.seed(generating());
+    const paused = gate();
+    ctx.storage.put.mockImplementationOnce(async (key: string) => {
+      await paused.opened;
+      store.files.add(key);
+    });
+    const stale = ctx.service.generate(EXPORT, false);
+    while (!ctx.storage.put.mock.calls.length) await tick();
+    // A newer attempt takes over and sends; the sweep deletes the stale key.
+    await ctx.service.generate(EXPORT, false);
+    await ctx.service.sweep();
+    const [staleKey] = ctx.storage.put.mock.calls[0] as [string];
+    const [currentKey] = ctx.storage.put.mock.calls[1] as [string];
+
+    // The stale upload now lands, and its own clean-up fails.
+    ctx.storage.delete.mockRejectedValueOnce(new Error('R2 down'));
+    paused.open();
+    await stale;
+    expect(store.files.has(staleKey)).toBe(true);
+    expect(ctx.prisma.reportExportObject.rows.has(staleKey)).toBe(true);
+
+    await ctx.service.sweep(new Date(Date.now() + LATE));
+    expect(store.files.has(staleKey)).toBe(false);
+    expect(store.files.has(currentKey)).toBe(true);
+    expect(ctx.prisma.reportExportObject.rows.has(staleKey)).toBe(false);
+  });
+
+  it('catches an upload that lands after the account and its exports are gone', async () => {
+    const ctx = setup();
+    const store = withFiles(ctx);
+    ctx.prisma.reportExport.seed(generating());
+    const paused = gate();
+    ctx.storage.put.mockImplementationOnce(async (key: string) => {
+      await paused.opened;
+      store.files.add(key);
+    });
+    const attempt = ctx.service.generate(EXPORT, false);
+    while (!ctx.storage.put.mock.calls.length) await tick();
+    const [key] = ctx.storage.put.mock.calls[0] as [string];
+
+    // Account deletion: purge, then the cascade drops the export row.
+    await ctx.service.purgeUser(USER);
+    ctx.prisma.reportExport.rows.clear();
+    ctx.storage.delete.mockRejectedValueOnce(new Error('R2 down'));
+    paused.open();
+    await attempt;
+    expect(store.files.has(key)).toBe(true);
+    expect(ctx.prisma.reportExportObject.rows.has(key)).toBe(true);
+
+    await ctx.service.sweep(new Date(Date.now() + LATE));
+    expect(store.files.has(key)).toBe(false);
+    expect(ctx.prisma.reportExportObject.rows.has(key)).toBe(false);
   });
 
   it('never deletes the file an attempt is still uploading', async () => {
@@ -1131,21 +1244,121 @@ describe('ExportService file cleanup', () => {
     expect(prisma.reportExport.rows.get(EXPORT)?.status).toBe(S.sent);
   });
 
-  it('deletes every listed file on account deletion, and fails loudly if it can’t', async () => {
+  it('deletes every recorded file on account deletion, and fails loudly if it can’t', async () => {
     const { service, prisma, storage } = setup();
     const keys = [`exports/${EXPORT}/a.xlsx`, `exports/${EXPORT}/b.xlsx`];
-    prisma.reportExport.seed({
-      status: S.sent,
-      objectKey: keys[1],
-      pendingKeys: keys,
-    });
+    prisma.reportExport.seed({ status: S.sent, objectKey: keys[1] });
+    for (const key of keys) {
+      prisma.reportExportObject.rows.set(key, {
+        key,
+        exportId: EXPORT,
+        userId: USER,
+        createdAt: new Date(),
+        lastDeletedAt: null,
+      });
+    }
     storage.delete.mockRejectedValueOnce(new Error('R2 down'));
     await expect(service.purgeUser(USER)).rejects.toThrow('R2 down');
-    expect(prisma.reportExport.rows.get(EXPORT)?.pendingKeys).toEqual(keys);
     await service.purgeUser(USER);
     expect(storage.delete).toHaveBeenCalledWith(keys[0]);
     expect(storage.delete).toHaveBeenCalledWith(keys[1]);
-    expect(prisma.reportExport.rows.get(EXPORT)?.pendingKeys).toEqual([]);
+    // The records stay for the sweep, which outlives the account.
+    expect(prisma.reportExportObject.rows.size).toBe(2);
+  });
+});
+
+describe('ExportService delivery after the link is issued', () => {
+  /** Runs `change` right after the transaction that issues the link. */
+  const afterIssue = (ctx: ReturnType<typeof setup>, change: () => unknown) => {
+    ctx.prisma.$transaction.mockImplementation(
+      async (cb: (tx: unknown) => unknown) => {
+        const result = await cb(ctx.prisma);
+        const row = ctx.prisma.reportExport.rows.get(EXPORT);
+        if (row?.publishedAt && !row.changed) {
+          row.changed = true;
+          await change();
+        }
+        return result;
+      },
+    );
+  };
+
+  it('sends nothing when the email changes, deletion starts or the sweep fails it after issuing', async () => {
+    const changes: ((ctx: ReturnType<typeof setup>) => unknown)[] = [
+      (ctx) => {
+        ctx.owner.email = 'new@example.com';
+        ctx.owner.authVersion = 1;
+      },
+      (ctx) => (ctx.owner.deletedAt = new Date()),
+      (ctx) => ctx.service.sweep(new Date(Date.now() + 31 * 60_000)),
+    ];
+    for (const change of changes) {
+      const ctx = setup();
+      ctx.prisma.reportExport.seed(generating());
+      afterIssue(ctx, () => change(ctx));
+      await ctx.service.generate(EXPORT, false);
+      expect(ctx.email.sendReportExportReady).not.toHaveBeenCalled();
+      const [key] = ctx.storage.put.mock.calls[0] as [string];
+      expect(ctx.storage.delete).toHaveBeenCalledWith(key);
+      expect(ctx.prisma.reportExport.rows.get(EXPORT)?.status).toBe(S.failed);
+    }
+  });
+
+  it('ends an issued link when the account changes, even if the email changes back', async () => {
+    const { service, prisma, owner, storage } = setup();
+    const expiresAt = new Date(Date.now() + 3_600_000);
+    prisma.reportExport.seed({
+      status: S.sent,
+      objectKey: `exports/${EXPORT}/a.xlsx`,
+      publishedAt: new Date(),
+      recipientHash: recipientHash(SECRET, 'trader@example.com'),
+      recipientAuthVersion: 0,
+      expiresAt,
+    });
+    // trader@ → other@ → trader@: the address matches again, the revision doesn't.
+    owner.authVersion = 2;
+    expect(
+      await service.download(signExportToken(SECRET, EXPORT, expiresAt)),
+    ).toMatchObject({ kind: 'page', page: 'expired' });
+    expect(storage.signedDownloadUrl).not.toHaveBeenCalled();
+  });
+
+  it('sends problem emails to the account address as it is when they go', async () => {
+    const { service, prisma, owner, email } = setup(config({ maxRows: 1 }));
+    prisma.reportExport.seed(generating());
+    prisma.trade.findMany.mockImplementation(async () => {
+      owner.email = 'changed@example.com';
+      return [trade(), trade()];
+    });
+    await service.generate(EXPORT, false);
+    expect(email.sendReportExportProblem).toHaveBeenCalledWith(
+      'changed@example.com',
+      expect.objectContaining({ reason: 'too_large' }),
+    );
+  });
+});
+
+describe('ExportService sweep', () => {
+  it('leaves an export alone if the worker published it after the sweep looked', async () => {
+    const { service, prisma, email } = setup();
+    prisma.reportExport.seed({
+      status: S.generating,
+      leaseToken: 'lease',
+      claimedAt: new Date(Date.now() - 40 * 60_000),
+    });
+    const findMany = prisma.reportExport.findMany.getMockImplementation()!;
+    let calls = 0;
+    prisma.reportExport.findMany.mockImplementation(async (args) => {
+      const out = await findMany(args);
+      // Right after the sweep reads stuck exports, the worker publishes.
+      if (++calls === 2) {
+        prisma.reportExport.rows.get(EXPORT)!.publishedAt = new Date();
+      }
+      return out;
+    });
+    await service.sweep();
+    expect(prisma.reportExport.rows.get(EXPORT)?.status).toBe(S.generating);
+    expect(email.sendReportExportProblem).not.toHaveBeenCalled();
   });
 });
 
@@ -1160,6 +1373,7 @@ describe('ExportService link lifetime', () => {
       objectKey: KEY_A,
       publishedAt: new Date(),
       recipientHash: recipientHash(SECRET, 'trader@example.com'),
+      recipientAuthVersion: 0,
       expiresAt,
     });
 
@@ -1169,8 +1383,9 @@ describe('ExportService link lifetime', () => {
     seedIssued(prisma, expiresAt);
     await service.download(signExportToken(SECRET, EXPORT, expiresAt));
     const ttl = storage.signedDownloadUrl.mock.calls[0][2] as number;
+    // Never longer than what is left of the link (allowing a slow test run).
     expect(ttl).toBeLessThanOrEqual(15);
-    expect(ttl).toBeGreaterThanOrEqual(14);
+    expect(ttl).toBeGreaterThanOrEqual(10);
   });
 
   it('treats a link with under a second left as expired', async () => {

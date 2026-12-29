@@ -8,7 +8,14 @@ import type { ExportConfig } from './export.config';
 import { EXPORT_STATUS as S } from './export.constants';
 import { ExportService } from './export.service';
 import { signExportToken } from './export-token';
-import type { ExportStorage } from './storage/export-storage';
+import { Workbook } from 'exceljs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  LocalExportStorage,
+  type ExportStorage,
+} from './storage/export-storage';
 
 const dbUrl = process.env.EXPORT_TEST_DB_URL ?? '';
 // Only ever against an explicitly disposable local database.
@@ -73,7 +80,7 @@ integration('Report export against PostgreSQL (SCRUM-101)', () => {
     return row;
   };
 
-  const build = (cfg = config()) => {
+  const build = (cfg = config(), real?: ExportStorage) => {
     const storage = {
       put: jest.fn().mockResolvedValue(undefined),
       delete: jest.fn().mockResolvedValue(undefined),
@@ -91,7 +98,7 @@ integration('Report export against PostgreSQL (SCRUM-101)', () => {
     const queue = { add: jest.fn().mockResolvedValue({}) };
     const service = new ExportService(
       db as unknown as PrismaService,
-      storage as unknown as ExportStorage,
+      real ?? (storage as unknown as ExportStorage),
       email as unknown as EmailService,
       queue as unknown as Queue,
       cfg,
@@ -125,6 +132,9 @@ integration('Report export against PostgreSQL (SCRUM-101)', () => {
 
   afterAll(async () => {
     await db.user.deleteMany({ where: { id: { in: users } } });
+    await db.reportExportObject.deleteMany({
+      where: { userId: { in: users } },
+    });
     await db.$disconnect();
   });
 
@@ -257,34 +267,104 @@ integration('Report export against PostgreSQL (SCRUM-101)', () => {
     });
   });
 
-  it('keeps a file listed until its delete succeeds, then purges it with the account', async () => {
+  it('builds, stores and serves a real file end to end with local storage', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'export-e2e-'));
+    try {
+      const user = await makeUser();
+      const row = await queuedExport(user.id);
+      const { service, email } = build(config(), new LocalExportStorage(dir));
+      await service.generate(row.id, false);
+      expect(email.sendReportExportReady).toHaveBeenCalledTimes(1);
+      const sent = await db.reportExport.findUniqueOrThrow({
+        where: { id: row.id },
+      });
+      expect(sent.status).toBe(S.sent);
+      const out = await service.download(
+        signExportToken(SECRET, row.id, sent.expiresAt!),
+      );
+      expect(out.kind).toBe('file');
+      const wb = new Workbook();
+      await wb.xlsx.load(
+        (out as { bytes: Buffer }).bytes as unknown as ArrayBuffer,
+      );
+      expect(wb.worksheets.map((w) => w.name)).toEqual(['Trade history']);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a file recorded past account deletion, so a late upload is still deleted', async () => {
     const user = await makeUser();
     const row = await queuedExport(user.id);
+    const files = new Set<string>();
     const { service, storage } = build();
-    storage.delete.mockRejectedValueOnce(new Error('R2 down'));
-    // The account loses its verified email while the file uploads.
+    storage.delete.mockImplementation((key: string) => {
+      files.delete(key);
+      return Promise.resolve();
+    });
     const paused = gate();
-    storage.put.mockImplementationOnce(() => paused.opened);
+    storage.put.mockImplementationOnce(async (key: string) => {
+      await paused.opened;
+      files.add(key);
+    });
     const attempt = service.generate(row.id, false);
     await until(() => storage.put.mock.calls.length > 0);
-    await db.user.update({
-      where: { id: user.id },
-      data: { emailVerified: false },
-    });
+    const [key] = storage.put.mock.calls[0] as [string];
+
+    // Account deletion: purge, then the real cascade.
+    await service.purgeUser(user.id);
+    await db.user.delete({ where: { id: user.id } });
+    storage.delete.mockRejectedValueOnce(new Error('R2 down'));
     paused.open();
     await attempt;
-    const [key] = storage.put.mock.calls[0] as [string];
+    expect(files.has(key)).toBe(true);
     expect(
-      (await db.reportExport.findUniqueOrThrow({ where: { id: row.id } }))
-        .pendingKeys,
-    ).toEqual([key]);
+      await db.reportExportObject.findUnique({ where: { key } }),
+    ).not.toBeNull();
 
-    await service.purgeUser(user.id);
-    expect(storage.delete).toHaveBeenLastCalledWith(key);
+    await service.sweep(new Date(Date.now() + 31 * 60_000));
+    expect(files.has(key)).toBe(false);
     expect(
-      (await db.reportExport.findUniqueOrThrow({ where: { id: row.id } }))
-        .pendingKeys,
-    ).toEqual([]);
+      await db.reportExportObject.findUnique({ where: { key } }),
+    ).toBeNull();
+  });
+
+  it('refuses on the text the database measures, before reading any of it', async () => {
+    const user = await makeUser();
+    await db.journal.create({
+      data: {
+        userId: user.id,
+        symbol: 'EURUSD',
+        title: 'Big note',
+        tags: [],
+        plainText: 'x'.repeat(5_000),
+      },
+    });
+    const row = await db.reportExport.create({
+      data: {
+        userId: user.id,
+        reports: ['journal'],
+        fromDate: today,
+        toDate: today,
+        timeZone: 'UTC',
+        language: 'en',
+        status: S.queued,
+      },
+    });
+    const { service, storage, email } = build(config({ maxTextChars: 1_000 }));
+    const reads = jest.spyOn(db.journal, 'findMany');
+    await service.generate(row.id, false);
+    expect(reads).not.toHaveBeenCalled();
+    reads.mockRestore();
+    expect(storage.put).not.toHaveBeenCalled();
+    expect(
+      await db.reportExport.findUnique({ where: { id: row.id } }),
+    ).toMatchObject({
+      status: S.tooLarge,
+      tooLargeReason: 'text',
+      tooLargeLimit: 1_000,
+    });
+    expect(email.sendReportExportProblem).toHaveBeenCalled();
   });
 
   it('revokes an issued link once the account email changes', async () => {

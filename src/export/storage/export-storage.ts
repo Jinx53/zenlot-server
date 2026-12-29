@@ -13,11 +13,27 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { XLSX_CONTENT_TYPE } from '../export.constants';
 
-const KEY = /^exports\/[0-9a-f-]{36}\.xlsx$/;
+const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+/** `exports/<exportId>/<attempt>.xlsx`, both UUIDs; nothing else is touched. */
+const KEY = new RegExp(`^exports/${UUID}/${UUID}\\.xlsx$`);
+
+export const isExportObjectKey = (key: string) => KEY.test(key);
 
 /** Each worker attempt writes its own object, so attempts never overwrite each other. */
 export const exportObjectKey = (exportId: string, attempt: string) =>
   `exports/${exportId}/${attempt}.xlsx`;
+
+/**
+ * An upload is abandoned after this long. Cleanup treats a file as possibly
+ * still arriving until well after it (see EXPORT_LATE_WRITE_MS).
+ */
+export const EXPORT_UPLOAD_TIMEOUT_MS = 5 * 60_000;
+
+/**
+ * How long after a file is recorded an upload of it could still land. Well
+ * past the upload timeout, so a record outlives any upload it describes.
+ */
+export const EXPORT_LATE_WRITE_MS = 30 * 60_000;
 
 /**
  * Private storage for finished report exports (SCRUM-101). Objects use the
@@ -66,6 +82,7 @@ export class R2ExportStorage extends ExportStorage {
         ContentLength: bytes.length,
         ContentType: XLSX_CONTENT_TYPE,
       }),
+      { abortSignal: AbortSignal.timeout(EXPORT_UPLOAD_TIMEOUT_MS) },
     );
   }
 
@@ -94,6 +111,7 @@ export class R2ExportStorage extends ExportStorage {
   }
 
   async read(key: string): Promise<Buffer> {
+    if (!KEY.test(key)) throw new Error('Invalid key');
     const out = await this.client.send(
       new GetObjectCommand({ Bucket: this.bucket, Key: key }),
     );
@@ -120,7 +138,8 @@ export class LocalExportStorage extends ExportStorage {
 
   private path(key: string): string {
     if (!KEY.test(key)) throw new Error('Invalid key');
-    return join(this.dir, key.replace('/', '_'));
+    // One flat folder: the key's two separators become underscores.
+    return join(this.dir, key.replaceAll('/', '_'));
   }
 
   async put(key: string, bytes: Buffer): Promise<void> {

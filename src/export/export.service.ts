@@ -34,7 +34,11 @@ import {
   signExportToken,
   verifyExportToken,
 } from './export-token';
-import { ExportStorage, exportObjectKey } from './storage/export-storage';
+import {
+  EXPORT_LATE_WRITE_MS,
+  ExportStorage,
+  exportObjectKey,
+} from './storage/export-storage';
 import {
   buildWorkbook,
   WorkbookTooLargeError,
@@ -542,6 +546,7 @@ export class ExportService {
       email: string;
       fname: string;
       expiresAt: Date;
+      authVersion: number;
     } | null = null;
     try {
       const budget = new LoadBudget(
@@ -577,16 +582,26 @@ export class ExportService {
         },
         this.config.maxBytes,
       );
-      // Record the key before uploading, so cleanup can always find the file,
-      // and only while this attempt still owns the export.
-      const recorded = await this.prisma.reportExport.updateMany({
-        where: { id: row.id, leaseToken: lease, status: S.generating },
-        data: { pendingKeys: { push: key } },
+      // Record the file before uploading, only while this attempt still owns
+      // the export, so cleanup can always find it, even after a late upload.
+      const recorded = await this.prisma.$transaction(async (tx) => {
+        const owns = await tx.reportExport.count({
+          where: { id: row.id, leaseToken: lease, status: S.generating },
+        });
+        if (!owns) return false;
+        await tx.reportExportObject.create({
+          data: { key, exportId: row.id, userId: row.userId },
+        });
+        return true;
       });
-      if (recorded.count === 0) return;
+      if (!recorded) return;
       stored = true;
       await this.storage.put(key, bytes);
       const expiresAt = new Date(Date.now() + EXPORT_LINK_TTL_MS);
+      // Scheduled before the link exists, so nothing waits between issuing
+      // the link and sending it. A job for a file that was never issued
+      // just deletes that file.
+      await this.scheduleExpiry(row.id, key, lease, expiresAt);
       issued = await this.prisma.$transaction(async (tx) => {
         // An email change or deletion waits for this, or this sees it.
         await tx.$queryRaw`SELECT "id" FROM "user" WHERE "id" = ${row.userId} FOR SHARE`;
@@ -597,6 +612,7 @@ export class ExportService {
             emailVerified: true,
             fname: true,
             deletedAt: true,
+            authVersion: true,
           },
         });
         if (!owner || owner.deletedAt || !owner.emailVerified) return null;
@@ -615,10 +631,17 @@ export class ExportService {
             objectDeletedAt: null,
             publishedAt: new Date(),
             recipientHash: recipientHash(this.config.linkSecret!, owner.email),
+            // Any email change (and any other credential change) moves it.
+            recipientAuthVersion: owner.authVersion,
           },
         });
         if (moved.count === 0) throw new LeaseLostError();
-        return { email: owner.email, fname: owner.fname, expiresAt };
+        return {
+          email: owner.email,
+          fname: owner.fname,
+          expiresAt,
+          authVersion: owner.authVersion,
+        };
       });
       if (!issued) {
         await this.discard(row.id, key);
@@ -629,11 +652,11 @@ export class ExportService {
       if (stored && !issued) await this.discard(row.id, key);
       if (error instanceof LeaseLostError) return;
       if (error instanceof SourceTooLargeError) {
-        await this.refuseTooLarge(row.id, lease, user, language, error);
+        await this.refuseTooLarge(row.id, row.userId, lease, language, error);
         return;
       }
       if (error instanceof WorkbookTooLargeError) {
-        await this.refuseTooLarge(row.id, lease, user, language, {
+        await this.refuseTooLarge(row.id, row.userId, lease, language, {
           reason: 'bytes',
           measured: error.measured,
           limit: error.limit,
@@ -654,31 +677,18 @@ export class ExportService {
         throw error;
       }
       if (await this.finish(row.id, lease, S.failed, 'export_failed')) {
-        await this.email.sendReportExportProblem(user.email, {
-          fname: user.fname,
-          language,
-          reason: 'failed',
-        });
+        await this.tellProblem(row.userId, language, { reason: 'failed' });
       }
       return;
     }
 
-    try {
-      await this.queue.add(
-        EXPORT_EXPIRE_JOB,
-        { exportId: row.id, objectKey: key },
-        {
-          jobId: exportJobId(row.id, `${EXPORT_EXPIRE_JOB}__${lease}`),
-          delay: EXPORT_LINK_TTL_MS,
-          attempts: 5,
-          backoff: { type: 'exponential', delay: 60_000 },
-        },
-      );
-    } catch (error) {
-      // The sweep deletes expired files too; the link still works.
-      Sentry.captureException(error, {
-        extra: { exportId: row.id, context: 'ExportService.scheduleExpiry' },
-      });
+    // Last check before the email: this attempt still owns the export and the
+    // account is still the one the link was issued to. A change after this
+    // moment can't recall the email, but the link then stops working.
+    if (!(await this.stillDeliverable(row.id, row.userId, lease, issued))) {
+      await this.discard(row.id, key);
+      await this.finish(row.id, lease, S.failed, 'export_not_allowed');
+      return;
     }
     const token = signExportToken(
       this.config.linkSecret!,
@@ -707,8 +717,8 @@ export class ExportService {
 
   private async refuseTooLarge(
     exportId: string,
+    userId: string,
     lease: string,
-    user: { email: string; fname: string },
     language: SupportedLanguage,
     limit: TooLarge,
   ) {
@@ -725,15 +735,105 @@ export class ExportService {
       },
     });
     if (moved.count === 0) return;
-    await this.email.sendReportExportProblem(user.email, {
-      fname: user.fname,
-      language,
+    await this.tellProblem(userId, language, {
       reason: 'too_large',
       limitKind: limit.reason,
       rowCount: limit.reason === 'rows' ? limit.measured : undefined,
       maxRows: this.config.maxRows,
       maxBytes: limit.reason === 'bytes' ? limit.limit : undefined,
     });
+  }
+
+  /**
+   * Emails why nothing will arrive, to the account's address as it is now,
+   * and only while it is verified and the account isn't being deleted.
+   */
+  private async tellProblem(
+    userId: string,
+    language: SupportedLanguage,
+    details: {
+      reason: 'too_large' | 'failed';
+      limitKind?: TooLarge['reason'];
+      rowCount?: number;
+      maxRows?: number;
+      maxBytes?: number;
+    },
+  ) {
+    const owner = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        email: true,
+        emailVerified: true,
+        fname: true,
+        deletedAt: true,
+      },
+    });
+    if (!owner || owner.deletedAt || !owner.emailVerified) return;
+    await this.email.sendReportExportProblem(owner.email, {
+      fname: owner.fname,
+      language,
+      ...details,
+    });
+  }
+
+  private async scheduleExpiry(
+    exportId: string,
+    key: string,
+    lease: string,
+    expiresAt: Date,
+  ) {
+    try {
+      await this.queue.add(
+        EXPORT_EXPIRE_JOB,
+        { exportId, objectKey: key },
+        {
+          jobId: exportJobId(exportId, `${EXPORT_EXPIRE_JOB}__${lease}`),
+          delay: Math.max(0, expiresAt.getTime() - Date.now()),
+          attempts: 5,
+          backoff: { type: 'exponential', delay: 60_000 },
+        },
+      );
+    } catch (error) {
+      // The sweep deletes expired files too.
+      Sentry.captureException(error, {
+        extra: { exportId, context: 'ExportService.scheduleExpiry' },
+      });
+    }
+  }
+
+  /** Whether an issued link may still be emailed by this attempt. */
+  private async stillDeliverable(
+    exportId: string,
+    userId: string,
+    lease: string,
+    issued: { email: string; authVersion: number },
+  ): Promise<boolean> {
+    const [row, owner] = await Promise.all([
+      this.prisma.reportExport.findUnique({
+        where: { id: exportId },
+        select: { status: true, leaseToken: true, publishedAt: true },
+      }),
+      this.prisma.user.findUnique({
+        where: { id: userId },
+        select: {
+          email: true,
+          emailVerified: true,
+          deletedAt: true,
+          authVersion: true,
+        },
+      }),
+    ]);
+    return (
+      !!row &&
+      row.status === S.generating &&
+      row.leaseToken === lease &&
+      !!row.publishedAt &&
+      !!owner &&
+      !owner.deletedAt &&
+      owner.emailVerified &&
+      owner.authVersion === issued.authVersion &&
+      owner.email === issued.email
+    );
   }
 
   /** Ends the export if this attempt still owns it; returns whether it did. */
@@ -751,16 +851,19 @@ export class ExportService {
   }
 
   /**
-   * Deletes a stored file, then removes it from the export's cleanup list.
-   * If the delete fails the key stays listed, so the sweep tries again.
+   * Deletes a stored file. Its record stays: the sweep removes it only once
+   * no late upload of that file can still land (EXPORT_LATE_WRITE_MS).
    */
   private async deleteObject(exportId: string, key: string) {
     await this.storage.delete(key);
-    await this.prisma
-      .$executeRaw`UPDATE "reportExport" SET "pendingKeys" = array_remove("pendingKeys", ${key}) WHERE "id" = ${exportId}`;
+    const now = new Date();
+    await this.prisma.reportExportObject.updateMany({
+      where: { key },
+      data: { lastDeletedAt: now },
+    });
     await this.prisma.reportExport.updateMany({
       where: { id: exportId, objectKey: key },
-      data: { objectDeletedAt: new Date() },
+      data: { objectDeletedAt: now },
     });
   }
 
@@ -776,11 +879,8 @@ export class ExportService {
     }
   }
 
-  /**
-   * Keys still listed for cleanup that no link or running attempt needs:
-   * earlier attempts' files, and the issued file once it has expired.
-   */
-  private unneededKeys(
+  /** Whether a link or a running attempt still needs this file. */
+  private needed(
     row: {
       id: string;
       status: string;
@@ -789,24 +889,58 @@ export class ExportService {
       objectKey: string | null;
       objectDeletedAt: Date | null;
       expiresAt: Date | null;
-      pendingKeys: string[];
-    },
+    } | null,
+    key: string,
     now: Date,
-  ): string[] {
+  ): boolean {
+    if (!row) return false;
     const live =
-      row.publishedAt &&
-      row.objectKey &&
+      !!row.publishedAt &&
+      row.objectKey === key &&
       !row.objectDeletedAt &&
-      row.expiresAt &&
+      !!row.expiresAt &&
       row.expiresAt > now &&
-      (row.status === S.sent || row.status === S.generating)
-        ? row.objectKey
-        : null;
+      (row.status === S.sent || row.status === S.generating);
     const running =
-      row.status === S.generating && row.leaseToken
-        ? exportObjectKey(row.id, row.leaseToken)
-        : null;
-    return row.pendingKeys.filter((k) => k !== live && k !== running);
+      row.status === S.generating &&
+      !!row.leaseToken &&
+      exportObjectKey(row.id, row.leaseToken) === key;
+    return live || running;
+  }
+
+  /**
+   * Deletes every recorded file no link or running attempt needs. A record is
+   * kept until a delete succeeds after its late-upload window has passed, so
+   * an upload that lands after an earlier delete is still caught.
+   */
+  private async cleanUpObjects(now: Date) {
+    const objects = await this.prisma.reportExportObject.findMany({
+      orderBy: { createdAt: 'asc' },
+      take: 500,
+    });
+    if (!objects.length) return;
+    const exports = await this.prisma.reportExport.findMany({
+      where: { id: { in: [...new Set(objects.map((o) => o.exportId))] } },
+    });
+    const byId = new Map(exports.map((e) => [e.id, e]));
+    const settledBefore = new Date(now.getTime() - EXPORT_LATE_WRITE_MS);
+    for (const object of objects) {
+      const row = byId.get(object.exportId) ?? null;
+      if (this.needed(row, object.key, now)) continue;
+      try {
+        await this.deleteObject(object.exportId, object.key);
+        if (object.createdAt < settledBefore) {
+          await this.prisma.reportExportObject.deleteMany({
+            where: { key: object.key },
+          });
+        }
+      } catch (error) {
+        this.logger.warn(`Export ${object.exportId} file cleanup will retry`);
+        Sentry.captureException(error, {
+          extra: { exportId: object.exportId, context: 'ExportService.sweep' },
+        });
+      }
+    }
   }
 
   /**
@@ -831,7 +965,7 @@ export class ExportService {
     });
     if (!row) {
       // The account was deleted; the cascade took the row, not the file.
-      if (ownKey) await this.storage.delete(ownKey);
+      if (ownKey) await this.deleteObject(exportId, ownKey);
       return;
     }
     if (ownKey && ownKey !== row.objectKey) {
@@ -889,16 +1023,6 @@ export class ExportService {
         });
       }
     }
-    // Files whose delete failed earlier, or that a crashed attempt left.
-    const listed = await this.prisma.reportExport.findMany({
-      where: { pendingKeys: { isEmpty: false } },
-      take: 200,
-    });
-    for (const row of listed) {
-      for (const key of this.unneededKeys(row, now)) {
-        await this.discard(row.id, key);
-      }
-    }
     const cutoff = new Date(now.getTime() - STUCK_AFTER_MS);
     const publishCutoff = new Date(now.getTime() - PUBLISH_STUCK_AFTER_MS);
     const stuck = await this.prisma.reportExport.findMany({
@@ -915,15 +1039,18 @@ export class ExportService {
           { status: S.generating, publishedAt: { lt: publishCutoff } },
         ],
       },
-      include: { user: { select: { email: true, fname: true } } },
       take: 50,
     });
     for (const row of stuck) {
+      // Only the state the sweep saw: if the worker published or a new
+      // attempt claimed it since, this changes nothing.
       const moved = await this.prisma.reportExport.updateMany({
         where: {
           id: row.id,
           status: row.status,
           leaseToken: row.leaseToken,
+          publishedAt: row.publishedAt,
+          claimedAt: row.claimedAt,
         },
         data: {
           status: S.failed,
@@ -933,26 +1060,22 @@ export class ExportService {
         },
       });
       if (!moved.count) continue;
-      for (const key of new Set([
-        ...row.pendingKeys,
-        ...(row.objectKey ? [row.objectKey] : []),
-      ])) {
-        await this.discard(row.id, key);
-      }
       // Once a link was issued it may have arrived; a second email saying
       // nothing was sent could be wrong, so only unpublished ones get one.
       if (!row.publishedAt) {
-        await this.email.sendReportExportProblem(row.user.email, {
-          fname: row.user.fname,
-          language: row.language,
-          reason: 'failed',
-        });
+        await this.tellProblem(
+          row.userId,
+          resolveSupportedLanguage(row.language),
+          { reason: 'failed' },
+        );
       }
     }
+    // Files no link or running attempt needs: failed deletes, earlier
+    // attempts, failed exports, expired links and late uploads.
+    await this.cleanUpObjects(now);
     await this.prisma.reportExport.deleteMany({
       where: {
         createdAt: { lt: new Date(now.getTime() - KEEP_ROWS_MS) },
-        pendingKeys: { isEmpty: true },
         OR: [{ objectKey: null }, { objectDeletedAt: { not: null } }],
       },
     });
@@ -976,28 +1099,20 @@ export class ExportService {
 
   /** Account deletion: erase stored files before the cascade drops the rows. */
   async purgeUser(userId: string): Promise<void> {
-    const rows = await this.prisma.reportExport.findMany({
-      where: {
-        userId,
-        OR: [
-          { pendingKeys: { isEmpty: false } },
-          { objectKey: { not: null }, objectDeletedAt: null },
-        ],
-      },
-      select: {
-        id: true,
-        objectKey: true,
-        objectDeletedAt: true,
-        pendingKeys: true,
-      },
-    });
-    // A failed delete throws, so the account deletion retries rather than
-    // dropping the rows that say which files are left.
-    for (const row of rows) {
-      const keys = new Set(row.pendingKeys);
-      if (row.objectKey && !row.objectDeletedAt) keys.add(row.objectKey);
-      for (const key of keys) await this.deleteObject(row.id, key);
-    }
+    const [objects, issued] = await Promise.all([
+      this.prisma.reportExportObject.findMany({ where: { userId } }),
+      this.prisma.reportExport.findMany({
+        where: { userId, objectKey: { not: null }, objectDeletedAt: null },
+        select: { id: true, objectKey: true },
+      }),
+    ]);
+    const keys = new Map<string, string>();
+    for (const o of objects) keys.set(o.key, o.exportId);
+    for (const r of issued) keys.set(r.objectKey!, r.id);
+    // A failed delete throws, so the account deletion retries. The records
+    // have no relation to the account, so they outlive its deletion and the
+    // sweep deletes any late upload after it.
+    for (const [key, exportId] of keys) await this.deleteObject(exportId, key);
   }
 
   /** Resolves an emailed link (public, no session; the link is the key). */
@@ -1021,7 +1136,14 @@ export class ExportService {
     const row = await this.prisma.reportExport.findUnique({
       where: { id: check.exportId },
       include: {
-        user: { select: { email: true, emailVerified: true, deletedAt: true } },
+        user: {
+          select: {
+            email: true,
+            emailVerified: true,
+            deletedAt: true,
+            authVersion: true,
+          },
+        },
       },
     });
     if (!row) return { kind: 'page', page: 'expired', language: null };
@@ -1044,6 +1166,7 @@ export class ExportService {
     if (
       row.user.deletedAt ||
       !row.user.emailVerified ||
+      row.user.authVersion !== row.recipientAuthVersion ||
       row.recipientHash !==
         recipientHash(this.config.linkSecret, row.user.email)
     ) {

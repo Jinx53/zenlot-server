@@ -13,6 +13,17 @@ import {
 import { SHEET_STRINGS, type SheetStrings } from './sheet-strings';
 import { excelLocalDate } from './zoned-time';
 
+/** Rows written between pauses that let output flow and other work run. */
+const ROWS_PER_PAUSE = 250;
+
+/**
+ * Lets the zip stream flush and the event loop serve other requests every
+ * few hundred rows, and stops the build once the file has passed its size
+ * limit instead of writing the rest. The zip output trails the rows by its
+ * buffers, so the stop comes a little after the limit, not at it.
+ */
+type Pacer = (row: number) => Promise<void>;
+
 export interface WorkbookInput {
   reports: ExportReport[];
   language: SupportedLanguage;
@@ -101,7 +112,12 @@ function statusLabel(s: SheetStrings, status: string): string {
     : cellText(status);
 }
 
-function tradeSheet(wb: Workbook, s: SheetStrings, input: WorkbookInput) {
+async function tradeSheet(
+  wb: Workbook,
+  s: SheetStrings,
+  input: WorkbookInput,
+  pace: Pacer,
+) {
   const t = s.trade;
   const sheet = addSheet(wb, s.sheets.trade_history, [
     { title: t.opened, width: 17, numFmt: DATE_TIME },
@@ -123,7 +139,8 @@ function tradeSheet(wb: Workbook, s: SheetStrings, input: WorkbookInput) {
     { title: t.note, width: 40 },
     { title: t.reflection, width: 40 },
   ]);
-  for (const trade of input.trades) {
+  for (const [i, trade] of input.trades.entries()) {
+    await pace(i);
     const side = trade.execution?.toLowerCase();
     put(sheet, [
       excelLocalDate(trade.createdAt, input.timeZone),
@@ -151,7 +168,12 @@ function tradeSheet(wb: Workbook, s: SheetStrings, input: WorkbookInput) {
   finishSheet(sheet, input.trades.length, s.emptySheet);
 }
 
-function journalSheet(wb: Workbook, s: SheetStrings, input: WorkbookInput) {
+async function journalSheet(
+  wb: Workbook,
+  s: SheetStrings,
+  input: WorkbookInput,
+  pace: Pacer,
+) {
   const j = s.journal;
   const yesNo = (v: boolean | null) => (v ? s.yes : s.no);
   const sheet = addSheet(wb, s.sheets.journal, [
@@ -167,7 +189,8 @@ function journalSheet(wb: Workbook, s: SheetStrings, input: WorkbookInput) {
     { title: j.note, width: 60 },
     { title: j.reflection, width: 40 },
   ]);
-  for (const entry of input.journals) {
+  for (const [i, entry] of input.journals.entries()) {
+    await pace(i);
     put(sheet, [
       excelLocalDate(entry.createdAt, input.timeZone),
       excelLocalDate(entry.updatedAt, input.timeZone),
@@ -297,7 +320,12 @@ function analyticsSheet(wb: Workbook, s: SheetStrings, input: WorkbookInput) {
 
 const BUILDERS: Record<
   ExportReport,
-  (wb: Workbook, s: SheetStrings, input: WorkbookInput) => void
+  (
+    wb: Workbook,
+    s: SheetStrings,
+    input: WorkbookInput,
+    pace: Pacer,
+  ) => void | Promise<void>
 > = {
   trade_history: tradeSheet,
   journal: journalSheet,
@@ -346,12 +374,24 @@ export async function buildWorkbook(
   });
   wb.creator = 'Zenlot';
   wb.created = new Date();
-  for (const report of ORDER) {
-    if (tooLarge) break;
-    if (input.reports.includes(report)) BUILDERS[report](wb, strings, input);
+  const pace: Pacer = async (row) => {
+    if (row % ROWS_PER_PAUSE !== 0) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    if (tooLarge) throw new WorkbookTooLargeError(size, maxBytes);
+  };
+  try {
+    for (const report of ORDER) {
+      if (input.reports.includes(report)) {
+        await BUILDERS[report](wb, strings, input, pace);
+        await pace(0);
+      }
+    }
+    await wb.commit();
+    await ended;
+  } catch (error) {
+    out.destroy();
+    throw error;
   }
-  await wb.commit();
-  await ended;
   if (tooLarge) throw new WorkbookTooLargeError(size, maxBytes);
   return Buffer.concat(chunks);
 }

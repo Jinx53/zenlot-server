@@ -1,5 +1,10 @@
 import { Workbook } from 'exceljs';
-import { buildWorkbook, cellText } from './build-workbook';
+import { randomBytes } from 'node:crypto';
+import {
+  buildWorkbook,
+  cellText,
+  WorkbookTooLargeError,
+} from './build-workbook';
 import { journal, trade } from './fixtures';
 
 const range = { from: '2026-12-01', to: '2026-12-31' };
@@ -133,5 +138,35 @@ describe('buildWorkbook', () => {
     const journalSheet = wb.getWorksheet('Journal')!;
     expect(journalSheet.getRow(1).getCell(11).value).toBe('Reflection');
     expect(journalSheet.getRow(2).getCell(11).value).toBe('Stayed patient');
+  });
+
+  it('stops writing rows soon after the file passes its size limit', async () => {
+    let visited = 0;
+    const trades = Array.from({ length: 8_000 }, () => {
+      // Random text, so compression can't hide the size.
+      const t = trade({ plainText: randomBytes(100).toString('hex') });
+      return new Proxy(t, {
+        get(target, prop, receiver) {
+          if (prop === 'symbol') visited++;
+          return Reflect.get(target, prop, receiver) as unknown;
+        },
+      });
+    });
+    await expect(
+      buildWorkbook(
+        {
+          reports: ['trade_history'],
+          language: 'en',
+          timeZone: 'UTC',
+          range,
+          trades,
+          journals: [],
+        },
+        40_000,
+      ),
+    ).rejects.toBeInstanceOf(WorkbookTooLargeError);
+    expect(visited).toBeGreaterThan(0);
+    // The zip output trails the rows a little, then the build stops.
+    expect(visited).toBeLessThan(4_000);
   });
 });
