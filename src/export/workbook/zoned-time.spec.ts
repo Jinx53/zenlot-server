@@ -26,6 +26,30 @@ describe('export zoned time', () => {
     );
   });
 
+  it('starts a day whose midnight is skipped at its first real minute', () => {
+    // Chile moves clocks from 00:00 to 01:00 on Sep 6, 2026.
+    expect(
+      startOfLocalDay('2026-09-06', 'America/Santiago').toISOString(),
+    ).toBe('2026-09-06T04:00:00.000Z');
+    expect(
+      localDate(
+        startOfLocalDay('2026-09-06', 'America/Santiago'),
+        'America/Santiago',
+      ),
+    ).toBe('2026-09-06');
+    expect(
+      startOfLocalDay('2026-09-05', 'America/Santiago').toISOString(),
+    ).toBe('2026-09-05T04:00:00.000Z');
+    // Clocks go back from 00:00 to 23:00 on Apr 5, so the last hour of Apr 4
+    // repeats and Apr 5 begins at the later midnight.
+    expect(
+      startOfLocalDay('2026-04-05', 'America/Santiago').toISOString(),
+    ).toBe('2026-04-05T04:00:00.000Z');
+    expect(
+      localDate(new Date('2026-04-05T03:59:00Z'), 'America/Santiago'),
+    ).toBe('2026-04-04');
+  });
+
   it('buckets an instant into its local date', () => {
     const lateEvening = new Date('2026-12-02T03:30:00Z');
     expect(localDate(lateEvening, 'America/Toronto')).toBe('2026-12-01');

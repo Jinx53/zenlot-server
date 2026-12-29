@@ -362,11 +362,25 @@ export class ExportService {
       });
     });
 
-    await this.queue.add(
-      EXPORT_GENERATE_JOB,
-      { exportId: created.id },
-      { jobId: exportJobId(created.id, EXPORT_GENERATE_JOB) },
-    );
+    try {
+      await this.queue.add(
+        EXPORT_GENERATE_JOB,
+        { exportId: created.id },
+        { jobId: exportJobId(created.id, EXPORT_GENERATE_JOB) },
+      );
+    } catch (error) {
+      // No job will ever run this row: release the user's export slot so the
+      // next request isn't refused as already in progress.
+      Sentry.captureException(error, {
+        extra: { exportId: created.id, context: 'ExportService.request' },
+      });
+      await this.finish(created.id, S.failed, 'export_unavailable');
+      throw new ExportError(
+        HttpStatus.SERVICE_UNAVAILABLE,
+        'export_unavailable',
+        { retryAfterSeconds: 60 },
+      );
+    }
     return this.view(created, user.email);
   }
 

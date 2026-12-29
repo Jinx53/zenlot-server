@@ -125,6 +125,22 @@ describe('ExportService.request', () => {
     );
   });
 
+  it('frees the export slot when the job cannot be queued', async () => {
+    const { service, prisma, queue } = setup();
+    queue.add.mockRejectedValueOnce(new Error('redis down'));
+    await expect(service.request(USER, dto())).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'export_unavailable', retryAfterSeconds: 60 },
+    });
+    expect(prisma.reportExport.update).toHaveBeenCalledWith({
+      where: { id: EXPORT },
+      data: expect.objectContaining({
+        status: S.failed,
+        errorCode: 'export_unavailable',
+      }),
+    });
+  });
+
   it('stays off until enabled with a secret and public URL', async () => {
     for (const cfg of [
       config({ enabled: false }),
