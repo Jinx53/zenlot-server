@@ -1285,6 +1285,46 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
     expect(receipt.counts).toMatchObject({ skipped: 1, previouslyRemoved: 0 });
   });
 
+  it('keeps a preview parsed after cleanup selected it as stale (review)', async () => {
+    const userId = await newUser();
+    const { html } = buildMt4Statement({ closedTrades: 3 });
+    const session = await upload(userId, html);
+    // Cleanup selects the queued receipt as expired...
+    await db.importReceipt.update({
+      where: { id: session.receiptId },
+      data: { expiresAt: new Date(Date.now() - 1_000) },
+    });
+    const processor = new ImportProcessor(
+      db,
+      pipeline,
+      imports,
+      { add: jest.fn() } as never,
+      config,
+    );
+    const selected = await db.importReceipt.findMany({
+      where: { id: session.receiptId },
+      select: { id: true, storageKey: true },
+    });
+    // ...and another worker parses it before the expiry is written.
+    await pipeline.parse(session.receiptId);
+    const fresh = await db.importReceipt.findUniqueOrThrow({
+      where: { id: session.receiptId },
+    });
+    expect(fresh.status).toBe('PREVIEW_READY');
+    expect(fresh.expiresAt.getTime()).toBeGreaterThan(Date.now());
+    jest
+      .spyOn(db.importReceipt, 'findMany')
+      .mockResolvedValueOnce(selected as never);
+    await processor.cleanup();
+    const after = await db.importReceipt.findUniqueOrThrow({
+      where: { id: session.receiptId },
+    });
+    expect(after.status).toBe('PREVIEW_READY');
+    expect(
+      await db.importItem.count({ where: { receiptId: session.receiptId } }),
+    ).toBeGreaterThan(0);
+  });
+
   describe('account deletion purge (review)', () => {
     const cleanup = () =>
       new ImportAccountCleanupService(

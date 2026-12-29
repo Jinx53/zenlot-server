@@ -128,6 +128,9 @@ export class ImportProcessor extends WorkerHost implements OnModuleInit {
           status: {
             in: [S.uploading, S.queued, S.previewReady, S.failedRetryable],
           },
+          // A worker may have parsed it since it was selected, giving the
+          // new preview a fresh deadline: that preview stays.
+          expiresAt: { lt: now },
         },
         data: { status: S.expired, version: { increment: 1 } },
       });
