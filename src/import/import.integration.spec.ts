@@ -54,6 +54,7 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
   let undo: ImportUndoService;
   let tradeLog: TradeLogService;
   let grading: PostTradeGradingService;
+  const coaching = jest.fn().mockResolvedValue(undefined);
   const jobs: { name: string; receiptId: string }[] = [];
   const gateway = { emitHistoryRefresh: jest.fn() } as unknown as QuoteGateway;
 
@@ -70,7 +71,7 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
     } as unknown as Queue;
     imports = new ImportService(db, storage, queue, config);
     grading = new PostTradeGradingService(db, {
-      enqueuePostTradeCoaching: jest.fn().mockResolvedValue(undefined),
+      enqueuePostTradeCoaching: coaching,
     } as never);
     pipeline = new ImportPipelineService(db, storage, gateway, config, grading);
     undo = new ImportUndoService(db, gateway, grading);
@@ -1282,39 +1283,109 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
       expect(linked.settlementState).toBe('legacy_unknown');
     });
 
-    it('grades a graded manual trade again when the broker result replaces it, and after Undo (review)', async () => {
-      const userId = await newUser();
-      const { html, n } = await brokerRow(userId, true);
-      const manual = await logManual(userId, n, 'closed_in_profit', 25);
-      // Logged as a +1R win against a stop 20 pips away.
+    const latestVerdict = (tradeId: string) =>
+      db.tradeVerdict.findFirstOrThrow({
+        where: { tradeId },
+        orderBy: { createdAt: 'desc' },
+      });
+    // Logged as a +1R win against a stop 20 pips away, then graded.
+    async function gradedWin(
+      userId: string,
+      n: { side: string; entry: number },
+      manual: { id: string },
+    ) {
       const stop = n.side === 'buy' ? n.entry - 0.002 : n.entry + 0.002;
       await db.trade.update({
         where: { id: manual.id },
         data: { stopLoss: { value: stop, pips: 20 }, rMultiple: 1 },
       });
       await grading.gradeClosedTrade(userId, manual.id);
-      const before = await db.tradeVerdict.findFirstOrThrow({
-        where: { tradeId: manual.id },
-        orderBy: { createdAt: 'desc' },
-      });
-      expect(before.outcome).toBe('win');
-      const spy = jest.spyOn(grading, 'gradeClosedTrade');
+      expect((await latestVerdict(manual.id)).outcome).toBe('win');
+      coaching.mockClear();
+    }
+
+    it('grades a graded manual trade again, silently, when the broker result replaces it and after Undo (review)', async () => {
+      const userId = await newUser();
+      const { html, n } = await brokerRow(userId, true);
+      const manual = await logManual(userId, n, 'closed_in_profit', 25);
+      await gradedWin(userId, n, manual);
       const receiptId = await linkAndCommit(userId, html);
-      const linked = await db.tradeVerdict.findFirstOrThrow({
-        where: { tradeId: manual.id },
-        orderBy: { createdAt: 'desc' },
-      });
       // The broker says it lost: the newest verdict agrees.
-      expect(linked.outcome).toBe('loss');
-      expect(spy).toHaveBeenCalledTimes(1);
+      expect((await latestVerdict(manual.id)).outcome).toBe('loss');
       const plan = await undo.preview(userId, receiptId);
       await undo.undo(userId, receiptId, plan.version);
-      const restored = await db.tradeVerdict.findFirstOrThrow({
-        where: { tradeId: manual.id },
-        orderBy: { createdAt: 'desc' },
-      });
-      expect(restored.outcome).toBe('win');
+      expect((await latestVerdict(manual.id)).outcome).toBe('win');
+      // No coaching job for either re-grade.
+      expect(coaching).not.toHaveBeenCalled();
+      expect(
+        await db.importItem.count({
+          where: { receiptId, regradePending: true },
+        }),
+      ).toBe(0);
+    });
+
+    it('retries a re-grade that failed after the receipt finished (review)', async () => {
+      const userId = await newUser();
+      const { html, n } = await brokerRow(userId, true);
+      const manual = await logManual(userId, n, 'closed_in_profit', 25);
+      await gradedWin(userId, n, manual);
+      // The process dies right after the commit finished.
+      const spy = jest
+        .spyOn(grading, 'regradeSilently')
+        .mockRejectedValueOnce(new Error('worker lost'));
+      const receiptId = await linkAndCommit(userId, html);
+      expect(
+        (await db.importReceipt.findUniqueOrThrow({ where: { id: receiptId } }))
+          .status,
+      ).toMatch(/^COMPLETED/);
+      expect((await latestVerdict(manual.id)).outcome).toBe('win');
+      expect(
+        await db.importItem.count({
+          where: { receiptId, regradePending: true },
+        }),
+      ).toBe(1);
       spy.mockRestore();
+      // The dispatcher's next tick finishes it.
+      await pipeline.drainPendingRegrades();
+      expect((await latestVerdict(manual.id)).outcome).toBe('loss');
+      expect(
+        await db.importItem.count({
+          where: { receiptId, regradePending: true },
+        }),
+      ).toBe(0);
+      expect(coaching).not.toHaveBeenCalled();
+    });
+
+    it('writes no execution grade alone when the verdict write fails (review)', async () => {
+      const userId = await newUser();
+      const { html, n } = await brokerRow(userId, true);
+      const manual = await logManual(userId, n, 'closed_in_profit', 25);
+      await gradedWin(userId, n, manual);
+      const grades = await db.executionGrade.count({
+        where: { tradeId: manual.id },
+      });
+      const persist = jest
+        .spyOn(
+          grading as unknown as { persistVerdict: () => Promise<unknown> },
+          'persistVerdict',
+        )
+        .mockRejectedValueOnce(new Error('verdict write failed'));
+      const receiptId = await linkAndCommit(userId, html);
+      persist.mockRestore();
+      // Grade and verdict roll back together; the marker stays for a retry.
+      expect(
+        await db.executionGrade.count({ where: { tradeId: manual.id } }),
+      ).toBe(grades);
+      expect(
+        await db.importItem.count({
+          where: { receiptId, regradePending: true },
+        }),
+      ).toBe(1);
+      await pipeline.drainPendingRegrades();
+      expect(
+        await db.executionGrade.count({ where: { tradeId: manual.id } }),
+      ).toBe(grades + 1);
+      expect((await latestVerdict(manual.id)).outcome).toBe('loss');
     });
 
     it('leaves an ungraded manual trade ungraded when it is linked (review control)', async () => {

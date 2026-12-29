@@ -63,6 +63,7 @@ export class ImportProcessor extends WorkerHost implements OnModuleInit {
         return;
       case IMPORT_DISPATCH_JOB:
         await this.dispatch();
+        await this.pipeline.drainPendingRegrades();
         return;
       case IMPORT_CLEANUP_JOB:
         await this.cleanup();

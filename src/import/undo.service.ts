@@ -16,7 +16,7 @@ import {
   UNDOABLE_STATUSES,
 } from './import.constants';
 import { PostTradeGradingService } from '../evaluation/post-trade-grading.service';
-import { regradeChangedTrades } from './import-regrade';
+import { drainPendingRegrades, hasGrade } from './import-regrade';
 
 type UndoAction = 'remove' | 'restore';
 interface UndoPlanItem {
@@ -307,7 +307,14 @@ export class ImportUndoService {
           }
           await tx.importItem.update({
             where: { id: step.itemId },
-            data: { disposition: 'undone' },
+            data: {
+              disposition: 'undone',
+              // A restored trade's grade read the broker result: re-grade it.
+              regradePending:
+                step.outcome === 'ok' && step.action === 'restore'
+                  ? await hasGrade(tx, userId, step.tradeId!)
+                  : false,
+            },
           });
         }
         const items = await tx.importItem.findMany({
@@ -338,13 +345,7 @@ export class ImportUndoService {
       { timeout: 60_000 },
     );
     // A restored manual trade gets its grade back in line with its own result.
-    await regradeChangedTrades(
-      this.prisma,
-      this.grading,
-      userId,
-      receiptId,
-      'undone',
-    );
+    await drainPendingRegrades(this.prisma, this.grading, { receiptId });
     this.gateway.emitHistoryRefresh(userId, { receiptId });
     const after = await this.prisma.importReceipt.findUniqueOrThrow({
       where: { id: receiptId },

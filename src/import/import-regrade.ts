@@ -6,62 +6,70 @@ import type { PostTradeGradingService } from '../evaluation/post-trade-grading.s
 const logger = new Logger('ImportRegrade');
 
 /**
- * A broker link (and its Undo) replaces a graded manual trade's exit and
- * realized R. Its execution grade and verdict were computed from the old
- * result, so reports would keep the old outcome (SCRUM-94 review). Grades are
- * append-only and the newest is read, so re-grading each such trade once
- * after the change brings them back in line. Trades never graded stay
- * ungraded. Best-effort: never throws.
+ * Whether a trade has been graded (SCRUM-94 review). A broker link, and its
+ * Undo, replace a trade's exit and realized R; only a graded trade then needs
+ * its grade brought back in line. Read inside the change's transaction, which
+ * also sets the item's `regradePending` marker.
  */
-export async function regradeChangedTrades(
-  prisma: PrismaService,
-  grading: Pick<PostTradeGradingService, 'gradeClosedTrade'>,
+export async function hasGrade(
+  tx: Prisma.TransactionClient,
   userId: string,
-  receiptId: string,
-  disposition: 'linked' | 'undone',
+  tradeId: string,
+): Promise<boolean> {
+  const [grades, verdicts] = await Promise.all([
+    tx.executionGrade.count({ where: { userId, tradeId } }),
+    tx.tradeVerdict.count({ where: { userId, tradeId } }),
+  ]);
+  return grades + verdicts > 0;
+}
+
+/**
+ * Re-grades every item still marked `regradePending`, one transaction each:
+ * the marker clears only together with a new execution grade and verdict, so
+ * a crash or a failed write leaves it set for the next run (after a commit,
+ * after an Undo, and on the import dispatcher's minute tick). No coaching is
+ * enqueued. Never throws.
+ */
+export async function drainPendingRegrades(
+  prisma: PrismaService,
+  grading: Pick<PostTradeGradingService, 'regradeSilently'>,
+  where: Prisma.importItemWhereInput = {},
+  take = 50,
 ): Promise<number> {
   let regraded = 0;
-  try {
-    const items = await prisma.importItem.findMany({
-      where: {
-        receiptId,
-        disposition,
-        tradeId: { not: null },
-        // Only rows that changed an existing manual trade's result.
-        priorValues: { not: Prisma.DbNull },
+  const pending = await prisma.importItem
+    .findMany({
+      where: { ...where, regradePending: true },
+      select: {
+        id: true,
+        tradeId: true,
+        receipt: { select: { userId: true } },
       },
-      select: { tradeId: true, updatedAt: true },
+      orderBy: { updatedAt: 'asc' },
+      take,
+    })
+    .catch((error: unknown) => {
+      logger.error('Listing pending re-grades failed', error as Error);
+      return [];
     });
-    if (items.length === 0) return 0;
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: { language: true },
-    });
-    for (const item of items) {
-      const tradeId = item.tradeId!;
-      const latest = await prisma.tradeVerdict.findFirst({
-        where: { userId, tradeId },
-        orderBy: { createdAt: 'desc' },
-        select: { createdAt: true },
+  for (const item of pending) {
+    try {
+      await prisma.$transaction(async (tx) => {
+        const claimed = await tx.importItem.updateMany({
+          where: { id: item.id, regradePending: true },
+          data: { regradePending: false },
+        });
+        if (claimed.count !== 1 || !item.tradeId) return;
+        // A trade deleted since then has no grade left to fix.
+        if (
+          await grading.regradeSilently(tx, item.receipt.userId, item.tradeId)
+        ) {
+          regraded++;
+        }
       });
-      const grade = await prisma.executionGrade.findFirst({
-        where: { userId, tradeId },
-        orderBy: { gradedAt: 'desc' },
-        select: { gradedAt: true },
-      });
-      const gradedAt = [latest?.createdAt, grade?.gradedAt]
-        .filter((d): d is Date => !!d)
-        .sort((a, b) => b.getTime() - a.getTime())[0];
-      // Never graded, or already re-graded after this change (a retried run).
-      if (!gradedAt || gradedAt.getTime() >= item.updatedAt.getTime()) continue;
-      await grading.gradeClosedTrade(userId, tradeId, user?.language ?? 'en');
-      regraded++;
+    } catch (error) {
+      logger.error(`Re-grading import item ${item.id} failed`, error as Error);
     }
-  } catch (error) {
-    logger.error(
-      `Re-grading after receipt ${receiptId} failed`,
-      error as Error,
-    );
   }
   return regraded;
 }

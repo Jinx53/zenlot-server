@@ -10,8 +10,9 @@ flag defaults off.
    and its migration first. Nothing else depends on the import being on.
 2. Deploy this PR and run `20261228181000_mt4_import` (additive; plan fields
    become nullable, manual validation is unchanged) and
-   `20261229060000_import_item_decided_at` (adds a nullable column). Flags
-   stay off.
+   `20261229060000_import_item_decided_at` (adds a nullable column) and
+   `20261229080000_import_item_regrade_pending` (adds a defaulted column and
+   an index). Flags stay off.
 3. Ship app builds that send `x-zenlot-trade-contract: 2`. Older builds never
    receive imported trades (they are filtered out of `/trade` responses).
 4. Turn on `IMPORT_ENABLED` for staging, verify, then `IMPORT_COMMIT_ENABLED`,
@@ -79,3 +80,12 @@ accepted and an 11 MB one gets `413 file_too_large`.
 `POST /receipts/:id/undo-preview`, `POST /receipts/:id/undo`,
 `POST /web-session/code`, `POST /web-session/exchange`, `POST /web-session/signout`.
 Errors carry a stable `code` for clients to localize.
+
+## Re-grading linked trades
+
+A link (and its Undo) replaces a graded manual trade's exit and realized R. The
+same transaction marks the import item `regradePending`; afterwards
+`PostTradeGradingService.regradeSilently` writes a new execution grade and
+verdict together with clearing the marker, with no coaching job. A crash or a
+failed write leaves the marker set, and the import dispatcher retries it every
+minute.

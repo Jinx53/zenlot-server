@@ -31,7 +31,7 @@ import {
 import { runParser } from './parser/parse-runner';
 import { ImportStorage } from './storage/import-storage';
 import { PostTradeGradingService } from '../evaluation/post-trade-grading.service';
-import { regradeChangedTrades } from './import-regrade';
+import { drainPendingRegrades, hasGrade } from './import-regrade';
 
 export const IMPORT_CONFIG = Symbol('IMPORT_CONFIG');
 const LEASE_MS = 2 * 60_000;
@@ -409,6 +409,11 @@ export class ImportPipelineService {
     );
   }
 
+  /** Retries re-grades a crash or a failure left behind (any user). */
+  drainPendingRegrades(): Promise<number> {
+    return drainPendingRegrades(this.prisma, this.grading);
+  }
+
   /** CONFIRMING → IMPORTING → COMPLETED[_WITH_REVIEW]. Resumable. */
   async commit(receiptId: string): Promise<void> {
     if (!(await this.claim(receiptId, [S.confirming], S.importing))) return;
@@ -561,14 +566,9 @@ export class ImportPipelineService {
         },
       });
     });
-    // A graded manual trade whose result the link replaced is graded again.
-    await regradeChangedTrades(
-      this.prisma,
-      this.grading,
-      userId,
-      receiptId,
-      'linked',
-    );
+    // A graded manual trade whose result the link replaced is graded again;
+    // anything left marked is retried by the dispatcher.
+    await drainPendingRegrades(this.prisma, this.grading, { receiptId });
     // History-only refresh; never a trade-closed or trade-created event.
     this.gateway.emitHistoryRefresh(userId, { receiptId });
   }
@@ -784,6 +784,8 @@ export class ImportPipelineService {
           priorValues: prior,
           appliedValues: applied,
           expectedTradeRevision: updated.updatedAt,
+          // Its grade read the old result: marked in the same transaction.
+          regradePending: await hasGrade(tx, userId, updated.id),
         },
       });
       return;
