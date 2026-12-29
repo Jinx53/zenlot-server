@@ -6,7 +6,10 @@ import { QuoteGateway } from '../quote/quote.gateway';
 import { lockAccountCurrency } from '../risk/account-currency-integrity';
 import { calculateRMultiple } from '../risk/engine/calculations';
 import { executionToDirection } from '../risk/risk.mapper';
-import { SETTLEMENT_STATES } from '../risk/settlement-evidence';
+import {
+  SETTLEMENT_STATES,
+  isUnprovenSettlement,
+} from '../risk/settlement-evidence';
 import { accountKeyHmac, maskAccount } from './domain/account-key';
 import type { Decision } from './domain/reconcile';
 import {
@@ -688,10 +691,13 @@ export class ImportPipelineService {
       // A neutral close with no evidence provably applied nothing; once it
       // shows a broker win or loss it must say so, or a delete would take it
       // for an unproven legacy settlement.
+      // A neutral close that already carries a result may have been settled
+      // by the previous release, so it stays unproven.
       const markNotApplied =
         target.settlementState === null &&
         !SETTLING_STATUSES.has(target.status) &&
-        SETTLING_STATUSES.has(n.status);
+        SETTLING_STATUSES.has(n.status) &&
+        !isUnprovenSettlement(target);
       const prior = {
         pnl: target.pnl,
         closedPrice: target.closedPrice,

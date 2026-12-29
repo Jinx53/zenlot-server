@@ -1102,6 +1102,19 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
         pnl: null,
       });
     });
+
+    it('keeps a linked legacy neutral close with a result unproven (review)', async () => {
+      const userId = await newUser();
+      const { html, n } = await brokerRow(userId, false);
+      // Logged before the migration: neutral, with a result, no evidence.
+      const manual = await logManual(userId, n, 'closed', 40);
+      await linkAndCommit(userId, html);
+      const linked = await db.trade.findUniqueOrThrow({
+        where: { id: manual.id },
+      });
+      expect(linked.status).toBe('closed_in_profit');
+      expect(linked.settlementState).toBeNull();
+    });
   });
 
   it('never links a match logged in another currency', async () => {
