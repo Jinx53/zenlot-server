@@ -25,6 +25,11 @@ import {
 } from './templates/language.util';
 import { escapeHtml, toHtmlName } from './templates/name.util';
 import { buildCurrentEmailVerificationCode } from './templates/current-email-verification.template';
+import {
+  buildReportExportProblemTemplate,
+  buildReportExportReadyTemplate,
+  type ReportExportEmailDetails,
+} from './templates/report-export.template';
 
 const SIGNUP_VERIFICATION_COPY = {
   en: {
@@ -90,6 +95,10 @@ export const PASSWORD_RESET_APP_PATH = 'newpassword';
 // App route behind the welcome email's "Open Zenlot" button: it hands off to the
 // app's auth gate, which sends a signed-in user to Home and anyone else to sign in.
 export const WELCOME_APP_PATH = 'open';
+
+// The same route with `next=export`: a signed-in user lands on Export reports
+// (SCRUM-101), used when an export needs to be requested again.
+export const EXPORT_APP_PARAMS = { next: 'export' } as const;
 
 // Origin of the app's universal links (iOS associated domains / Android App
 // Links). zenlot.net serves the apple-app-site-association and assetlinks.json
@@ -614,6 +623,76 @@ export class EmailService {
       this.logger.warn('Email-change message was not accepted for delivery');
       return false;
     }
+  }
+
+  /**
+   * Emails the 24-hour download link for a finished Excel export (SCRUM-101).
+   * The link is the only credential, so it is never logged.
+   */
+  async sendReportExportReady(
+    to: string,
+    details: ReportExportEmailDetails & {
+      downloadUrl: string;
+      expiresAt: Date;
+      timeZone: string;
+    },
+  ): Promise<boolean> {
+    try {
+      const template = buildReportExportReadyTemplate(details);
+      await this.transport.send({
+        from: this.getFromEmail(),
+        to,
+        replyTo: this.getNoReplyEmail(),
+        ...template,
+      });
+      return true;
+    } catch {
+      // Provider errors may echo the recipient or the message, link included.
+      this.logger.warn('Report export email was not accepted for delivery');
+      return false;
+    }
+  }
+
+  /** Tells the trader an export won't arrive, and how to get one (SCRUM-101). */
+  async sendReportExportProblem(
+    to: string,
+    details: Pick<ReportExportEmailDetails, 'fname' | 'language'> & {
+      reason: 'too_large' | 'failed';
+      limitKind?: 'rows' | 'text' | 'bytes';
+      rowCount?: number;
+      maxRows?: number;
+      maxBytes?: number;
+    },
+  ): Promise<boolean> {
+    try {
+      const template = buildReportExportProblemTemplate({
+        ...details,
+        supportEmail: this.getSupportEmail(),
+        appUrl: this.buildAppLink(WELCOME_APP_PATH, EXPORT_APP_PARAMS),
+      });
+      await this.transport.send({
+        from: this.getFromEmail(),
+        to,
+        replyTo: this.getNoReplyEmail(),
+        ...template,
+      });
+      return true;
+    } catch {
+      this.logger.warn(
+        'Report export problem email was not accepted for delivery',
+      );
+      return false;
+    }
+  }
+
+  /** Support address shown in customer emails. */
+  supportAddress(): string {
+    return this.getSupportEmail();
+  }
+
+  /** App link that opens Export reports, for pages outside email. */
+  exportAppLink(): string {
+    return this.buildAppLink(WELCOME_APP_PATH, EXPORT_APP_PARAMS);
   }
 
   /** Universal-link origin for app routes zenlot.net claims. */

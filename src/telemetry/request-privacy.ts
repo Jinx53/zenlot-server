@@ -22,6 +22,8 @@ const TRADE_DATE_RANGE_ROUTES = new Set([
   '/trade/symbol/range',
   '/trade/search',
   '/journal/search',
+  // SCRUM-101: the query is the emailed Excel export link's bearer token.
+  '/export/v1/download',
 ]);
 
 export function isTradeDateRangeUrl(url: string): boolean {

@@ -96,6 +96,21 @@ describe('Sentry trade-history request privacy', () => {
   });
 });
 
+describe('Excel export link privacy (SCRUM-101)', () => {
+  it('drops the bearer token from the download link before it is recorded', () => {
+    const url = 'https://api.example.invalid/export/v1/download';
+    const query =
+      'token=0f8fad5b-d9cb-469f-a165-70867728950e.1767000000000.mac';
+    expect(isTradeDateRangeUrl(`/export/v1/download?${query}`)).toBe(true);
+    expect(
+      redactSensitiveRequestData({
+        message: 'Download failed',
+        request: { url: `${url}?${query}`, query_string: query },
+      }),
+    ).toEqual({ message: 'Download failed', request: { url } });
+  });
+});
+
 describe('Sentry custom auth header privacy', () => {
   it.each(['accesstoken', 'AccessToken', 'ACCESSTOKEN', 'aCcEsStOkEn'])(
     'removes %s while retaining route and ordinary headers on error events',
