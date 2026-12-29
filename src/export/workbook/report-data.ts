@@ -1,7 +1,8 @@
 import { CLOSED_TRADE_STATUSES } from '../export.constants';
+import { noteText } from './editor-text';
 import { localDate } from './zoned-time';
 
-/** The trade fields an export reads (no ids, broker keys or editor state). */
+/** The trade fields an export reads (no broker keys or editor state). */
 export interface ExportTrade {
   createdAt: Date;
   closedAt: Date | null;
@@ -47,7 +48,11 @@ export interface ExportTradeNote {
   tags: string[];
   journalIsFavorite: boolean;
   plainText: string | null;
+  /** Rich note, read when the plain text is blank. */
+  editorState?: string | null;
   reflectionPlainText: string | null;
+  /** Rich reflection, read when its plain text is blank. */
+  reflection?: string | null;
 }
 
 /**
@@ -65,8 +70,8 @@ export function tradeNoteAsJournal(t: ExportTradeNote): ExportJournal {
     isFavorite: t.journalIsFavorite,
     isPinned: false,
     isArchived: false,
-    plainText: t.plainText,
-    reflectionPlainText: t.reflectionPlainText,
+    plainText: noteText(t.plainText, t.editorState),
+    reflectionPlainText: noteText(t.reflectionPlainText, t.reflection),
   };
 }
 

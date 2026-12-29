@@ -35,6 +35,7 @@ import {
 import { signExportToken, verifyExportToken } from './export-token';
 import { ExportStorage, exportObjectKey } from './storage/export-storage';
 import { buildWorkbook } from './workbook/build-workbook';
+import { noteText } from './workbook/editor-text';
 import {
   analyticsRowCount,
   buildAnalytics,
@@ -74,6 +75,7 @@ export type DownloadOutcome =
     };
 
 const TRADE_SELECT = {
+  id: true,
   createdAt: true,
   closedAt: true,
   symbol: true,
@@ -115,6 +117,7 @@ type TradeNoteRow = Prisma.tradeGetPayload<{
 }>;
 
 const JOURNAL_SELECT = {
+  id: true,
   createdAt: true,
   updatedAt: true,
   symbol: true,
@@ -126,6 +129,19 @@ const JOURNAL_SELECT = {
   isArchived: true,
   plainText: true,
 } as const;
+
+/** Rows whose rich text is read per query, when their plain text is blank. */
+const RICH_TEXT_BATCH = 500;
+
+const isBlank = (value: string | null | undefined) => !value?.trim();
+
+function batches<T>(items: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    out.push(items.slice(i, i + size));
+  }
+  return out;
+}
 
 export const exportFilename = (range: Range) =>
   `zenlot-report-${range.from}-to-${range.to}.xlsx`;
@@ -476,6 +492,11 @@ export class ExportService {
           })
         : [],
     ]);
+    await this.fillRichText(
+      userId,
+      reports.includes('trade_history') ? trades : [],
+      journals,
+    );
     const notes: TradeNoteRow[] = tradeNotes;
     const tradeEntries = notes
       .filter((t) => hasTradeOwnedNote(t) || t._count.attachments > 0)
@@ -484,6 +505,58 @@ export class ExportService {
       (a, b) => a.createdAt.getTime() - b.createdAt.getTime(),
     );
     return { trades, journals: allJournals };
+  }
+
+  /**
+   * A note, journal or reflection saved with only its rich editor state has
+   * no plain text to write. For those rows alone, the rich state is read in
+   * small batches and its text used instead, so an export never loads every
+   * editor state at once.
+   */
+  private async fillRichText(
+    userId: string,
+    trades: Array<ExportTrade & { id: string }>,
+    journals: Array<ExportJournal & { id: string }>,
+  ): Promise<void> {
+    const tradeById = new Map(trades.map((t) => [t.id, t]));
+    const tradeIds = trades
+      .filter((t) => isBlank(t.plainText) || isBlank(t.reflectionPlainText))
+      .map((t) => t.id);
+    for (const ids of batches(tradeIds, RICH_TEXT_BATCH)) {
+      const rows = await this.prisma.trade.findMany({
+        where: {
+          userId,
+          id: { in: ids },
+          OR: [{ editorState: { not: null } }, { reflection: { not: null } }],
+        },
+        select: { id: true, editorState: true, reflection: true },
+      });
+      for (const row of rows) {
+        const trade = tradeById.get(row.id);
+        if (!trade) continue;
+        trade.plainText = noteText(trade.plainText, row.editorState);
+        trade.reflectionPlainText = noteText(
+          trade.reflectionPlainText,
+          row.reflection,
+        );
+      }
+    }
+
+    const journalById = new Map(journals.map((j) => [j.id, j]));
+    const journalIds = journals
+      .filter((j) => isBlank(j.plainText))
+      .map((j) => j.id);
+    for (const ids of batches(journalIds, RICH_TEXT_BATCH)) {
+      const rows = await this.prisma.journal.findMany({
+        where: { userId, id: { in: ids }, editorState: { not: null } },
+        select: { id: true, editorState: true },
+      });
+      for (const row of rows) {
+        const journal = journalById.get(row.id);
+        if (journal)
+          journal.plainText = noteText(journal.plainText, row.editorState);
+      }
+    }
   }
 
   /**

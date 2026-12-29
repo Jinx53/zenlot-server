@@ -1,4 +1,5 @@
 import type { Queue } from 'bullmq';
+import { Workbook } from 'exceljs';
 import type { EmailService } from '../email/email.service';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { ExportConfig } from './export.config';
@@ -394,6 +395,93 @@ describe('ExportService journal and retries', () => {
       data: expect.objectContaining({ rowCount: 2 }),
     });
     expect(email.sendReportExportReady).toHaveBeenCalled();
+  });
+
+  const richState = (line: string) =>
+    JSON.stringify({
+      root: {
+        type: 'root',
+        children: [
+          { type: 'paragraph', children: [{ type: 'text', text: line }] },
+        ],
+      },
+    });
+
+  const sheetText = async (put: jest.Mock): Promise<string[]> => {
+    const wb = new Workbook();
+    await wb.xlsx.load(put.mock.calls[0][1] as unknown as ArrayBuffer);
+    const values: string[] = [];
+    wb.eachSheet((sheet) =>
+      sheet.eachRow((r) => r.eachCell((cell) => values.push(cell.text))),
+    );
+    return values;
+  };
+
+  it('writes the rich text of journals saved without plain text', async () => {
+    const { service, prisma, storage } = setup();
+    prisma.reportExport.findUnique.mockResolvedValue(
+      row({ reports: ['journal'] }),
+    );
+    prisma.trade.findMany.mockResolvedValue([]);
+    prisma.journal.findMany
+      .mockResolvedValueOnce([{ ...journal(), id: 'j1', plainText: null }])
+      .mockResolvedValueOnce([
+        { id: 'j1', editorState: richState('Rich only') },
+      ]);
+    await service.generate(EXPORT, false);
+    expect(prisma.journal.findMany).toHaveBeenLastCalledWith({
+      where: { userId: USER, id: { in: ['j1'] }, editorState: { not: null } },
+      select: { id: true, editorState: true },
+    });
+    expect(await sheetText(storage.put)).toContain('Rich only');
+  });
+
+  it('writes the rich text of trade notes and reflections without plain text', async () => {
+    const { service, prisma, storage } = setup();
+    prisma.reportExport.findUnique.mockResolvedValue(
+      row({ reports: ['trade_history', 'journal'] }),
+    );
+    prisma.journal.findMany.mockResolvedValue([]);
+    prisma.trade.findMany
+      // Trade history.
+      .mockResolvedValueOnce([
+        { ...trade(), id: 't1', plainText: '', reflectionPlainText: null },
+      ])
+      // The trade's own entry for the journal sheet.
+      .mockResolvedValueOnce([
+        {
+          id: 't2',
+          createdAt: new Date('2026-12-02T10:00:00Z'),
+          updatedAt: new Date('2026-12-02T10:00:00Z'),
+          symbol: 'GBPUSD',
+          tags: [],
+          journalIsFavorite: false,
+          plainText: null,
+          editorState: richState('Legacy rich note'),
+          reflection: richState('Legacy rich reflection'),
+          reflectionPlainText: null,
+          reflectedAt: null,
+          _count: { attachments: 0 },
+        },
+      ])
+      // Rich text for the trade history row.
+      .mockResolvedValueOnce([
+        {
+          id: 't1',
+          editorState: richState('History note'),
+          reflection: richState('History reflection'),
+        },
+      ]);
+    await service.generate(EXPORT, false);
+    const values = await sheetText(storage.put);
+    expect(values).toEqual(
+      expect.arrayContaining([
+        'History note',
+        'History reflection',
+        'Legacy rich note',
+        'Legacy rich reflection',
+      ]),
+    );
   });
 
   it('counts closed trades of every closed status for the calendar', async () => {
