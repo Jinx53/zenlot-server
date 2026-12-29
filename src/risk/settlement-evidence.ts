@@ -68,9 +68,10 @@ export function mayHaveSettledBefore(open: {
   return (
     open.settlementState === SETTLEMENT_STATES.applied ||
     open.settlementState === SETTLEMENT_STATES.legacyUnknown ||
-    open.settledPnl !== null ||
-    open.closedAt !== null ||
-    (open.pnl !== null && open.pnl !== 0)
+    // A missing field reads as empty, like a null one.
+    open.settledPnl != null ||
+    open.closedAt != null ||
+    (open.pnl != null && open.pnl !== 0)
   );
 }
 
@@ -143,6 +144,7 @@ interface DeletedTradeEvidence {
   settledCurrency: string | null;
   settledBalanceEpoch: number | null;
   pnl: number | null;
+  closedAt?: Date | null;
 }
 
 /**
@@ -176,6 +178,14 @@ export function decideReversal(
   // can change later (a broker link to a break-even trade sets it to zero)
   // while the original amount may still be in the balance.
   if (deleted.settlementState === SETTLEMENT_STATES.legacyUnknown) {
+    return { kind: 'review', reason: 'legacy_unknown' };
+  }
+  // An open trade that the previous release settled, relabelled neutral and
+  // reopened keeps its old result: open is no proof that nothing settled.
+  if (
+    deleted.status === 'open' &&
+    mayHaveSettledBefore({ ...deleted, closedAt: deleted.closedAt ?? null })
+  ) {
     return { kind: 'review', reason: 'legacy_unknown' };
   }
   // It may have settled, so treat it like legacy rather than as provably

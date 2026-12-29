@@ -646,9 +646,13 @@ export class TradeLogService {
     const { updated, before, after } = await this.prisma.$transaction(
       async (tx) => {
         const { accountCurrency } = await lockAccountCurrency(tx, userId);
-        const reconcile =
-          pnl !== null &&
-          (await closeNeedsReconciliation(tx, existing.id, userId));
+        // Checked even when this close has no result of its own: an earlier
+        // settlement stays on record either way.
+        const reconcile = await closeNeedsReconciliation(
+          tx,
+          existing.id,
+          userId,
+        );
         const balanceReviewRequired =
           reconcile ||
           (pnl !== null &&
