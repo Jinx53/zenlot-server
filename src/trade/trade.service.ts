@@ -20,6 +20,8 @@ import { isRiskTracked } from '../risk/risk.mapper';
 import { SETTLED_STATUSES, TradeLogService } from '../risk/trade-log.service';
 import {
   NOT_APPLIED_EVIDENCE,
+  UNKNOWN_EVIDENCE,
+  mayHaveSettledBefore,
   SETTLEMENT_STATES,
   isUnprovenSettlement,
 } from '../risk/settlement-evidence';
@@ -434,9 +436,18 @@ export class TradeService {
       );
     }
 
+    // Both apply: a reopen that also resends risk fields still clears the old
+    // result, and the risk re-size still runs.
+    const settlementPatch = this.neutralSettlementPatch(existing, finalStatus);
+    const recompute = await this.buildRiskRecompute(
+      userId,
+      existing,
+      updateTradeDto,
+    );
     const riskPatch =
-      (await this.buildRiskRecompute(userId, existing, updateTradeDto)) ??
-      this.neutralSettlementPatch(existing.status, finalStatus);
+      settlementPatch || recompute
+        ? { ...(settlementPatch ?? {}), ...(recompute ?? {}) }
+        : null;
     // A settled-status close with no evidence was closed by the previous
     // release after the migration: it may have settled. Relabelling it keeps
     // that warning instead of letting the new label read as unapplied.
@@ -491,11 +502,19 @@ export class TradeService {
    * close reopened is unsettled again.
    */
   private neutralSettlementPatch(
-    from: string,
+    existing: Pick<
+      trade,
+      'status' | 'settlementState' | 'settledPnl' | 'pnl' | 'closedAt'
+    >,
     to: string,
   ): Prisma.tradeUpdateInput | null {
+    const from = existing.status;
     if (from === 'open' && to !== 'open') {
-      return { ...NOT_APPLIED_EVIDENCE };
+      // An open trade that may already have settled once keeps that on
+      // record instead of reading as provably unapplied.
+      return mayHaveSettledBefore(existing)
+        ? { ...UNKNOWN_EVIDENCE }
+        : { ...NOT_APPLIED_EVIDENCE };
     }
     if (from !== 'open' && to === 'open') {
       // A reopened trade has no result yet, so it never reads as one that
