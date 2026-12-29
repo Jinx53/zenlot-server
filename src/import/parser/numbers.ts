@@ -28,3 +28,18 @@ export function sumDecimals(values: Iterable<string>): string {
 /** Canonical form for hashing and comparison ("1.10" and "1.1" match). */
 export const canonicalDecimal = (value: string): string =>
   new Decimal(value).toFixed();
+
+/** Money columns are Decimal(18, 2): under 10^16 with at most two decimals. */
+const MONEY_LIMIT = new Decimal('1e16');
+/** Prices and sizes are stored as floats; MT4 never reports one this large. */
+const PRICE_LIMIT = new Decimal('1e9');
+
+/** True when a money value can be stored exactly in a Decimal(18, 2) column. */
+export const fitsMoney = (value: string): boolean => {
+  const d = new Decimal(value);
+  return d.abs().lt(MONEY_LIMIT) && d.decimalPlaces() <= 2;
+};
+
+/** True when a price or size is within the range a float column keeps exactly enough. */
+export const fitsPrice = (value: string): boolean =>
+  new Decimal(value).abs().lt(PRICE_LIMIT);

@@ -1,5 +1,11 @@
 import { parse } from 'parse5';
-import { parseReportDecimal, sumDecimals, toDecimal } from './numbers';
+import {
+  fitsMoney,
+  fitsPrice,
+  parseReportDecimal,
+  sumDecimals,
+  toDecimal,
+} from './numbers';
 
 /**
  * Pure classifier/normalizer for the native MetaTrader 4 desktop history
@@ -417,6 +423,14 @@ export function parseMt4Statement(
       profit!,
     ]);
     addCharges(1);
+    // A number the database can't store exactly is held, never rounded.
+    if (
+      ![commission, taxes, swapCol, profit].every((v) => fitsMoney(v!)) ||
+      ![size, entry, sl, tp, exit].every((v) => fitsPrice(v!))
+    ) {
+      hold('value_out_of_range');
+      continue;
+    }
     if (!TIME_RE.test(openTime) || !TIME_RE.test(closeTime)) {
       hold('invalid_time');
       continue;

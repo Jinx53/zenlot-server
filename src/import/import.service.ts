@@ -763,6 +763,8 @@ export class ImportService {
         status: S.confirming,
         confirmedAt: new Date(),
         confirmedFromVersion: expectedVersion,
+        // Commit retries count from the confirmation.
+        attempts: 0,
         version: { increment: 1 },
       },
     });

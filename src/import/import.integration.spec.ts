@@ -3,6 +3,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Queue } from 'bullmq';
+import { Prisma } from '../../prisma/generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import type { QuoteGateway } from '../quote/quote.gateway';
 import { DrawdownService } from '../risk/drawdown.service';
@@ -1092,6 +1093,73 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
       (await db.importReceipt.findUniqueOrThrow({ where: { id: a.receiptId } }))
         .status,
     ).toBe('COMPLETED_WITH_REVIEW');
+  });
+
+  it('holds only the row the database refuses and leaves the import undoable', async () => {
+    const userId = await newUser();
+    const r = await reviewed(
+      userId,
+      buildMt4Statement({ closedTrades: 4 }).html,
+    );
+    await imports.confirm(userId, r.receiptId, r.version);
+    const real = (
+      pipeline as unknown as { applyItem: (...a: unknown[]) => Promise<void> }
+    ).applyItem;
+    const target = await db.importItem.findFirstOrThrow({
+      where: { receiptId: r.receiptId, disposition: 'ready' },
+      orderBy: { ordinal: 'desc' },
+    });
+    const spy = jest
+      .spyOn(pipeline as never, 'applyItem' as never)
+      .mockImplementation(function (this: unknown, ...args: unknown[]) {
+        const item = args[4] as { id: string };
+        if (item.id === target.id) {
+          return Promise.reject(
+            new Prisma.PrismaClientKnownRequestError('out of range', {
+              code: 'P2020',
+              clientVersion: 'test',
+            }),
+          );
+        }
+        return real.apply(pipeline, args);
+      } as never);
+    await pipeline.commit(r.receiptId);
+    spy.mockRestore();
+    const receipt = await db.importReceipt.findUniqueOrThrow({
+      where: { id: r.receiptId },
+    });
+    expect(receipt.status).toBe('COMPLETED_WITH_REVIEW');
+    expect(receipt.counts).toMatchObject({ created: 3, held: 1 });
+    expect(
+      await db.importItem.findUniqueOrThrow({ where: { id: target.id } }),
+    ).toMatchObject({ disposition: 'held', reasonCode: 'commit_failed' });
+    const plan = await undo.preview(userId, r.receiptId);
+    expect(plan.remove).toBe(3);
+  });
+
+  it('stops retrying a commit that keeps failing and holds what is left', async () => {
+    const userId = await newUser();
+    const r = await reviewed(
+      userId,
+      buildMt4Statement({ closedTrades: 2 }).html,
+    );
+    await imports.confirm(userId, r.receiptId, r.version);
+    await db.importReceipt.update({
+      where: { id: r.receiptId },
+      data: { attempts: 5 },
+    });
+    await pipeline.commit(r.receiptId);
+    const receipt = await db.importReceipt.findUniqueOrThrow({
+      where: { id: r.receiptId },
+    });
+    expect(receipt).toMatchObject({
+      status: 'COMPLETED_WITH_REVIEW',
+      lastErrorCode: 'commit_incomplete',
+    });
+    expect(receipt.counts).toMatchObject({ created: 0, held: 2 });
+    expect(
+      await db.trade.count({ where: { userId, source: 'file_import' } }),
+    ).toBe(0);
   });
 
   it('resolves a skipped previously removed execution on commit', async () => {

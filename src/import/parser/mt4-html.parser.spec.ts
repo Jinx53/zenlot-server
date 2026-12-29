@@ -167,6 +167,26 @@ describe('parseMt4Statement edge cases', () => {
     ]);
   });
 
+  it('holds numbers the database cannot store exactly (review)', () => {
+    const { html } = buildMt4Statement({
+      closedTrades: 2,
+      extraClosedRows: [
+        closed('911', { profit: '10000000000000000.00' }),
+        closed('912', { comm: '-0.001' }),
+        closed('913', { entry: '1000000000' }),
+        closed('914', { profit: '9999999999999999.99' }),
+      ],
+    });
+    const r = parseMt4Statement(html);
+    expect(r.held.map((h) => [h.ticket, h.reasonCode])).toEqual([
+      ['911', 'value_out_of_range'],
+      ['912', 'value_out_of_range'],
+      ['913', 'value_out_of_range'],
+    ]);
+    // The largest value a Decimal(18, 2) column holds is still imported.
+    expect(r.closedTrades.map((t) => t.ticket)).toContain('914');
+  });
+
   it('adds up the commission, taxes and swap of the counted rows', () => {
     const base = parseMt4Statement(buildMt4Statement({ closedTrades: 3 }).html);
     const r = parseMt4Statement(

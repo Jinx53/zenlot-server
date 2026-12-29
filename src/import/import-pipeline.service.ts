@@ -29,6 +29,43 @@ import { ImportStorage } from './storage/import-storage';
 export const IMPORT_CONFIG = Symbol('IMPORT_CONFIG');
 const LEASE_MS = 2 * 60_000;
 const MAX_ATTEMPTS = 3;
+/** Commit runs since confirmation before what is left is held for review. */
+const MAX_COMMIT_ATTEMPTS = 5;
+/** Item states the commit writes (or resolves) and may hold if it can't. */
+const ELIGIBLE_ITEMS: Prisma.importItemWhereInput[] = [
+  { disposition: 'ready' },
+  {
+    disposition: 'possible_match',
+    decision: { in: ['link', 'keep_both', 'skip'] },
+  },
+  // A skipped previously removed row is resolved, not left for review.
+  { disposition: 'previously_removed', decision: 'skip' },
+];
+
+/**
+ * Errors a retry can't fix: the data itself is refused (value out of range,
+ * constraint, invalid input). Connection loss, timeouts and a lost lease are
+ * retried by the dispatcher.
+ */
+function isPermanentCommitError(error: unknown): boolean {
+  if (error instanceof Prisma.PrismaClientValidationError) return true;
+  if (error instanceof Prisma.PrismaClientKnownRequestError) {
+    return [
+      'P2000',
+      'P2003',
+      'P2004',
+      'P2006',
+      'P2007',
+      'P2011',
+      'P2012',
+      'P2019',
+      'P2020',
+      'P2023',
+      'P2033',
+    ].includes(error.code);
+  }
+  return false;
+}
 
 /** Report summary kept on the receipt: masked account, totals; no name. */
 export interface ReceiptReport {
@@ -380,23 +417,14 @@ export class ImportPipelineService {
     }
 
     const eligible = await this.prisma.importItem.findMany({
-      where: {
-        receiptId,
-        OR: [
-          { disposition: 'ready' },
-          {
-            disposition: 'possible_match',
-            decision: { in: ['link', 'keep_both', 'skip'] },
-          },
-          // A skipped previously removed row is resolved, not left for review.
-          { disposition: 'previously_removed', decision: 'skip' },
-        ],
-      },
+      where: { receiptId, OR: ELIGIBLE_ITEMS },
       orderBy: { ordinal: 'asc' },
     });
-    for (let i = 0; i < eligible.length; i += this.config.batchSize) {
-      const batch = eligible.slice(i, i + this.config.batchSize);
-      await this.prisma.$transaction(
+    // A commit that keeps failing stops retrying: what was written stays
+    // (and can be undone), and what is left is held for review.
+    const exhausted = receipt.attempts > MAX_COMMIT_ATTEMPTS;
+    const runBatch = (batch: typeof eligible) =>
+      this.prisma.$transaction(
         async (tx) => {
           await lockAccountCurrency(tx, userId);
           const lease = await tx.importReceipt.updateMany({
@@ -417,6 +445,39 @@ export class ImportPipelineService {
         },
         { timeout: 60_000 },
       );
+    for (
+      let i = 0;
+      !exhausted && i < eligible.length;
+      i += this.config.batchSize
+    ) {
+      const batch = eligible.slice(i, i + this.config.batchSize);
+      try {
+        await runBatch(batch);
+      } catch (error) {
+        if (!isPermanentCommitError(error)) throw error;
+        // One bad row must not hold back the rest: apply them one by one and
+        // hold only the rows the database refuses.
+        for (const item of batch) {
+          try {
+            await runBatch([item]);
+          } catch (itemError) {
+            if (!isPermanentCommitError(itemError)) throw itemError;
+            this.logger.warn(
+              `Import row held after a permanent commit error: ${(itemError as Error).name}`,
+            );
+            await this.prisma.importItem.updateMany({
+              where: { id: item.id, OR: ELIGIBLE_ITEMS },
+              data: { disposition: 'held', reasonCode: 'commit_failed' },
+            });
+          }
+        }
+      }
+    }
+    if (exhausted) {
+      await this.prisma.importItem.updateMany({
+        where: { receiptId, OR: ELIGIBLE_ITEMS },
+        data: { disposition: 'held', reasonCode: 'commit_failed' },
+      });
     }
 
     await this.prisma.$transaction(async (tx) => {
@@ -439,6 +500,7 @@ export class ImportPipelineService {
         where: this.heldByMe(receiptId, S.importing),
         data: {
           status: needsReview ? S.completedWithReview : S.completed,
+          lastErrorCode: exhausted ? 'commit_incomplete' : null,
           brokerLinkId: linkId,
           counts: counts as unknown as Prisma.InputJsonValue,
           completedAt: now,

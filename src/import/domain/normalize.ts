@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Mt4ClosedTrade } from '../parser/mt4-html.parser';
-import { canonicalDecimal, toDecimal } from '../parser/numbers';
+import { canonicalDecimal, fitsMoney, toDecimal } from '../parser/numbers';
 import { getPipSize } from '../../risk/engine/instruments';
 import { ClockRule, toUtc } from './clock';
 import { resolveSymbol } from './symbols';
@@ -119,6 +119,8 @@ export function normalizeTrade(
       closedAt = close.utc.toISOString();
     }
   }
+  if (!holdReason && ctx.attributedSwap && !fitsMoney(ctx.attributedSwap))
+    holdReason = 'value_out_of_range';
   if (!holdReason && symbol.kind === 'unsupported')
     holdReason = 'unsupported_symbol';
   if (!holdReason && t.partialClose) holdReason = 'partial_close';
