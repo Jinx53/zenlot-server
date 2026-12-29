@@ -33,7 +33,8 @@ const config: ImportConfig = {
   maxColumns: 32,
   parseTimeoutMs: 60_000,
   parserMemoryMb: 128,
-  maxQueuedReceipts: 20,
+  // Uploads left queued by other tests share this disposable database.
+  maxQueuedReceipts: 1000,
   uploadsPerHour: 50,
   batchSize: 200,
   previewTtlMs: 86_400_000,
@@ -558,7 +559,7 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
     const refused = results.filter((r) => r.status === 'rejected');
     expect(ok).toHaveLength(1);
     expect(refused).toHaveLength(1);
-    expect((refused[0] as PromiseRejectedResult).reason).toMatchObject({
+    expect(refused[0].reason).toMatchObject({
       response: { code: 'import_in_progress' },
     });
     expect(
@@ -1171,6 +1172,32 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
     expect(
       await db.trade.count({ where: { userId, source: 'file_import' } }),
     ).toBe(0);
+  });
+
+  it('shows real clock examples for a report with nothing new (review)', async () => {
+    const userId = await newUser();
+    const { html } = buildMt4Statement({ closedTrades: 3 });
+    const first = await reviewed(userId, html);
+    await imports.confirm(userId, first.receiptId, first.version);
+    await pipeline.commit(first.receiptId);
+    // The same report again: every row is a duplicate, none ready.
+    const again = await parsed(userId, html);
+    expect(again.counts).toMatchObject({ ready: 0, duplicate: 3 });
+    const picked = await imports.review(userId, again.receiptId, {
+      expectedVersion: again.version,
+      clockRule: { kind: 'fixed', offsetMinutes: 120 },
+    });
+    const session = await imports.getSession(userId, picked.receiptId);
+    expect(session.samples.length).toBeGreaterThan(0);
+    for (const sample of session.samples as { openedAt: string | null }[]) {
+      expect(sample.openedAt).not.toBeNull();
+    }
+    await expect(
+      imports.review(userId, picked.receiptId, {
+        expectedVersion: picked.version,
+        confirmClock: true,
+      }),
+    ).resolves.toMatchObject({ clockConfirmed: true });
   });
 
   it('resolves a skipped previously removed execution on commit', async () => {

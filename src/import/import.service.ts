@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Prisma, importReceipt } from '../../prisma/generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { lockAccountCurrency } from '../risk/account-currency-integrity';
-import { isValidClockRule } from './domain/clock';
+import { isValidClockRule, toUtc } from './domain/clock';
 import { MATCH_CURRENCY_DIFFERS, type Decision } from './domain/reconcile';
 import {
   classifyRows,
@@ -368,7 +368,22 @@ export class ImportService {
         trades: number;
       }
     >();
+    // Examples for the clock check: ready rows first, then any other row
+    // with times the rule converts (matches, duplicates, conflicts), so a
+    // report with nothing new still shows real broker and local times.
     const samples: unknown[] = [];
+    const extra: unknown[] = [];
+    const sampleOf = (n: StoredTradeRow['n']) => ({
+      ticket: n.ticket,
+      symbol: n.instrument,
+      side: n.side,
+      openBrokerTime: n.openBrokerTime,
+      closeBrokerTime: n.closeBrokerTime,
+      openedAt: n.openedAt,
+      closedAt: n.closedAt,
+      profit: n.profit,
+      currency: n.currency,
+    });
     for (const item of items) {
       const { n } = item.normalized as unknown as StoredTradeRow;
       const entry = symbols.get(n.brokerSymbol) ?? {
@@ -381,19 +396,16 @@ export class ImportService {
       entry.trades++;
       symbols.set(n.brokerSymbol, entry);
       if (samples.length < 5 && item.disposition === 'ready') {
-        samples.push({
-          ticket: n.ticket,
-          symbol: n.instrument,
-          side: n.side,
-          openBrokerTime: n.openBrokerTime,
-          closeBrokerTime: n.closeBrokerTime,
-          openedAt: n.openedAt,
-          closedAt: n.closedAt,
-          profit: n.profit,
-          currency: n.currency,
-        });
+        samples.push(sampleOf(n));
+      } else if (
+        extra.length < 5 &&
+        item.disposition !== 'ready' &&
+        (n.openedAt || !receipt.clockRule)
+      ) {
+        extra.push(sampleOf(n));
       }
     }
+    samples.push(...extra.slice(0, Math.max(0, 5 - samples.length)));
     return {
       ...this.view(receipt),
       symbols: [...symbols.values()].sort((a, b) =>
@@ -527,6 +539,29 @@ export class ImportService {
         HttpStatus.UNPROCESSABLE_ENTITY,
         'clock_rule_required',
       );
+    }
+    // Confirming a clock means comparing real times: at least one row of the
+    // report has to convert under the rule, whatever its disposition.
+    if (input.confirmClock === true && clockRule) {
+      const rows = await this.prisma.importItem.findMany({
+        where: { receiptId, normalized: { not: Prisma.DbNull } },
+        select: { normalized: true },
+        orderBy: { ordinal: 'asc' },
+        take: 200,
+      });
+      const comparable = rows.some(
+        (r) =>
+          toUtc(
+            (r.normalized as unknown as StoredTradeRow).n.openBrokerTime,
+            clockRule,
+          ).ok,
+      );
+      if (!comparable) {
+        throw new ImportError(
+          HttpStatus.UNPROCESSABLE_ENTITY,
+          'clock_sample_unavailable',
+        );
+      }
     }
     const symbolMappings = {
       ...((receipt.symbolMappings ?? {}) as Record<string, string | null>),
