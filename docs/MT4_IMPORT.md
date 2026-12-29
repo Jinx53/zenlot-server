@@ -106,20 +106,25 @@ page's credentialed `fetch`.
 - Every write sends `x-csrf-token` from an allowed `Origin`; the CSRF token
   lives only in the page's memory.
 - Each cookie names a server-side `importWebSession` row (migration
-  `20261229100000_import_web_session`). `POST /web-session/signout` needs the
+  `20261229100000_import_web_session`, which also adds
+  `importWebSignInThrottle`). `POST /web-session/signout` needs the
   page's `x-csrf-token` (`400 csrf_required` without it) and revokes that
   row; it never sets a cookie, so a late answer can't clear a cookie that a
   newer tab has set since. A revoked or replayed token is refused. The page
   treats any answer other than `{ signedOut: true }` as not signed out and
   offers a retry.
 - The cookie may call only `GET /capabilities`, `POST /sessions` (always
-  recorded as `surface: web`) and `GET /sessions/:id`, which returns only
-  `receiptId`, `status` and `errorCode`. Every other route answers
+  recorded as `surface: web`) and `GET /sessions/:id`. Both `POST /sessions`
+  (including an idempotent replay) and `GET /sessions/:id` return only
+  `receiptId`, `status` and `errorCode` to the cookie. Every other route answers
   `403 app_only`: review, confirm, undo, items and receipts need the app's
   access token.
-- Sign-in limits: 8 per 15 minutes per client address, and 5 failures per
-  email per 15 minutes from any address (counted from the audit log, the same
-  for unknown emails), then `429 rate_limited`. The client address is the
+- Sign-in limits: 8 per 15 minutes per client address, and 5 attempts per
+  email per 15 minutes from any address, then `429 rate_limited`. Each
+  attempt is reserved in `importWebSignInThrottle` with one atomic upsert
+  before the password is checked, so parallel guesses can't exceed it, and a
+  correct password clears the count. It works the same for unknown emails and
+  doesn't depend on the audit log. The client address is the
   proxy-owned `X-Real-IP` header (`IMPORT_CLIENT_IP_HEADER`), never the
   client-supplied `X-Forwarded-For` chain that `req.ip` follows. Production
   Nginx already overwrites `X-Real-IP` with `$remote_addr`; while Cloudflare

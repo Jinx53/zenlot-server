@@ -8,6 +8,7 @@ import {
   randomUUID,
   timingSafeEqual,
 } from 'node:crypto';
+import { Prisma } from '../../../prisma/generated/prisma/client';
 import { AuditService } from '../../audit/audit.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { UserService } from '../../user/user.service';
@@ -18,7 +19,7 @@ import { ImportError } from '../import.constants';
 export const IMPORT_SESSION_COOKIE = 'zl_import';
 const CODE_TTL_MS = 60_000;
 const SESSION_TTL_S = 30 * 60;
-/** Failed web sign-ins per email (any IP) before a 15-minute pause. */
+/** Web sign-in attempts per email (any IP) in 15 minutes; then a pause. */
 export const WEB_SIGNIN_MAX_FAILURES = 5;
 const WEB_SIGNIN_WINDOW_MS = 15 * 60_000;
 const SIGNIN_FAILED = 'IMPORT_WEB_SIGNIN_FAILED';
@@ -35,9 +36,37 @@ interface ImportSessionClaims {
 const sha256 = (value: string) =>
   createHash('sha256').update(value).digest('hex');
 
-/** Audit key for sign-in attempts on one email, known account or not. */
+/** Throttle and audit key for one email, known account or not. */
 const signInKey = (email: string) =>
   `web-signin:${sha256(email.trim().toLowerCase())}`;
+
+/**
+ * Reserves one sign-in attempt for `key` in a single statement and returns
+ * the attempt's number in the current window. Postgres takes the row lock for
+ * the upsert, so concurrent requests on any instance get distinct numbers and
+ * the limit holds before any password is checked. A window older than
+ * `windowMs` starts again at 1. Times are UTC, like Prisma's.
+ */
+export function signInReservationSql(key: string, windowMs: number) {
+  const windowSeconds = Math.round(windowMs / 1000);
+  return Prisma.sql`
+    INSERT INTO "importWebSignInThrottle" ("key", "windowStart", "attempts")
+    VALUES (${key}, (now() AT TIME ZONE 'UTC'), 1)
+    ON CONFLICT ("key") DO UPDATE SET
+      "attempts" = CASE
+        WHEN "importWebSignInThrottle"."windowStart"
+          <= (now() AT TIME ZONE 'UTC') - make_interval(secs => ${windowSeconds})
+        THEN 1
+        ELSE "importWebSignInThrottle"."attempts" + 1
+      END,
+      "windowStart" = CASE
+        WHEN "importWebSignInThrottle"."windowStart"
+          <= (now() AT TIME ZONE 'UTC') - make_interval(secs => ${windowSeconds})
+        THEN (now() AT TIME ZONE 'UTC')
+        ELSE "importWebSignInThrottle"."windowStart"
+      END
+    RETURNING "attempts", "windowStart"`;
+}
 
 /**
  * Web uploader sign-in (TRD §10). The app asks for a 60-second single-use
@@ -134,20 +163,23 @@ export class ImportWebSessionService {
     this.assertEnabled();
     if (!this.isAllowedOrigin(meta.origin))
       throw new ImportError(HttpStatus.FORBIDDEN, 'origin_not_allowed');
-    // Per-email throttle across every IP and instance, counted from the
-    // audit log, so rotating addresses can't keep guessing one password. It
+    // Per-email throttle across every IP and instance: each attempt is
+    // reserved atomically before the password is checked, so parallel
+    // guesses can't get past it, and it doesn't depend on the audit log. It
     // applies the same way to unknown emails, so it reveals nothing.
     const key = signInKey(email);
-    const recentFailures = await this.prisma.auditLog.count({
-      where: {
-        action: SIGNIN_FAILED,
-        resourceId: key,
-        createdAt: { gt: new Date(Date.now() - WEB_SIGNIN_WINDOW_MS) },
-      },
-    });
-    if (recentFailures >= WEB_SIGNIN_MAX_FAILURES) {
+    const [slot] = await this.prisma.$queryRaw<
+      { attempts: number; windowStart: Date }[]
+    >(signInReservationSql(key, WEB_SIGNIN_WINDOW_MS));
+    if (!slot || slot.attempts > WEB_SIGNIN_MAX_FAILURES) {
+      const resetsAt = slot
+        ? new Date(slot.windowStart).getTime() + WEB_SIGNIN_WINDOW_MS
+        : Date.now() + WEB_SIGNIN_WINDOW_MS;
       throw new ImportError(HttpStatus.TOO_MANY_REQUESTS, 'rate_limited', {
-        retryAfterSeconds: WEB_SIGNIN_WINDOW_MS / 1000,
+        retryAfterSeconds: Math.max(
+          1,
+          Math.ceil((resetsAt - Date.now()) / 1000),
+        ),
       });
     }
     const user = await this.users.validateUser(email, password);
@@ -165,6 +197,13 @@ export class ImportWebSessionService {
       throw new ImportError(HttpStatus.UNAUTHORIZED, 'invalid_credentials');
     }
     const session = await this.issue(user.id, user.authVersion);
+    // A correct password starts the email's count again.
+    await this.prisma.importWebSignInThrottle.deleteMany({ where: { key } });
+    await this.prisma.importWebSignInThrottle.deleteMany({
+      where: {
+        windowStart: { lt: new Date(Date.now() - 2 * WEB_SIGNIN_WINDOW_MS) },
+      },
+    });
     await this.audit.log({
       userId: user.id,
       action: 'IMPORT_WEB_SIGNIN_SUCCESS',

@@ -31,6 +31,7 @@ function setup(overrides: Partial<ImportConfig> = {}) {
   } as ImportConfig;
   // In-memory stand-ins for the two tables the service writes.
   const sessions = new Map<string, Session>();
+  const throttle = new Map<string, { windowStart: Date; attempts: number }>();
   const auditRows: { action: string; resourceId?: string; createdAt: Date }[] =
     [];
   const prisma = {
@@ -63,26 +64,25 @@ function setup(overrides: Partial<ImportConfig> = {}) {
         },
       ),
     },
-    auditLog: {
-      count: jest.fn(
-        ({
-          where,
-        }: {
-          where: {
-            action: string;
-            resourceId: string;
-            createdAt: { gt: Date };
-          };
-        }) =>
-          Promise.resolve(
-            auditRows.filter(
-              (r) =>
-                r.action === where.action &&
-                r.resourceId === where.resourceId &&
-                r.createdAt > where.createdAt.gt,
-            ).length,
-          ),
-      ),
+    // Same semantics as signInReservationSql, one call at a time (which is
+    // what the row lock gives in Postgres).
+    $queryRaw: jest.fn((query: { values: unknown[] }) => {
+      const key = String(query.values[0]);
+      const windowMs = Number(query.values[1]) * 1000;
+      const now = new Date();
+      const row = throttle.get(key);
+      if (!row || row.windowStart.getTime() <= now.getTime() - windowMs) {
+        throttle.set(key, { windowStart: now, attempts: 1 });
+      } else {
+        row.attempts += 1;
+      }
+      return Promise.resolve([{ ...throttle.get(key)! }]);
+    }),
+    importWebSignInThrottle: {
+      deleteMany: jest.fn(({ where }: { where: { key?: string } }) => {
+        if (where.key) throttle.delete(where.key);
+        return Promise.resolve({ count: 0 });
+      }),
     },
   };
   const users = {
@@ -110,7 +110,7 @@ function setup(overrides: Partial<ImportConfig> = {}) {
     users as unknown as UserService,
     audit as unknown as AuditService,
   );
-  return { service, users, audit, prisma, sessions, auditRows };
+  return { service, users, audit, prisma, sessions, auditRows, throttle };
 }
 
 async function codeOf(promise: Promise<unknown>) {
@@ -269,11 +269,64 @@ describe('ImportWebSessionService throttle (SCRUM-103)', () => {
     ).resolves.toMatchObject({ expiresInSeconds: 1800 });
   });
 
-  it('never stores the email itself as the audit key', async () => {
-    const { service, auditRows } = setup();
+  it('lets only 5 of 12 parallel guesses reach the password check', async () => {
+    const { service, users } = setup();
+    const results = await Promise.all(
+      Array.from({ length: 12 }, (_, i) =>
+        codeOf(
+          service.signIn('trader@zenlot.test', `wrong-password-${i}`, {
+            ...meta,
+            ip: `198.51.100.${i}`,
+          }),
+        ),
+      ),
+    );
+    expect(users.validateUser).toHaveBeenCalledTimes(5);
+    expect(
+      results.filter((r) => (r as { code?: string }).code === 'rate_limited'),
+    ).toHaveLength(7);
+  });
+
+  it('still pauses the email when audit rows are never written', async () => {
+    const { service, audit } = setup();
+    audit.log.mockImplementation(() => Promise.resolve(undefined));
+    for (let i = 0; i < 5; i++) {
+      await codeOf(
+        service.signIn('trader@zenlot.test', 'wrong-password', meta),
+      );
+    }
+    expect(
+      await codeOf(
+        service.signIn('trader@zenlot.test', 'right-password', meta),
+      ),
+    ).toMatchObject({ code: 'rate_limited' });
+  });
+
+  it('starts the count again after a correct password', async () => {
+    const { service, throttle } = setup();
+    for (let i = 0; i < 4; i++) {
+      await codeOf(
+        service.signIn('trader@zenlot.test', 'wrong-password', meta),
+      );
+    }
+    await service.signIn('trader@zenlot.test', 'right-password', meta);
+    expect(throttle.size).toBe(0);
+    for (let i = 0; i < 4; i++) {
+      await codeOf(
+        service.signIn('trader@zenlot.test', 'wrong-password', meta),
+      );
+    }
+    await expect(
+      service.signIn('trader@zenlot.test', 'right-password', meta),
+    ).resolves.toMatchObject({ expiresInSeconds: 1800 });
+  });
+
+  it('never stores the email itself as the throttle or audit key', async () => {
+    const { service, auditRows, throttle } = setup();
     await codeOf(service.signIn('trader@zenlot.test', 'wrong-password', meta));
     expect(auditRows[0].resourceId).toMatch(/^web-signin:[0-9a-f]{64}$/);
     expect(JSON.stringify(auditRows)).not.toContain('trader@zenlot.test');
+    expect([...throttle.keys()]).toEqual([auditRows[0].resourceId]);
   });
 });
 

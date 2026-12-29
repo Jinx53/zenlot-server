@@ -39,7 +39,12 @@ describe('MT4 web uploader sign-in limits (e2e)', () => {
         { provide: ImportUndoService, useValue: {} },
         {
           provide: PrismaService,
-          useValue: { auditLog: { count: jest.fn().mockResolvedValue(0) } },
+          // Every email is new here, so the per-email count is always 1.
+          useValue: {
+            $queryRaw: jest
+              .fn()
+              .mockResolvedValue([{ attempts: 1, windowStart: new Date() }]),
+          },
         },
         {
           provide: UserService,

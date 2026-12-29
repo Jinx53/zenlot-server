@@ -55,6 +55,23 @@ const WEB_EXCHANGE_RATE_LIMIT = {
 
 type ImportCallerRequest = { importWeb?: boolean };
 
+/**
+ * What the web uploader's cookie may see of a receipt (SCRUM-103): it only
+ * waits for the report to be read, so status alone, with no report details,
+ * trades, symbols or totals.
+ */
+function webView(session: {
+  receiptId: string;
+  status: string;
+  errorCode?: string | null;
+}) {
+  return {
+    receiptId: session.receiptId,
+    status: session.status,
+    errorCode: session.errorCode ?? null,
+  };
+}
+
 function requireKey(key: string | undefined): string {
   if (!key || !IDEMPOTENCY_KEY.test(key)) {
     throw new ImportError(HttpStatus.BAD_REQUEST, 'idempotency_key_required');
@@ -123,11 +140,14 @@ export class ImportController {
       return cached;
     };
     try {
-      return await this.imports.createSession(req.user.id, {
+      const session = await this.imports.createSession(req.user.id, {
         surface,
         idempotencyKey: key,
         read,
       });
+      // A replayed key can return a receipt that is already parsed, so the
+      // web cookie gets the same slim answer as its status read.
+      return req.importWeb ? webView(session) : session;
     } finally {
       // Always drain the stream so the connection can be reused.
       if (!cached) await read().catch(() => undefined);
@@ -141,14 +161,7 @@ export class ImportController {
     @Req() req: AuthenticatedRequest & ImportCallerRequest,
   ) {
     const session = await this.imports.getSession(req.user.id, id);
-    if (!req.importWeb) return session;
-    // The web uploader only waits for the report to be read: status alone,
-    // no trades, symbols or totals.
-    return {
-      receiptId: session.receiptId,
-      status: session.status,
-      errorCode: session.errorCode,
-    };
+    return req.importWeb ? webView(session) : session;
   }
 
   @Get('sessions/:id/items')

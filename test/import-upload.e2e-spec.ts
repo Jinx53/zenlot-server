@@ -70,6 +70,7 @@ const webSessions = new Map<
   }
 >();
 const auditRows: { action: string; resourceId?: string; at: Date }[] = [];
+const throttle = new Map<string, { windowStart: Date; attempts: number }>();
 const prisma = {
   importWebCode: {
     create: jest.fn(({ data }) => {
@@ -108,17 +109,19 @@ const prisma = {
       return Promise.resolve({ count });
     }),
   },
-  auditLog: {
-    count: jest.fn(({ where }) =>
-      Promise.resolve(
-        auditRows.filter(
-          (r) =>
-            r.action === where.action &&
-            r.resourceId === where.resourceId &&
-            r.at > where.createdAt.gt,
-        ).length,
-      ),
-    ),
+  // Per-email attempt reservation, one call at a time like the row lock.
+  $queryRaw: jest.fn((query: { values: unknown[] }) => {
+    const key = String(query.values[0]);
+    const row = throttle.get(key) ?? { windowStart: new Date(), attempts: 0 };
+    row.attempts += 1;
+    throttle.set(key, row);
+    return Promise.resolve([{ ...row }]);
+  }),
+  importWebSignInThrottle: {
+    deleteMany: jest.fn(({ where }: { where: { key?: string } }) => {
+      if (where.key) throttle.delete(where.key);
+      return Promise.resolve({ count: 0 });
+    }),
   },
   user: { findUnique: jest.fn().mockResolvedValue(user) },
 };
@@ -632,11 +635,60 @@ describe('MT4 import HTTP boundary (e2e)', () => {
         user.id,
         expect.objectContaining({ surface: 'web' }),
       );
+
+      // Replaying a key whose report is already read returns the full view
+      // from the service; the cookie still gets status alone.
+      const parsed = {
+        receiptId: 'r1',
+        status: 'PREVIEW_READY',
+        errorCode: null,
+        version: 3,
+        report: {
+          broker: 'Broker Ltd',
+          account: '****1234',
+          totals: { pnl: 9 },
+        },
+        symbols: [{ from: 'EURUSD.m', to: 'EURUSD' }],
+        counts: { trades: 42 },
+        review: { canConfirm: true },
+      };
+      const replayUpload = () => multipart(10, 'web');
+      imports.createSession.mockResolvedValueOnce(parsed);
+      const replayWeb = replayUpload();
+      const replayed = await app.inject({
+        method: 'POST',
+        url: '/import/v1/sessions',
+        payload: replayWeb.payload,
+        headers: {
+          ...replayWeb.headers,
+          ...web,
+          'idempotency-key': `key-replay-${way}`,
+        },
+      });
+      expect(replayed.json()).toEqual({
+        receiptId: 'r1',
+        status: 'PREVIEW_READY',
+        errorCode: null,
+      });
+      imports.createSession.mockResolvedValueOnce(parsed);
+      const replayApp = replayUpload();
+      const appReplay = await app.inject({
+        method: 'POST',
+        url: '/import/v1/sessions',
+        payload: replayApp.payload,
+        headers: {
+          ...replayApp.headers,
+          accesstoken: 'good-token',
+          'idempotency-key': `key-replay-${way}`,
+        },
+      });
+      expect(appReplay.json()).toMatchObject({ report: parsed.report });
     },
   );
 
   it('pauses sign-in for an email after 5 failures from any address', async () => {
     auditRows.length = 0;
+    throttle.clear();
     const email = 'trader@zenlot.test';
     for (let i = 0; i < 5; i++) {
       const res = await app.inject({
@@ -673,6 +725,7 @@ describe('MT4 import HTTP boundary (e2e)', () => {
     });
     expect(unknown.statusCode).toBe(429);
     auditRows.length = 0;
+    throttle.clear();
   });
 
   it('refuses web sign-in while the web uploader is off', async () => {
