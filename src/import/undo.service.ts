@@ -35,6 +35,8 @@ interface Applied {
   /** Broker status and exit reason a link applied (absent on older links). */
   status?: string;
   closedReason?: string | null;
+  /** Realized R a link applied (absent on older links). */
+  rMultiple?: number | null;
 }
 interface Prior {
   pnl: number | null;
@@ -43,6 +45,7 @@ interface Prior {
   status?: string;
   closedReason?: string | null;
   settlementState?: string | null;
+  rMultiple?: number | null;
 }
 
 /**
@@ -277,6 +280,9 @@ export class ImportUndoService {
                 }),
                 ...(prior.settlementState === null && {
                   settlementState: null,
+                }),
+                ...(prior.rMultiple !== undefined && {
+                  rMultiple: prior.rMultiple,
                 }),
                 brokerLinkId: null,
                 brokerExecutionKey: null,

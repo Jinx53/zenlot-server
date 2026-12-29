@@ -1007,6 +1007,31 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
       });
     });
 
+    it('recomputes realized R from the broker exit, and Undo restores it (review)', async () => {
+      const userId = await newUser();
+      const { html, n } = await brokerRow(userId, true);
+      const manual = await logManual(userId, n, 'closed_in_profit', 25);
+      // The trader's plan: a stop 20 pips away, logged as a +1R win.
+      const stop = n.side === 'buy' ? n.entry - 0.002 : n.entry + 0.002;
+      await db.trade.update({
+        where: { id: manual.id },
+        data: { stopLoss: { value: stop, pips: 20 }, rMultiple: 1 },
+      });
+      const receiptId = await linkAndCommit(userId, html);
+      const linked = await db.trade.findUniqueOrThrow({
+        where: { id: manual.id },
+      });
+      const move = n.side === 'buy' ? n.exit - n.entry : n.entry - n.exit;
+      expect(linked.rMultiple).toBeCloseTo(move / 0.002, 6);
+      expect(linked.rMultiple! < 0).toBe(Number(n.profit) < 0);
+      const plan = await undo.preview(userId, receiptId);
+      await undo.undo(userId, receiptId, plan.version);
+      expect(
+        (await db.trade.findUniqueOrThrow({ where: { id: manual.id } }))
+          .rMultiple,
+      ).toBe(1);
+    });
+
     it('drops a carried-over link once the trader edits that trade (review)', async () => {
       const userId = await newUser();
       const { html, n } = await brokerRow(userId, true);

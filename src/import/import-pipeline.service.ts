@@ -4,6 +4,8 @@ import { Prisma } from '../../prisma/generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { QuoteGateway } from '../quote/quote.gateway';
 import { lockAccountCurrency } from '../risk/account-currency-integrity';
+import { calculateRMultiple } from '../risk/engine/calculations';
+import { executionToDirection } from '../risk/risk.mapper';
 import { SETTLEMENT_STATES } from '../risk/settlement-evidence';
 import { accountKeyHmac, maskAccount } from './domain/account-key';
 import type { Decision } from './domain/reconcile';
@@ -96,6 +98,29 @@ const SETTLING_STATUSES = new Set([
   'reached_tp',
   'reached_sl',
 ]);
+
+/**
+ * Realized R of a manual trade whose exit a link replaces (SCRUM-94): the
+ * broker exit measured against the trader's entry and stop. Null when the
+ * plan has no stop distance to measure against.
+ */
+export function linkedRMultiple(
+  target: { entry: number; execution: string; stopLoss: unknown },
+  exit: number,
+): number | null {
+  const stop = Number((target.stopLoss as { value?: unknown } | null)?.value);
+  if (!Number.isFinite(stop) || stop === target.entry) return null;
+  try {
+    return calculateRMultiple(
+      target.entry,
+      exit,
+      stop,
+      executionToDirection(target.execution),
+    );
+  } catch {
+    return null;
+  }
+}
 
 @Injectable()
 export class ImportPipelineService {
@@ -674,10 +699,14 @@ export class ImportPipelineService {
         status: target.status,
         closedReason: target.closedReason,
         settlementState: target.settlementState,
+        rMultiple: target.rMultiple,
       };
       const applied = {
         pnl: Number(n.profit),
         closedPrice: n.exit,
+        // The realized R follows the broker exit against the trader's own
+        // entry and stop, so grading agrees with the result shown.
+        rMultiple: linkedRMultiple(target, n.exit),
         closedAt: n.closedAt,
         brokerExecutionKey: n.executionKey,
         status: n.status,
@@ -704,6 +733,7 @@ export class ImportPipelineService {
           closedAt: new Date(applied.closedAt),
           status: applied.status,
           closedReason: applied.closedReason,
+          rMultiple: applied.rMultiple,
           ...(markNotApplied && {
             settlementState: SETTLEMENT_STATES.notApplied,
           }),
