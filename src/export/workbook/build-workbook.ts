@@ -56,6 +56,13 @@ function emptyNote(sheet: Worksheet, text: string) {
   if (sheet.rowCount <= 1) sheet.addRow([text]).font = { italic: true };
 }
 
+function statusLabel(s: SheetStrings, status: string): string {
+  if (status === 'close') return s.statuses.closed;
+  return status in s.statuses
+    ? s.statuses[status as keyof SheetStrings['statuses']]
+    : cellText(status);
+}
+
 function tradeSheet(wb: Workbook, s: SheetStrings, input: WorkbookInput) {
   const t = s.trade;
   const sheet = wb.addWorksheet(s.sheets.trade_history);
@@ -91,9 +98,7 @@ function tradeSheet(wb: Workbook, s: SheetStrings, input: WorkbookInput) {
       levelValue(trade.stopLoss),
       levelValue(trade.takeProfit),
       trade.closedPrice,
-      trade.status === 'open' || trade.status === 'closed'
-        ? s.statuses[trade.status]
-        : cellText(trade.status),
+      statusLabel(s, trade.status),
       trade.pips,
       trade.rr,
       trade.pnl,
@@ -127,6 +132,7 @@ function journalSheet(wb: Workbook, s: SheetStrings, input: WorkbookInput) {
     { title: j.pinned, width: 9 },
     { title: j.archived, width: 9 },
     { title: j.note, width: 60 },
+    { title: j.reflection, width: 40 },
   ]);
   for (const entry of input.journals) {
     sheet.addRow([
@@ -140,6 +146,7 @@ function journalSheet(wb: Workbook, s: SheetStrings, input: WorkbookInput) {
       yesNo(entry.isPinned),
       yesNo(entry.isArchived),
       cellText(entry.plainText),
+      cellText(entry.reflectionPlainText),
     ]);
   }
   sheet.getColumn(1).numFmt = DATE_TIME;

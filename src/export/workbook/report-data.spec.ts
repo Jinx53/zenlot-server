@@ -1,5 +1,12 @@
 import { trade } from './fixtures';
-import { buildAnalytics, buildCalendarRows, levelValue } from './report-data';
+import { CLOSED_REFLECTION_STATUSES } from '../../trade/trade-reflection.service';
+import { CLOSED_TRADE_STATUSES } from '../export.constants';
+import {
+  buildAnalytics,
+  buildCalendarRows,
+  levelValue,
+  tradeNoteAsJournal,
+} from './report-data';
 
 const range = { from: '2026-12-01', to: '2026-12-31' };
 
@@ -97,5 +104,52 @@ describe('export report data', () => {
     const { summary } = buildAnalytics([trade({ pnl: 10 })], 'UTC', range);
     expect(summary[0].profitFactor).toBeNull();
     expect(summary[0].averageLoss).toBeNull();
+  });
+
+  it('treats every status the app uses for a close as closed', () => {
+    expect([...CLOSED_TRADE_STATUSES].sort()).toEqual(
+      [...CLOSED_REFLECTION_STATUSES].sort(),
+    );
+    const rows = buildCalendarRows(
+      [
+        trade({ status: 'closed_in_profit', pnl: 50 }),
+        trade({ status: 'closed_in_loss', pnl: -20 }),
+        trade({ status: 'reached_tp', pnl: 30 }),
+        trade({ status: 'reached_sl', pnl: -10 }),
+      ],
+      'UTC',
+      range,
+    );
+    expect(rows[0]).toMatchObject({
+      closedTrades: 4,
+      wins: 2,
+      losses: 2,
+      netPnl: 50,
+    });
+    expect(
+      buildAnalytics([trade({ status: 'reached_tp', pnl: 30 })], 'UTC', range)
+        .summary,
+    ).toHaveLength(1);
+  });
+
+  it('turns a trade note into a journal entry linked to its trade', () => {
+    expect(
+      tradeNoteAsJournal({
+        id: 't1',
+        createdAt: new Date('2026-12-02T10:00:00Z'),
+        updatedAt: new Date('2026-12-02T11:00:00Z'),
+        symbol: 'GBPUSD',
+        tags: ['news'],
+        journalIsFavorite: true,
+        plainText: 'Note',
+        reflectionPlainText: 'Reflection',
+      }),
+    ).toMatchObject({
+      tradeId: 't1',
+      title: null,
+      isFavorite: true,
+      plainText: 'Note',
+      reflectionPlainText: 'Reflection',
+    });
   });
 });

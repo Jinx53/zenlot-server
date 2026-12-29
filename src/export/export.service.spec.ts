@@ -173,8 +173,9 @@ describe('ExportService.request', () => {
 
   it('refuses an export over the row cap with a way forward', async () => {
     const { service, prisma } = setup();
-    prisma.trade.count.mockResolvedValue(180);
-    prisma.journal.count.mockResolvedValue(20);
+    // Trades in range, then trades with their own notes (journal entries).
+    prisma.trade.count.mockResolvedValueOnce(180).mockResolvedValueOnce(5);
+    prisma.journal.count.mockResolvedValue(15);
     const from = new Date(Date.now() - 99 * 86_400_000)
       .toISOString()
       .slice(0, 10);
@@ -322,6 +323,103 @@ describe('ExportService.generate', () => {
     prisma.reportExport.updateMany.mockResolvedValue({ count: 0 });
     await service.generate(EXPORT, false);
     expect(storage.put).not.toHaveBeenCalled();
+  });
+});
+
+describe('ExportService journal and retries', () => {
+  it('lists trade notes and reflections as journal entries, as the app does', async () => {
+    const { service, prisma, email } = setup();
+    prisma.reportExport.findUnique.mockResolvedValue(
+      row({ reports: ['journal'] }),
+    );
+    prisma.trade.findMany.mockResolvedValue([
+      {
+        id: 't1',
+        createdAt: new Date('2026-12-02T10:00:00Z'),
+        updatedAt: new Date('2026-12-02T10:00:00Z'),
+        symbol: 'GBPUSD',
+        tags: [],
+        journalIsFavorite: true,
+        plainText: 'Waited for the retest',
+        editorState: null,
+        reflection: null,
+        reflectionPlainText: 'Good patience',
+        reflectedAt: null,
+        _count: { attachments: 0 },
+      },
+      {
+        id: 't2',
+        createdAt: new Date('2026-12-03T10:00:00Z'),
+        updatedAt: new Date('2026-12-03T10:00:00Z'),
+        symbol: 'USDJPY',
+        tags: [],
+        journalIsFavorite: false,
+        plainText: '   ',
+        editorState: null,
+        reflection: null,
+        reflectionPlainText: null,
+        reflectedAt: null,
+        _count: { attachments: 0 },
+      },
+    ]);
+    await service.generate(EXPORT, false);
+    expect(prisma.trade.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ userId: USER, OR: expect.any(Array) }),
+      }),
+    );
+    expect(prisma.reportExport.update).toHaveBeenCalledWith({
+      where: { id: EXPORT },
+      // One standalone entry plus the trade with a real note; a blank one drops out.
+      data: expect.objectContaining({ rowCount: 2 }),
+    });
+    expect(email.sendReportExportReady).toHaveBeenCalled();
+  });
+
+  it('counts closed trades of every closed status for the calendar', async () => {
+    const { service, prisma } = setup();
+    await service.countRows(
+      USER,
+      ['calendar'],
+      { from: '2026-12-01', to: '2026-12-31' },
+      'UTC',
+    );
+    expect(prisma.trade.count).toHaveBeenCalledWith({
+      where: expect.objectContaining({
+        status: {
+          in: [
+            'close',
+            'closed',
+            'closed_in_profit',
+            'closed_in_loss',
+            'reached_tp',
+            'reached_sl',
+          ],
+        },
+      }),
+    });
+  });
+
+  it('clears an earlier delete when a retry stores a new file', async () => {
+    const { service, prisma, queue } = setup();
+    prisma.reportExport.findUnique.mockResolvedValue(row());
+    queue.add.mockRejectedValueOnce(new Error('redis down'));
+    await expect(service.generate(EXPORT, false)).rejects.toThrow('redis down');
+    expect(prisma.reportExport.update).toHaveBeenCalledWith({
+      where: { id: EXPORT },
+      data: expect.objectContaining({
+        status: S.queued,
+        objectDeletedAt: null,
+      }),
+    });
+    await service.generate(EXPORT, false);
+    expect(prisma.reportExport.update).toHaveBeenCalledWith({
+      where: { id: EXPORT },
+      data: expect.objectContaining({
+        objectKey: `exports/${EXPORT}.xlsx`,
+        objectDeletedAt: null,
+      }),
+    });
   });
 });
 

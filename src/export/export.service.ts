@@ -2,6 +2,12 @@ import { InjectQueue } from '@nestjs/bullmq';
 import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
 import * as Sentry from '@sentry/nestjs';
 import { Queue } from 'bullmq';
+import {
+  hasTradeOwnedNote,
+  READY_ATTACHMENT_COUNT,
+  TRADE_HAS_OWN_CONTENT,
+} from '../attachments/attachment-projections';
+import type { Prisma } from '../../prisma/generated/prisma/client';
 import { EmailService } from '../email/email.service';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -16,6 +22,7 @@ import {
 } from './export.config';
 import {
   ACTIVE_EXPORT_STATUSES,
+  CLOSED_TRADE_STATUSES,
   EXPORT_EXPIRE_JOB,
   EXPORT_GENERATE_JOB,
   EXPORT_QUEUE,
@@ -32,6 +39,7 @@ import {
   analyticsRowCount,
   buildAnalytics,
   buildCalendarRows,
+  tradeNoteAsJournal,
   type ExportJournal,
   type ExportTrade,
 } from './workbook/report-data';
@@ -84,6 +92,26 @@ const TRADE_SELECT = {
   plainText: true,
   reflectionPlainText: true,
 } as const;
+
+/** A trade's own note or reflection, which the app lists as a journal entry. */
+const TRADE_NOTE_SELECT = {
+  id: true,
+  createdAt: true,
+  updatedAt: true,
+  symbol: true,
+  tags: true,
+  journalIsFavorite: true,
+  plainText: true,
+  editorState: true,
+  reflection: true,
+  reflectionPlainText: true,
+  reflectedAt: true,
+  ...READY_ATTACHMENT_COUNT,
+} satisfies Prisma.tradeSelect;
+
+type TradeNoteRow = Prisma.tradeGetPayload<{
+  select: typeof TRADE_NOTE_SELECT;
+}>;
 
 const JOURNAL_SELECT = {
   createdAt: true,
@@ -170,7 +198,7 @@ export class ExportService {
     const counts: RowCounts = {};
     const needsClosed =
       reports.includes('calendar') || reports.includes('analytics');
-    const [trades, journals, closed] = await Promise.all([
+    const [trades, journals, tradeNotes, closed] = await Promise.all([
       reports.includes('trade_history')
         ? this.prisma.trade.count({
             where: {
@@ -182,14 +210,24 @@ export class ExportService {
       reports.includes('journal')
         ? this.prisma.journal.count({ where: { userId, createdAt: window } })
         : 0,
+      // An upper bound: trades whose only content is an empty editor drop out.
+      reports.includes('journal')
+        ? this.prisma.trade.count({
+            where: { userId, createdAt: window, ...TRADE_HAS_OWN_CONTENT },
+          })
+        : 0,
       needsClosed
         ? this.prisma.trade.count({
-            where: { userId, status: 'closed', closedAt: window },
+            where: {
+              userId,
+              status: { in: CLOSED_TRADE_STATUSES },
+              closedAt: window,
+            },
           })
         : 0,
     ]);
     if (reports.includes('trade_history')) counts.trade_history = trades;
-    if (reports.includes('journal')) counts.journal = journals;
+    if (reports.includes('journal')) counts.journal = journals + tradeNotes;
     if (reports.includes('calendar')) {
       counts.calendar = Math.min(closed, daysInclusive(range.from, range.to));
     }
@@ -392,7 +430,8 @@ export class ExportService {
     const wantsTrades = reports.some((r) =>
       ['trade_history', 'calendar', 'analytics'].includes(r),
     );
-    const [trades, journals] = await Promise.all([
+    const wantsJournal = reports.includes('journal');
+    const [trades, journals, tradeNotes] = await Promise.all([
       wantsTrades
         ? this.prisma.trade.findMany({
             where: {
@@ -403,15 +442,30 @@ export class ExportService {
             orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
           })
         : [],
-      reports.includes('journal')
+      wantsJournal
         ? this.prisma.journal.findMany({
             where: { userId, createdAt: window },
             select: JOURNAL_SELECT,
             orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
           })
         : [],
+      // Trade notes and reflections show as journal entries in the app too.
+      wantsJournal
+        ? this.prisma.trade.findMany({
+            where: { userId, createdAt: window, ...TRADE_HAS_OWN_CONTENT },
+            select: TRADE_NOTE_SELECT,
+            orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+          })
+        : [],
     ]);
-    return { trades, journals };
+    const notes: TradeNoteRow[] = tradeNotes;
+    const tradeEntries = notes
+      .filter((t) => hasTradeOwnedNote(t) || t._count.attachments > 0)
+      .map(tradeNoteAsJournal);
+    const allJournals = [...journals, ...tradeEntries].sort(
+      (a, b) => a.createdAt.getTime() - b.createdAt.getTime(),
+    );
+    return { trades, journals: allJournals };
   }
 
   /**
@@ -484,7 +538,15 @@ export class ExportService {
       const expiresAt = new Date(Date.now() + EXPORT_LINK_TTL_MS);
       await this.prisma.reportExport.update({
         where: { id: row.id },
-        data: { objectKey: key, rowCount, byteSize: bytes.length, expiresAt },
+        data: {
+          objectKey: key,
+          rowCount,
+          byteSize: bytes.length,
+          expiresAt,
+          // A retry stores a fresh object: an earlier attempt's delete no
+          // longer applies.
+          objectDeletedAt: null,
+        },
       });
       await this.queue.add(
         EXPORT_EXPIRE_JOB,
@@ -524,7 +586,12 @@ export class ExportService {
       if (!finalAttempt) {
         await this.prisma.reportExport.update({
           where: { id: row.id },
-          data: { status: S.queued, objectKey: null, expiresAt: null },
+          data: {
+            status: S.queued,
+            objectKey: null,
+            expiresAt: null,
+            objectDeletedAt: null,
+          },
         });
         throw error;
       }

@@ -40,6 +40,20 @@ export const ACTIVE_EXPORT_STATUSES: ExportStatus[] = [
   EXPORT_STATUS.generating,
 ];
 
+/**
+ * Trade statuses that mean the trade is closed: manual closes record profit
+ * or loss, the auto-close job records the level hit, and older rows use the
+ * neutral `closed` (or `close`). Mirrors CLOSED_REFLECTION_STATUSES.
+ */
+export const CLOSED_TRADE_STATUSES = [
+  'close',
+  'closed',
+  'closed_in_profit',
+  'closed_in_loss',
+  'reached_tp',
+  'reached_sl',
+];
+
 export const XLSX_CONTENT_TYPE =
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 

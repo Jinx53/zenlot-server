@@ -1,3 +1,4 @@
+import { CLOSED_TRADE_STATUSES } from '../export.constants';
 import { localDate } from './zoned-time';
 
 /** The trade fields an export reads (no ids, broker keys or editor state). */
@@ -33,6 +34,40 @@ export interface ExportJournal {
   isPinned: boolean | null;
   isArchived: boolean | null;
   plainText: string | null;
+  /** Only a trade's own entry has one. */
+  reflectionPlainText?: string | null;
+}
+
+/** A trade whose own note or reflection shows as a journal entry. */
+export interface ExportTradeNote {
+  id: string;
+  createdAt: Date;
+  updatedAt: Date;
+  symbol: string;
+  tags: string[];
+  journalIsFavorite: boolean;
+  plainText: string | null;
+  reflectionPlainText: string | null;
+}
+
+/**
+ * The journal entry the app shows for a trade's own content (as
+ * JournalService.findByUserId does): dated when the trade was logged.
+ */
+export function tradeNoteAsJournal(t: ExportTradeNote): ExportJournal {
+  return {
+    createdAt: t.createdAt,
+    updatedAt: t.updatedAt,
+    symbol: t.symbol,
+    title: null,
+    tradeId: t.id,
+    tags: t.tags,
+    isFavorite: t.journalIsFavorite,
+    isPinned: false,
+    isArchived: false,
+    plainText: t.plainText,
+    reflectionPlainText: t.reflectionPlainText,
+  };
 }
 
 /** A stop or target level: `{ value }`, or `{ state: 'none' }` for imports. */
@@ -49,7 +84,10 @@ const CURRENCY = /^[A-Z]{3}$/;
 const currencyOf = (t: ExportTrade): string | null =>
   CURRENCY.test(t.accountCurrency ?? '') ? t.accountCurrency : null;
 
-const isClosed = (t: ExportTrade) => t.status === 'closed' && !!t.closedAt;
+export const isClosedStatus = (status: string) =>
+  CLOSED_TRADE_STATUSES.includes(status);
+
+const isClosed = (t: ExportTrade) => isClosedStatus(t.status) && !!t.closedAt;
 
 /** Two decimals, as the account currency is shown in the app. */
 const money = (n: number) => Math.round(n * 100) / 100;

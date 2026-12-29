@@ -10,7 +10,14 @@ export interface SheetStrings {
   yes: string;
   no: string;
   sides: { buy: string; sell: string };
-  statuses: { open: string; closed: string };
+  statuses: {
+    open: string;
+    closed: string;
+    closed_in_profit: string;
+    closed_in_loss: string;
+    reached_tp: string;
+    reached_sl: string;
+  };
   sources: { manual: string; file_import: string };
   notRecorded: string;
   trade: {
@@ -44,6 +51,7 @@ export interface SheetStrings {
     pinned: string;
     archived: string;
     note: string;
+    reflection: string;
   };
   calendar: {
     date: string;
@@ -90,7 +98,14 @@ const en: SheetStrings = {
   yes: 'Yes',
   no: 'No',
   sides: { buy: 'Buy', sell: 'Sell' },
-  statuses: { open: 'Open', closed: 'Closed' },
+  statuses: {
+    open: 'Open',
+    closed: 'Closed',
+    closed_in_profit: 'Closed in profit',
+    closed_in_loss: 'Closed in loss',
+    reached_tp: 'Take profit hit',
+    reached_sl: 'Stop loss hit',
+  },
   sources: { manual: 'Manual', file_import: 'MT4 import' },
   notRecorded: 'Not recorded',
   trade: {
@@ -124,6 +139,7 @@ const en: SheetStrings = {
     pinned: 'Pinned',
     archived: 'Archived',
     note: 'Note',
+    reflection: 'Reflection',
   },
   calendar: {
     date: 'Date',
@@ -169,7 +185,14 @@ const fr: SheetStrings = {
   yes: 'Oui',
   no: 'Non',
   sides: { buy: 'Achat', sell: 'Vente' },
-  statuses: { open: 'Ouvert', closed: 'Clôturé' },
+  statuses: {
+    open: 'Ouvert',
+    closed: 'Clôturé',
+    closed_in_profit: 'Clôturé en gain',
+    closed_in_loss: 'Clôturé en perte',
+    reached_tp: 'Take profit atteint',
+    reached_sl: 'Stop loss atteint',
+  },
   sources: { manual: 'Manuel', file_import: 'Import MT4' },
   notRecorded: 'Non enregistré',
   trade: {
@@ -203,6 +226,7 @@ const fr: SheetStrings = {
     pinned: 'Épinglé',
     archived: 'Archivé',
     note: 'Note',
+    reflection: 'Réflexion',
   },
   calendar: {
     date: 'Date',
@@ -248,7 +272,14 @@ const es: SheetStrings = {
   yes: 'Sí',
   no: 'No',
   sides: { buy: 'Compra', sell: 'Venta' },
-  statuses: { open: 'Abierta', closed: 'Cerrada' },
+  statuses: {
+    open: 'Abierta',
+    closed: 'Cerrada',
+    closed_in_profit: 'Cerrada con ganancia',
+    closed_in_loss: 'Cerrada con pérdida',
+    reached_tp: 'Take profit alcanzado',
+    reached_sl: 'Stop loss alcanzado',
+  },
   sources: { manual: 'Manual', file_import: 'Importación MT4' },
   notRecorded: 'No registrado',
   trade: {
@@ -282,6 +313,7 @@ const es: SheetStrings = {
     pinned: 'Fijada',
     archived: 'Archivada',
     note: 'Nota',
+    reflection: 'Reflexión',
   },
   calendar: {
     date: 'Fecha',
@@ -327,7 +359,14 @@ const hi: SheetStrings = {
   yes: 'हाँ',
   no: 'नहीं',
   sides: { buy: 'बाय', sell: 'सेल' },
-  statuses: { open: 'खुला', closed: 'बंद' },
+  statuses: {
+    open: 'खुला',
+    closed: 'बंद',
+    closed_in_profit: 'मुनाफ़े में बंद',
+    closed_in_loss: 'नुकसान में बंद',
+    reached_tp: 'टेक प्रॉफ़िट हिट',
+    reached_sl: 'स्टॉप लॉस हिट',
+  },
   sources: { manual: 'मैनुअल', file_import: 'MT4 इंपोर्ट' },
   notRecorded: 'दर्ज नहीं',
   trade: {
@@ -361,6 +400,7 @@ const hi: SheetStrings = {
     pinned: 'पिन किया गया',
     archived: 'आर्काइव किया गया',
     note: 'नोट',
+    reflection: 'रिफ़्लेक्शन',
   },
   calendar: {
     date: 'तारीख',

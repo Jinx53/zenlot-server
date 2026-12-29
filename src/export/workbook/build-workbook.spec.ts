@@ -32,6 +32,7 @@ describe('buildWorkbook', () => {
     expect(trades.getRow(2).getCell(3).value).toBe('EURUSD');
     expect(trades.getRow(2).getCell(4).value).toBe('Buy');
     expect(trades.getRow(2).getCell(13).value).toBe(250);
+    expect(trades.getRow(2).getCell(10).value).toBe('Closed');
     // 14:00 UTC is 09:00 in Toronto; stored as the local wall clock.
     expect((trades.getRow(2).getCell(1).value as Date).toISOString()).toBe(
       '2026-12-01T09:00:00.000Z',
@@ -108,5 +109,29 @@ describe('buildWorkbook', () => {
     expect(long).toHaveLength(32_767);
     expect(long.endsWith('…')).toBe(true);
     expect(cellText(null)).toBe('');
+  });
+
+  it('names each close status and shows trade reflections in the journal', async () => {
+    const wb = await read(
+      await buildWorkbook({
+        reports: ['trade_history', 'journal'],
+        language: 'en',
+        timeZone: 'UTC',
+        range,
+        trades: [
+          trade({ status: 'reached_sl' }),
+          trade({ status: 'closed_in_profit' }),
+        ],
+        journals: [
+          journal({ tradeId: 't1', reflectionPlainText: 'Stayed patient' }),
+        ],
+      }),
+    );
+    const trades = wb.getWorksheet('Trade history')!;
+    expect(trades.getRow(2).getCell(10).value).toBe('Stop loss hit');
+    expect(trades.getRow(3).getCell(10).value).toBe('Closed in profit');
+    const journalSheet = wb.getWorksheet('Journal')!;
+    expect(journalSheet.getRow(1).getCell(11).value).toBe('Reflection');
+    expect(journalSheet.getRow(2).getCell(11).value).toBe('Stayed patient');
   });
 });
