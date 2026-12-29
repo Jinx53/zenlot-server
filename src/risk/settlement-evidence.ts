@@ -172,6 +172,12 @@ export function decideReversal(
   deleted: DeletedTradeEvidence,
   current: { accountCurrency: string; balanceEpoch: number | null },
 ): ReversalDecision {
+  // Recorded unknown evidence always asks for a review: the displayed result
+  // can change later (a broker link to a break-even trade sets it to zero)
+  // while the original amount may still be in the balance.
+  if (deleted.settlementState === SETTLEMENT_STATES.legacyUnknown) {
+    return { kind: 'review', reason: 'legacy_unknown' };
+  }
   // It may have settled, so treat it like legacy rather than as provably
   // unapplied.
   if (isUnprovenSettlement(deleted)) {

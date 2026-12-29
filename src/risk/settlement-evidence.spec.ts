@@ -51,3 +51,19 @@ describe('decideReversal for rows the migration left without evidence', () => {
     ).toEqual({ kind: 'none' });
   });
 });
+
+describe('decideReversal with recorded unknown evidence (review)', () => {
+  it.each([0, null])(
+    'asks for review even when the shown result is %p',
+    (pnl) => {
+      // A broker link to a break-even trade sets the shown result to zero;
+      // the original amount may still be in the balance.
+      expect(
+        decideReversal(
+          { ...base, pnl, status: 'closed', settlementState: 'legacy_unknown' },
+          current,
+        ),
+      ).toEqual({ kind: 'review', reason: 'legacy_unknown' });
+    },
+  );
+});
