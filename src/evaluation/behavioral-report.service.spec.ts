@@ -199,6 +199,7 @@ describe('BehavioralReportService', () => {
       expect(tradeFindMany).toHaveBeenCalledWith({
         where: {
           userId: USER_ID,
+          source: 'manual',
           status: {
             in: [
               'closed',

@@ -304,8 +304,14 @@ export class TradeReflectionService {
     userId: string,
     dto: NeedsReflectionDto,
     now = new Date(),
+    { includeImported = false }: { includeImported?: boolean } = {},
   ) {
-    const closedWhere = { userId, status: { in: CLOSED_REFLECTION_STATUSES } };
+    const closedWhere = {
+      userId,
+      status: { in: CLOSED_REFLECTION_STATUSES },
+      // The list, its count and hasClosedTrades all follow the same contract.
+      ...(includeImported ? {} : { source: 'manual' }),
+    };
     const where = {
       ...closedWhere,
       reflectedAt: null,

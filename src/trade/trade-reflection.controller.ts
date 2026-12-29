@@ -14,6 +14,7 @@ import {
   NeedsReflectionDto,
   TradeReflectionDto,
 } from './dto/trade-reflection.dto';
+import { supportsImportedTrades } from './trade-contract.interceptor';
 import { TradeReflectionService } from './trade-reflection.service';
 
 @ApiTags('Trade')
@@ -27,7 +28,11 @@ export class TradeReflectionController {
     @Request() req: AuthenticatedRequest,
     @Query() dto: NeedsReflectionDto,
   ) {
-    return this.reflections.needsReflection(req.user.id, dto);
+    // Older builds expect complete trade plans, so they never get imported
+    // trades here either (TRD §11), like every other trade list.
+    return this.reflections.needsReflection(req.user.id, dto, new Date(), {
+      includeImported: supportsImportedTrades(req.headers),
+    });
   }
 
   @Put(':id/reflection')

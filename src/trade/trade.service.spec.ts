@@ -497,6 +497,62 @@ describe('TradeService', () => {
     });
   });
 
+  describe('trades carrying a broker execution (SCRUM-94)', () => {
+    const imported = {
+      id: 't1',
+      userId: 'u1',
+      status: 'reached_tp',
+      source: 'file_import',
+      brokerExecutionKey: 'mt4:1',
+    };
+
+    it('lets notes change and ignores re-sent unchanged fields', async () => {
+      findFirst.mockResolvedValue({ ...imported, entry: 1.1 });
+      await service.updateForUser(
+        't1',
+        'u1',
+        {
+          id: 't1',
+          entry: 1.1,
+          status: 'reached_tp',
+          tags: ['a'],
+          plainText: 'note',
+        } as unknown as UpdateTradeDto,
+        'en',
+        true,
+      );
+      // Tags change through the tag library, as for any trade.
+      expect(dataOf(update)).toEqual({ plainText: 'note' });
+      expect(settleManualClose).not.toHaveBeenCalled();
+    });
+
+    it('refuses broker result edits', async () => {
+      findFirst.mockResolvedValue(imported);
+      await expect(
+        service.updateForUser(
+          't1',
+          'u1',
+          { id: 't1', status: 'closed_in_loss' } as unknown as UpdateTradeDto,
+          'en',
+          true,
+        ),
+      ).rejects.toMatchObject({ response: { code: 'BROKER_TRADE_READ_ONLY' } });
+      expect(update).not.toHaveBeenCalled();
+    });
+
+    it('asks released builds to update before editing an imported trade', async () => {
+      findFirst.mockResolvedValue(imported);
+      await expect(
+        service.updateForUser('t1', 'u1', {
+          id: 't1',
+          tags: [],
+        } as unknown as UpdateTradeDto),
+      ).rejects.toMatchObject({
+        response: { code: 'TRADE_CONTRACT_UPGRADE_REQUIRED' },
+      });
+    });
+  });
+
   describe('updateForUser settling close', () => {
     const openTrade = {
       id: 't1',

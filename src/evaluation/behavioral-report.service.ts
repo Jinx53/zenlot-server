@@ -173,6 +173,8 @@ export class BehavioralReportService {
       // graded trades from behavioral reports.
       where: {
         userId,
+        // Imported history is never graded or coached (SCRUM-94).
+        source: 'manual',
         status: {
           in: [
             'closed',

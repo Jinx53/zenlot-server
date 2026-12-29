@@ -44,6 +44,9 @@ import { EvaluationCoachingEnqueueService } from './coaching/coaching-enqueue.se
  *    option) — the process score needs setup quality, which only the pre-eval
  *    carries. The execution grade is still persisted on its own.
  */
+/** The client grading writes through: the service's own, or a caller's transaction. */
+type GradingDb = PrismaService | Prisma.TransactionClient;
+
 @Injectable()
 export class PostTradeGradingService {
   private readonly logger = new Logger(PostTradeGradingService.name);
@@ -117,6 +120,38 @@ export class PostTradeGradingService {
   }
 
   /**
+   * Re-grades a trade whose result changed outside a close (an MT4 broker
+   * link or its Undo, SCRUM-94). Deterministic and silent: the execution
+   * grade and verdict are written in the caller's transaction, so both land
+   * or neither does, and no coaching is enqueued. Throws on failure so the
+   * caller keeps its retry marker. Returns false when the trade is gone.
+   */
+  async regradeSilently(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    tradeId: string,
+  ): Promise<boolean> {
+    const tradeRow = await tx.trade.findFirst({
+      where: { id: tradeId, userId },
+    });
+    if (!tradeRow) return false;
+    const checklist = await this.loadDomainChecklist(userId, tradeId, tx);
+    const record = this.toTradeRecord(tradeRow);
+    const execGrade = scoreExecution(record, checklist);
+    await this.persistExecutionGrade(userId, tradeId, execGrade, tx);
+    const preEval =
+      (await this.loadPreEval(userId, tradeId, tx)) ??
+      (await this.persistNeutralPreEval(userId, tradeId, checklist, tx));
+    await this.persistVerdict(
+      userId,
+      tradeId,
+      computeVerdict(preEval, execGrade, record),
+      tx,
+    );
+    return true;
+  }
+
+  /**
    * Returns the persisted execution grade for a trade as the API contract, or
    * throws 404 if the trade has not been graded yet.
    */
@@ -165,8 +200,9 @@ export class PostTradeGradingService {
     userId: string,
     tradeId: string,
     grade: ExecutionGrade,
+    db: GradingDb = this.prisma,
   ): Promise<executionGrade> {
-    return this.prisma.executionGrade.create({
+    return db.executionGrade.create({
       data: {
         userId,
         tradeId,
@@ -184,8 +220,9 @@ export class PostTradeGradingService {
     userId: string,
     tradeId: string,
     verdict: TradeVerdict,
+    db: GradingDb = this.prisma,
   ): Promise<tradeVerdict> {
-    return this.prisma.tradeVerdict.create({
+    return db.tradeVerdict.create({
       data: {
         userId,
         tradeId,
@@ -216,11 +253,12 @@ export class PostTradeGradingService {
     userId: string,
     tradeId: string,
     checklist: PreTradeChecklist,
+    db: GradingDb = this.prisma,
   ): Promise<PreTradeEvaluationResult> {
     const setupQuality = scoreSetupQuality(checklist);
     const recommendation = deriveRecommendation(setupQuality, null);
 
-    const row = await this.prisma.preTradeEvaluation.create({
+    const row = await db.preTradeEvaluation.create({
       data: {
         userId,
         tradeId,
@@ -313,8 +351,9 @@ export class PostTradeGradingService {
   private async loadDomainChecklist(
     userId: string,
     tradeId: string,
+    db: GradingDb = this.prisma,
   ): Promise<PreTradeChecklist> {
-    const row = await this.prisma.preTradeChecklist.findFirst({
+    const row = await db.preTradeChecklist.findFirst({
       where: { userId, tradeId, skipped: false },
       orderBy: { submittedAt: 'desc' },
     });
@@ -364,8 +403,9 @@ export class PostTradeGradingService {
   private async loadPreEval(
     userId: string,
     tradeId: string,
+    db: GradingDb = this.prisma,
   ): Promise<PreTradeEvaluationResult | null> {
-    const row = await this.prisma.preTradeEvaluation.findFirst({
+    const row = await db.preTradeEvaluation.findFirst({
       where: { userId, tradeId },
       orderBy: { evaluatedAt: 'desc' },
     });

@@ -61,6 +61,14 @@ export class QuoteGateway implements OnModuleInit, OnModuleDestroy {
     return `user_${userId}`;
   }
 
+  /**
+   * History changed outside a live trade lifecycle (e.g. an MT4 import or its
+   * Undo). Clients refetch History; nothing live (exposure, alerts) reacts.
+   */
+  emitHistoryRefresh(userId: string, payload: { receiptId: string }): void {
+    this.server.to(this.getUserRoom(userId)).emit('history-refresh', payload);
+  }
+
   emitTradeClosed(userId: string, trade: unknown): void {
     this.server.to(this.getUserRoom(userId)).emit('trade-closed', trade);
   }

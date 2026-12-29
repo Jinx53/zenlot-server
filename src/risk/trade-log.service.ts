@@ -825,6 +825,18 @@ export class TradeLogService {
         expectedHasJournal,
       );
       const deleted = await tx.trade.delete({ where: { id: tradeId, userId } });
+      if (deleted.brokerExecutionKey) {
+        // Remember the deliberate removal so a later re-import offers this
+        // execution for review instead of silently bringing it back.
+        await tx.importItem.updateMany({
+          where: {
+            tradeId: deleted.id,
+            // A trade Undo left in place (undo_conflict) is still the import's.
+            disposition: { in: ['created', 'linked', 'undo_conflict'] },
+          },
+          data: { disposition: 'removed_by_user' },
+        });
+      }
       // Decide from the committed row, not the pre-lock snapshot: a close can
       // win the user-row lock while this deletion is waiting for it.
       const profile = await tx.riskProfile.findUnique({ where: { userId } });

@@ -10,6 +10,10 @@ import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 import { getCorsMethods, getCorsOrigins } from './config/cors.config';
 import { isTradeDateRangeUrl } from './telemetry/request-privacy';
 import { PrismaService } from './prisma/prisma.service';
+import {
+  IMPORT_MAX_FILE_BYTES,
+  readImportConfig,
+} from './import/import.config';
 import './instrument';
 // import rateLimit dynamically inside bootstrap for compatibility
 // import helmet dynamically inside bootstrap for compatibility
@@ -50,7 +54,11 @@ async function bootstrap() {
 
   const configService = app.get(ConfigService);
   const prismaService = app.get(PrismaService);
-  const origins = getCorsOrigins(configService.get<string>('CORS_ORIGIN'));
+  const origins = [
+    ...getCorsOrigins(configService.get<string>('CORS_ORIGIN')),
+    // The MT4 web uploader origin(s) (SCRUM-94); exact HTTPS origins only.
+    ...readImportConfig(configService).webOrigins,
+  ];
   app.enableCors({
     origin: origins,
     methods: getCorsMethods(),
@@ -88,6 +96,21 @@ async function bootstrap() {
     timeWindow: rateLimitWindow, // Time window for rate limiting
     keyGenerator: (req: { ip: string }) => req.ip, // Use the request IP as the key
     skipOnError: true, // Skip rate limiting on error responses
+  });
+
+  // Multipart only for the MT4 import upload (one file, 10 MB). The limit is
+  // enforced while streaming; a larger file is rejected whole (SCRUM-94).
+  // eslint-disable-next-line @typescript-eslint/no-unsafe-argument
+  await app.register(require('@fastify/multipart'), {
+    limits: {
+      fileSize: IMPORT_MAX_FILE_BYTES,
+      files: 1,
+      fields: 4,
+      parts: 5,
+      fieldSize: 1024,
+      headerPairs: 100,
+    },
+    throwFileSizeLimit: false,
   });
 
   app.useGlobalPipes(

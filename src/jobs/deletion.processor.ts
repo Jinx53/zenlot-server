@@ -1,3 +1,4 @@
+import { ImportAccountCleanupService } from '../import/import-account-cleanup.service';
 import { Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
 import * as Sentry from '@sentry/nestjs';
@@ -7,7 +8,10 @@ import { UserService } from '../user/user.service';
 @Processor('deletion')
 export class DeletionProcessor extends WorkerHost {
   private readonly logger = new Logger(DeletionProcessor.name);
-  constructor(private readonly userService: UserService) {
+  constructor(
+    private readonly userService: UserService,
+    private readonly importCleanup: ImportAccountCleanupService,
+  ) {
     super();
   }
 
@@ -31,6 +35,8 @@ export class DeletionProcessor extends WorkerHost {
         this.logger.log(`Account deletion canceled for user ID: ${userId}`);
       }
       if (name === 'permanent-deletion') {
+        // Raw MT4 statements are erased before the cascade drops receipts.
+        await this.importCleanup.purgeUser(userId);
         await this.userService.permanentlyDeleteUser(userId);
         this.logger.log(`Account permanently deleted for user ID: ${userId}`);
       }
