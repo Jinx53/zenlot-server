@@ -176,6 +176,37 @@ export class ImportWebSessionService {
     return parts.join('; ');
   }
 
+  /**
+   * Sign-out scoped to the caller's own session (SCRUM-103): the cookie is
+   * cleared only when the CSRF token the page holds belongs to it, so an old
+   * tab can't end the session a newer tab opened in the same browser. A cookie
+   * that is unreadable (bad signature or garbage) is cleared too. When the
+   * cookie belongs to another session, the caller's own session is already
+   * gone (its token was replaced), so it is reported signed out.
+   */
+  async signOut(
+    token: string | null,
+    csrf: string | undefined,
+  ): Promise<{ clearCookie: boolean; signedOut: true }> {
+    if (!csrf) throw new ImportError(HttpStatus.BAD_REQUEST, 'csrf_required');
+    if (!token || !this.secret)
+      return { clearCookie: !!token, signedOut: true };
+    let claims: ImportSessionClaims;
+    try {
+      // An expired session still names its own CSRF token.
+      claims = await this.jwt.verifyAsync<ImportSessionClaims>(token, {
+        secret: this.secret,
+        ignoreExpiration: true,
+      });
+    } catch {
+      return { clearCookie: true, signedOut: true };
+    }
+    const a = Buffer.from(csrf);
+    const b = Buffer.from(String(claims.csrf ?? ''));
+    const mine = a.length === b.length && timingSafeEqual(a, b);
+    return { clearCookie: mine, signedOut: true };
+  }
+
   /** Verifies the cookie session; mutations also need the CSRF token and an allowed Origin. */
   async verify(
     token: string,

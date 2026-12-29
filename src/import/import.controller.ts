@@ -30,8 +30,11 @@ import {
 import { ImportError } from './import.constants';
 import { ImportService, UploadedReport } from './import.service';
 import { ImportUndoService } from './undo.service';
-import { ImportAuthGuard } from './web/import-auth.guard';
-import { ImportWebSessionService } from './web/web-session.service';
+import { ImportAuthGuard, readCookie } from './web/import-auth.guard';
+import {
+  IMPORT_SESSION_COOKIE,
+  ImportWebSessionService,
+} from './web/web-session.service';
 
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{8,128}$/;
 
@@ -265,9 +268,23 @@ export class ImportWebSessionController {
   @Public()
   @Post('signout')
   @HttpCode(HttpStatus.OK)
-  signout(@Res({ passthrough: true }) reply: FastifyReply) {
-    void reply.header('Set-Cookie', this.sessions.cookie(null));
+  @ApiOperation({
+    summary:
+      'Ends the caller’s uploader session; send its x-csrf-token so another tab’s session stays',
+  })
+  async signout(
+    @Headers('cookie') cookie: string | undefined,
+    @Headers('x-csrf-token') csrf: string | undefined,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ) {
+    const result = await this.sessions.signOut(
+      readCookie(cookie, IMPORT_SESSION_COOKIE),
+      csrf,
+    );
+    if (result.clearCookie) {
+      void reply.header('Set-Cookie', this.sessions.cookie(null));
+    }
     void reply.header('Cache-Control', 'no-store');
-    return { signedOut: true };
+    return { signedOut: result.signedOut };
   }
 }

@@ -378,15 +378,64 @@ describe('MT4 import HTTP boundary (e2e)', () => {
     });
     expect(read.statusCode).toBe(200);
 
-    const out = await app.inject({
+    const noCsrf = await app.inject({
       method: 'POST',
       url: '/import/v1/web-session/signout',
       headers: { cookie: jar, origin: WEB_ORIGIN },
     });
+    expect(noCsrf.statusCode).toBe(400);
+    expect(noCsrf.json()).toMatchObject({ code: 'csrf_required' });
+    expect(noCsrf.headers['set-cookie']).toBeUndefined();
+
+    const out = await app.inject({
+      method: 'POST',
+      url: '/import/v1/web-session/signout',
+      headers: { cookie: jar, origin: WEB_ORIGIN, 'x-csrf-token': csrfToken },
+    });
     expect(out.statusCode).toBe(200);
+    expect(out.json()).toEqual({ signedOut: true });
     expect(String(out.headers['set-cookie'])).toMatch(
       /^zl_import=; .*Max-Age=0$/,
     );
+  });
+
+  it('lets an old tab sign out without ending the session a newer tab opened', async () => {
+    user.authVersion = 8;
+    const signIn = () =>
+      app.inject({
+        method: 'POST',
+        url: '/import/v1/web-session/signin',
+        payload: { email: 'trader@zenlot.test', password: 'right-password' },
+        headers: { origin: WEB_ORIGIN },
+      });
+    const oldTab = (await signIn()).json<{ csrfToken: string }>().csrfToken;
+    const newer = await signIn();
+    const newerJar = String(newer.headers['set-cookie']).split(';')[0];
+
+    // The browser now holds only the newer cookie; the old tab signs out.
+    const out = await app.inject({
+      method: 'POST',
+      url: '/import/v1/web-session/signout',
+      headers: { cookie: newerJar, origin: WEB_ORIGIN, 'x-csrf-token': oldTab },
+    });
+    expect(out.statusCode).toBe(200);
+    expect(out.json()).toEqual({ signedOut: true });
+    expect(out.headers['set-cookie']).toBeUndefined();
+    const still = await app.inject({
+      method: 'GET',
+      url: '/import/v1/capabilities',
+      headers: { cookie: newerJar },
+    });
+    expect(still.statusCode).toBe(200);
+
+    // With no cookie left there is nothing to clear.
+    const none = await app.inject({
+      method: 'POST',
+      url: '/import/v1/web-session/signout',
+      headers: { origin: WEB_ORIGIN, 'x-csrf-token': oldTab },
+    });
+    expect(none.json()).toEqual({ signedOut: true });
+    expect(none.headers['set-cookie']).toBeUndefined();
   });
 
   it('refuses web sign-in while the web uploader is off', async () => {

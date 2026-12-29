@@ -105,6 +105,11 @@ page's credentialed `fetch`.
   15 minutes, on top of the global limit.
 - Every write sends `x-csrf-token` from an allowed `Origin`; the CSRF token
   lives only in the page's memory.
+- `POST /web-session/signout` needs the page's `x-csrf-token` (`400
+  csrf_required` without it) and clears the cookie only when that token
+  belongs to it, so an old tab can't end a session a newer tab opened. It
+  answers `{ signedOut: true }` once the caller's session is gone; the page
+  treats any other answer, or no answer, as not signed out and offers a retry.
 
 To turn it on in an environment: set `IMPORT_WEB_ORIGINS` to the page's
 origin (`https://zenlot.net`, or `https://staging.zenlot.net`), deploy, then

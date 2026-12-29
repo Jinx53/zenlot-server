@@ -162,3 +162,45 @@ describe('ImportWebSessionService.signIn (SCRUM-103)', () => {
     },
   );
 });
+
+describe('ImportWebSessionService.signOut (SCRUM-103)', () => {
+  const meta = { origin: ORIGIN };
+
+  it('clears the cookie only for the session that owns the CSRF token', async () => {
+    const { service } = setup();
+    const a = await service.signIn(
+      'trader@zenlot.test',
+      'right-password',
+      meta,
+    );
+    const b = await service.signIn(
+      'trader@zenlot.test',
+      'right-password',
+      meta,
+    );
+    expect(await service.signOut(a.token, a.csrf)).toEqual({
+      clearCookie: true,
+      signedOut: true,
+    });
+    expect(await service.signOut(b.token, a.csrf)).toEqual({
+      clearCookie: false,
+      signedOut: true,
+    });
+  });
+
+  it('clears an unreadable cookie and needs the CSRF token', async () => {
+    const { service } = setup();
+    expect(await service.signOut('not-a-jwt', 'x'.repeat(32))).toEqual({
+      clearCookie: true,
+      signedOut: true,
+    });
+    expect(await service.signOut(null, 'x'.repeat(32))).toEqual({
+      clearCookie: false,
+      signedOut: true,
+    });
+    expect(await codeOf(service.signOut('t', undefined))).toMatchObject({
+      status: HttpStatus.BAD_REQUEST,
+      code: 'csrf_required',
+    });
+  });
+});
