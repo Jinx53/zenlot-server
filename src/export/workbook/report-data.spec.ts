@@ -164,4 +164,11 @@ describe('export report data', () => {
     expect(summary[0].largestWin).toBe(10);
     expect(bySymbol).toHaveLength(2);
   });
+
+  it('rounds a day once, after adding fractional-cent results', () => {
+    const many = Array.from({ length: 1_000 }, () => trade({ pnl: 1.004 }));
+    const [day] = buildCalendarRows(many, 'UTC', range);
+    expect(day.netPnl).toBe(1004);
+    expect(buildAnalytics(many, 'UTC', range).summary[0].netPnl).toBe(1004);
+  });
 });

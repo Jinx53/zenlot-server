@@ -141,7 +141,11 @@ export function buildCalendarRows(
     if (t.pnl > 0) row.wins += 1;
     else if (t.pnl < 0) row.losses += 1;
     else row.breakEven += 1;
-    row.netPnl = money((row.netPnl ?? 0) + t.pnl);
+    // Full precision while summing; rounded once per day below.
+    row.netPnl = (row.netPnl ?? 0) + t.pnl;
+  }
+  for (const row of rows.values()) {
+    if (row.netPnl !== null) row.netPnl = money(row.netPnl);
   }
   return [...rows.values()].sort(
     (a, b) =>
