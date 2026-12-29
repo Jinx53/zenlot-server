@@ -5,6 +5,7 @@ import {
   createHash,
   createHmac,
   randomBytes,
+  randomUUID,
   timingSafeEqual,
 } from 'node:crypto';
 import { AuditService } from '../../audit/audit.service';
@@ -17,16 +18,26 @@ import { ImportError } from '../import.constants';
 export const IMPORT_SESSION_COOKIE = 'zl_import';
 const CODE_TTL_MS = 60_000;
 const SESSION_TTL_S = 30 * 60;
+/** Failed web sign-ins per email (any IP) before a 15-minute pause. */
+export const WEB_SIGNIN_MAX_FAILURES = 5;
+const WEB_SIGNIN_WINDOW_MS = 15 * 60_000;
+const SIGNIN_FAILED = 'IMPORT_WEB_SIGNIN_FAILED';
 
 interface ImportSessionClaims {
   sub: string;
   av: number;
   csrf: string;
+  /** importWebSession.id: the server-side record that sign-out revokes. */
+  sid: string;
   purpose: 'import_web';
 }
 
 const sha256 = (value: string) =>
   createHash('sha256').update(value).digest('hex');
+
+/** Audit key for sign-in attempts on one email, known account or not. */
+const signInKey = (email: string) =>
+  `web-signin:${sha256(email.trim().toLowerCase())}`;
 
 /**
  * Web uploader sign-in (TRD §10). The app asks for a 60-second single-use
@@ -113,7 +124,7 @@ export class ImportWebSessionService {
    * Direct visit to the web uploader (SCRUM-103): email and password open an
    * import-only cookie session. Unlike /auth/signin this issues no access or
    * refresh token and leaves authVersion alone, so the trader's phone stays
-   * signed in; signing out clears only this cookie.
+   * signed in; signing out revokes only this import session.
    */
   async signIn(
     email: string,
@@ -123,14 +134,30 @@ export class ImportWebSessionService {
     this.assertEnabled();
     if (!this.isAllowedOrigin(meta.origin))
       throw new ImportError(HttpStatus.FORBIDDEN, 'origin_not_allowed');
+    // Per-email throttle across every IP and instance, counted from the
+    // audit log, so rotating addresses can't keep guessing one password. It
+    // applies the same way to unknown emails, so it reveals nothing.
+    const key = signInKey(email);
+    const recentFailures = await this.prisma.auditLog.count({
+      where: {
+        action: SIGNIN_FAILED,
+        resourceId: key,
+        createdAt: { gt: new Date(Date.now() - WEB_SIGNIN_WINDOW_MS) },
+      },
+    });
+    if (recentFailures >= WEB_SIGNIN_MAX_FAILURES) {
+      throw new ImportError(HttpStatus.TOO_MANY_REQUESTS, 'rate_limited', {
+        retryAfterSeconds: WEB_SIGNIN_WINDOW_MS / 1000,
+      });
+    }
     const user = await this.users.validateUser(email, password);
     if (!user) {
       const known = await this.users.findByEmail(email);
       await this.audit.log({
         userId: known?.id,
-        action: 'IMPORT_WEB_SIGNIN_FAILED',
+        action: SIGNIN_FAILED,
         resource: 'import',
-        resourceId: known?.id,
+        resourceId: key,
         changes: { reason: 'invalid_credentials' },
         ipAddress: meta.ip,
         userAgent: meta.userAgent,
@@ -142,7 +169,7 @@ export class ImportWebSessionService {
       userId: user.id,
       action: 'IMPORT_WEB_SIGNIN_SUCCESS',
       resource: 'import',
-      resourceId: user.id,
+      resourceId: key,
       ipAddress: meta.ip,
       userAgent: meta.userAgent,
     });
@@ -151,10 +178,23 @@ export class ImportWebSessionService {
 
   private async issue(userId: string, authVersion: number) {
     const csrf = randomBytes(24).toString('base64url');
+    const sid = randomUUID();
+    await this.prisma.importWebSession.create({
+      data: {
+        id: sid,
+        userId,
+        csrfHash: sha256(csrf),
+        expiresAt: new Date(Date.now() + SESSION_TTL_S * 1000),
+      },
+    });
+    await this.prisma.importWebSession.deleteMany({
+      where: { expiresAt: { lt: new Date(Date.now() - 3_600_000) } },
+    });
     const claims: ImportSessionClaims = {
       sub: userId,
       av: authVersion,
       csrf,
+      sid,
       purpose: 'import_web',
     };
     const token = await this.jwt.signAsync(claims, {
@@ -177,34 +217,19 @@ export class ImportWebSessionService {
   }
 
   /**
-   * Sign-out scoped to the caller's own session (SCRUM-103): the cookie is
-   * cleared only when the CSRF token the page holds belongs to it, so an old
-   * tab can't end the session a newer tab opened in the same browser. A cookie
-   * that is unreadable (bad signature or garbage) is cleared too. When the
-   * cookie belongs to another session, the caller's own session is already
-   * gone (its token was replaced), so it is reported signed out.
+   * Sign-out (SCRUM-103): revokes the session named by the page's CSRF token,
+   * server-side. The browser's cookie is left alone on purpose: by the time the
+   * answer arrives it may hold a newer tab's session, and a revoked token is
+   * refused anyway (and expires within the session TTL). A replay of the
+   * revoked token is refused too.
    */
-  async signOut(
-    token: string | null,
-    csrf: string | undefined,
-  ): Promise<{ clearCookie: boolean; signedOut: true }> {
+  async signOut(csrf: string | undefined): Promise<{ signedOut: true }> {
     if (!csrf) throw new ImportError(HttpStatus.BAD_REQUEST, 'csrf_required');
-    if (!token || !this.secret)
-      return { clearCookie: !!token, signedOut: true };
-    let claims: ImportSessionClaims;
-    try {
-      // An expired session still names its own CSRF token.
-      claims = await this.jwt.verifyAsync<ImportSessionClaims>(token, {
-        secret: this.secret,
-        ignoreExpiration: true,
-      });
-    } catch {
-      return { clearCookie: true, signedOut: true };
-    }
-    const a = Buffer.from(csrf);
-    const b = Buffer.from(String(claims.csrf ?? ''));
-    const mine = a.length === b.length && timingSafeEqual(a, b);
-    return { clearCookie: mine, signedOut: true };
+    await this.prisma.importWebSession.updateMany({
+      where: { csrfHash: sha256(csrf), revokedAt: null },
+      data: { revokedAt: new Date() },
+    });
+    return { signedOut: true };
   }
 
   /** Verifies the cookie session; mutations also need the CSRF token and an allowed Origin. */
@@ -221,12 +246,23 @@ export class ImportWebSessionService {
     } catch {
       return null;
     }
-    if (claims.purpose !== 'import_web') return null;
+    if (claims.purpose !== 'import_web' || !claims.sid) return null;
     if (!['GET', 'HEAD'].includes(opts.method.toUpperCase())) {
       if (!this.isAllowedOrigin(opts.origin) || !opts.csrf) return null;
       const a = Buffer.from(opts.csrf);
       const b = Buffer.from(claims.csrf);
       if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+    }
+    const session = await this.prisma.importWebSession.findUnique({
+      where: { id: claims.sid },
+    });
+    if (
+      !session ||
+      session.userId !== claims.sub ||
+      session.revokedAt ||
+      session.expiresAt <= new Date()
+    ) {
+      return null;
     }
     const user = await this.prisma.user.findUnique({
       where: { id: claims.sub },

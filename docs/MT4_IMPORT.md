@@ -105,11 +105,30 @@ page's credentialed `fetch`.
   15 minutes, on top of the global limit.
 - Every write sends `x-csrf-token` from an allowed `Origin`; the CSRF token
   lives only in the page's memory.
-- `POST /web-session/signout` needs the page's `x-csrf-token` (`400
-  csrf_required` without it) and clears the cookie only when that token
-  belongs to it, so an old tab can't end a session a newer tab opened. It
-  answers `{ signedOut: true }` once the caller's session is gone; the page
-  treats any other answer, or no answer, as not signed out and offers a retry.
+- Each cookie names a server-side `importWebSession` row (migration
+  `20261229100000_import_web_session`). `POST /web-session/signout` needs the
+  page's `x-csrf-token` (`400 csrf_required` without it) and revokes that
+  row; it never sets a cookie, so a late answer can't clear a cookie that a
+  newer tab has set since. A revoked or replayed token is refused. The page
+  treats any answer other than `{ signedOut: true }` as not signed out and
+  offers a retry.
+- The cookie may call only `GET /capabilities`, `POST /sessions` (always
+  recorded as `surface: web`) and `GET /sessions/:id`, which returns only
+  `receiptId`, `status` and `errorCode`. Every other route answers
+  `403 app_only`: review, confirm, undo, items and receipts need the app's
+  access token.
+- Sign-in limits: 8 per 15 minutes per client address, and 5 failures per
+  email per 15 minutes from any address (counted from the audit log, the same
+  for unknown emails), then `429 rate_limited`. The client address is the
+  proxy-owned `X-Real-IP` header (`IMPORT_CLIENT_IP_HEADER`), never the
+  client-supplied `X-Forwarded-For` chain that `req.ip` follows. Production
+  Nginx already overwrites `X-Real-IP` with `$remote_addr`; while Cloudflare
+  proxies `api.zenlot.net`, that is a Cloudflare address unless Nginx restores
+  the real IP from Cloudflare's ranges, so the per-email limit is the one to
+  rely on until then.
+- Telemetry: the web-session routes are dropped from Sentry like the private
+  auth routes, and every `/import/v1` request loses its body, cookies,
+  `x-csrf-token` and `Idempotency-Key` before sending.
 
 To turn it on in an environment: set `IMPORT_WEB_ORIGINS` to the page's
 origin (`https://zenlot.net`, or `https://staging.zenlot.net`), deploy, then

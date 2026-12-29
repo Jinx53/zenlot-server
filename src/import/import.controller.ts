@@ -30,18 +30,30 @@ import {
 import { ImportError } from './import.constants';
 import { ImportService, UploadedReport } from './import.service';
 import { ImportUndoService } from './undo.service';
-import { ImportAuthGuard, readCookie } from './web/import-auth.guard';
-import {
-  IMPORT_SESSION_COOKIE,
-  ImportWebSessionService,
-} from './web/web-session.service';
+import { importClientIp } from './web/client-ip';
+import { ImportAuthGuard, ImportWebAllowed } from './web/import-auth.guard';
+import { ImportWebSessionService } from './web/web-session.service';
 
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{8,128}$/;
 
 // Per IP, on top of the global limit: a password guess and a code guess are
 // both cheap to send.
-const WEB_SIGNIN_RATE_LIMIT = { max: 8, timeWindow: '15 minutes' };
-const WEB_EXCHANGE_RATE_LIMIT = { max: 30, timeWindow: '15 minutes' };
+// Keyed by the proxy-owned client address, never the client-supplied
+// X-Forwarded-For chain (see client-ip.ts).
+const keyGenerator = (req: Parameters<typeof importClientIp>[0]) =>
+  importClientIp(req);
+const WEB_SIGNIN_RATE_LIMIT = {
+  max: 8,
+  timeWindow: '15 minutes',
+  keyGenerator,
+};
+const WEB_EXCHANGE_RATE_LIMIT = {
+  max: 30,
+  timeWindow: '15 minutes',
+  keyGenerator,
+};
+
+type ImportCallerRequest = { importWeb?: boolean };
 
 function requireKey(key: string | undefined): string {
   if (!key || !IDEMPOTENCY_KEY.test(key)) {
@@ -71,18 +83,20 @@ export class ImportController {
   ) {}
 
   @Get('capabilities')
+  @ImportWebAllowed()
   @ApiOperation({ summary: 'Import availability, formats and limits' })
   capabilities() {
     return this.imports.capabilities();
   }
 
   @Post('sessions')
+  @ImportWebAllowed()
   @HttpCode(HttpStatus.ACCEPTED)
   @ApiOperation({
     summary: 'Upload one MT4 history report (multipart, field "file")',
   })
   async createSession(
-    @Req() req: FastifyRequest & AuthenticatedRequest,
+    @Req() req: FastifyRequest & AuthenticatedRequest & ImportCallerRequest,
     @Headers('idempotency-key') idempotencyKey?: string,
   ) {
     const key = requireKey(idempotencyKey);
@@ -99,7 +113,7 @@ export class ImportController {
     const part = await multipartReq.file();
     if (!part) throw new ImportError(HttpStatus.BAD_REQUEST, 'file_required');
     const surfaceRaw = part.fields.surface?.value;
-    const surface = surfaceRaw === 'web' ? 'web' : 'app';
+    const surface = req.importWeb || surfaceRaw === 'web' ? 'web' : 'app';
     let cached: UploadedReport | null = null;
     const read = async (): Promise<UploadedReport> => {
       if (cached) return cached;
@@ -121,11 +135,20 @@ export class ImportController {
   }
 
   @Get('sessions/:id')
-  getSession(
+  @ImportWebAllowed()
+  async getSession(
     @Param('id', ParseUUIDPipe) id: string,
-    @Req() req: AuthenticatedRequest,
+    @Req() req: AuthenticatedRequest & ImportCallerRequest,
   ) {
-    return this.imports.getSession(req.user.id, id);
+    const session = await this.imports.getSession(req.user.id, id);
+    if (!req.importWeb) return session;
+    // The web uploader only waits for the report to be read: status alone,
+    // no trades, symbols or totals.
+    return {
+      receiptId: session.receiptId,
+      status: session.status,
+      errorCode: session.errorCode,
+    };
   }
 
   @Get('sessions/:id/items')
@@ -254,7 +277,7 @@ export class ImportWebSessionController {
   ) {
     const session = await this.sessions.signIn(dto.email, dto.password, {
       origin,
-      ip: req.ip,
+      ip: importClientIp(req),
       userAgent: req.headers['user-agent'],
     });
     void reply.header('Set-Cookie', this.sessions.cookie(session.token));
@@ -270,21 +293,14 @@ export class ImportWebSessionController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary:
-      'Ends the caller’s uploader session; send its x-csrf-token so another tab’s session stays',
+      'Revokes the uploader session named by x-csrf-token, server-side; the cookie is left alone',
   })
   async signout(
-    @Headers('cookie') cookie: string | undefined,
     @Headers('x-csrf-token') csrf: string | undefined,
     @Res({ passthrough: true }) reply: FastifyReply,
   ) {
-    const result = await this.sessions.signOut(
-      readCookie(cookie, IMPORT_SESSION_COOKIE),
-      csrf,
-    );
-    if (result.clearCookie) {
-      void reply.header('Set-Cookie', this.sessions.cookie(null));
-    }
+    const result = await this.sessions.signOut(csrf);
     void reply.header('Cache-Control', 'no-store');
-    return { signedOut: result.signedOut };
+    return result;
   }
 }

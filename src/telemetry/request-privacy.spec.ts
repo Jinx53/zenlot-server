@@ -8,6 +8,7 @@ import {
   isPrivateAttachmentStorageUrl,
   isPrivateMarketingProviderUrl,
   isMarketingPreferenceUrl,
+  isImportRequestUrl,
   redactSensitiveRequestData,
 } from './request-privacy';
 
@@ -318,5 +319,85 @@ describe('marketing consent telemetry privacy', () => {
         },
       }),
     ).toEqual({ request: { url, headers: {} } });
+  });
+});
+
+describe('MT4 import telemetry privacy (SCRUM-103)', () => {
+  it.each([
+    '/import/v1/web-session/signin',
+    '/import/v1/web-session/exchange',
+    '/import/v1/web-session/signout',
+  ])('drops credentials, cookies and CSRF tokens on %s', (route) => {
+    const url = `https://api.example.invalid${route}`;
+    const original: ErrorEvent = {
+      type: undefined,
+      request: {
+        url,
+        method: 'POST',
+        headers: {
+          Cookie: 'zl_import=fake-session',
+          'X-CSRF-Token': 'fake-csrf',
+          Origin: 'https://zenlot.example.invalid',
+        },
+        cookies: { zl_import: 'fake-session' },
+        data: {
+          email: 'test@example.invalid',
+          password: 'fake-password',
+          code: 'fake-code',
+        },
+      },
+    };
+    expect(isSensitiveAuthRequestUrl(route)).toBe(true);
+    const redacted = redactSensitiveRequestData(original);
+    expect(redacted).toEqual({
+      type: undefined,
+      request: {
+        url,
+        method: 'POST',
+        headers: { Origin: 'https://zenlot.example.invalid' },
+      },
+    });
+    expect(JSON.stringify(redacted)).not.toMatch(
+      /fake-(session|csrf|password|code)/,
+    );
+    expect(original.request?.cookies).toEqual({ zl_import: 'fake-session' });
+  });
+
+  it.each(['/import/v1/sessions', '/import/v1/sessions/abc/review'])(
+    'drops the report, session cookie, CSRF and idempotency key on %s',
+    (route) => {
+      const event: TransactionEvent = {
+        type: 'transaction',
+        request: {
+          url: `https://api.example.invalid${route}`,
+          headers: {
+            cookie: 'zl_import=fake-session',
+            'x-csrf-token': 'fake-csrf',
+            'idempotency-key': 'fake-key',
+            'user-agent': 'jest',
+          },
+          cookies: { zl_import: 'fake-session' },
+          data: '<html>broker report</html>',
+        },
+      };
+      expect(redactSensitiveRequestData(event).request).toEqual({
+        url: `https://api.example.invalid${route}`,
+        headers: { 'user-agent': 'jest' },
+      });
+    },
+  );
+
+  it('leaves cookies and the idempotency key on other routes', () => {
+    const event: TransactionEvent = {
+      type: 'transaction',
+      request: {
+        url: 'https://api.example.invalid/importers',
+        headers: { cookie: 'a=b', 'idempotency-key': 'k' },
+        cookies: { a: 'b' },
+      },
+    };
+    expect(isImportRequestUrl('/importers')).toBe(false);
+    expect(isImportRequestUrl('/import/v1')).toBe(true);
+    expect(redactSensitiveRequestData(event)).toBe(event);
   });
 });
