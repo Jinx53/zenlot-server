@@ -468,12 +468,15 @@ export class TradeService {
           status: true,
           settlementState: true,
           balanceReviewRequired: true,
+          brokerExecutionKey: true,
         },
       });
       if (!current) throw new NotFoundException('Trade not found');
       // A stale edit never overwrites a status or settlement evidence that
-      // changed after it was read.
+      // changed after it was read, nor a broker execution an import linked
+      // in the meantime (its broker fields are read-only).
       if (
+        current.brokerExecutionKey !== existing.brokerExecutionKey ||
         current.status !== existing.status ||
         current.settlementState !== existing.settlementState ||
         current.balanceReviewRequired !== existing.balanceReviewRequired

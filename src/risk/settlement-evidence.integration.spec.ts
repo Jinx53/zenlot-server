@@ -267,6 +267,25 @@ integration('settlement evidence with disposable PostgreSQL (SCRUM-94)', () => {
       expect(row.settlementState).toBe('verified_applied');
     });
 
+    it('refuses a stale manual edit after an import linked the trade (review)', async () => {
+      const { userId, tradeId } = await setup();
+      const svc = trades();
+      await svc.updateForUser(tradeId, userId, { status: 'closed' } as never);
+      const stale = await snapshot(tradeId);
+      // An import links the closed trade while the edit is in flight.
+      await db.trade.update({
+        where: { id: tradeId },
+        data: { brokerExecutionKey: 'mt4:link-race', closedPrice: 1.098 },
+      });
+      jest
+        .spyOn(svc, 'findOneForUser')
+        .mockResolvedValueOnce({ ...stale, journalCount: 0 } as never);
+      await expect(
+        svc.updateForUser(tradeId, userId, { closedPrice: 1.2 } as never),
+      ).rejects.toMatchObject({ response: { code: 'TRADE_CHANGED' } });
+      expect(Number((await snapshot(tradeId)).closedPrice)).toBe(1.098);
+    });
+
     it('never settles twice through settled, neutral, open and settled again', async () => {
       const { userId, tradeId } = await setup();
       const svc = trades();
