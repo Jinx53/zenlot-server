@@ -1,0 +1,184 @@
+// Run after building the backend, so this exercises the actual compiled
+// worker and its production resourceLimits rather than Jest's inline path.
+const assert = require('node:assert/strict');
+const { existsSync } = require('node:fs');
+const { join } = require('node:path');
+const { test } = require('node:test');
+
+const parserDir = join(__dirname, '../../dist/src/import/parser');
+assert.ok(
+  existsSync(join(parserDir, 'parse.worker.js')),
+  'Build the backend before running the MT4 memory regression',
+);
+const { runParser } = require(join(parserDir, 'parse-runner.js'));
+
+const LIMITS = {
+  maxRows: 10_000,
+  maxCellsPerRow: 32,
+  maxDepth: 256,
+  timeoutMs: 60_000,
+  memoryMb: 128,
+};
+const MAX_BYTES = 10 * 1024 * 1024;
+const headings = [
+  'Ticket',
+  'Open Time',
+  'Type',
+  'Size',
+  'Item',
+  'Price',
+  'S / L',
+  'T / P',
+  'Close Time',
+  'Price',
+  'Commission',
+  'Taxes',
+  'Swap',
+  'Profit',
+];
+const cells = (values) =>
+  values.map((value) => '<td>' + value + '</td>').join('');
+const trade = (i) =>
+  '<tr title="to #' +
+  (10000001 + i) +
+  '"><td title="[tp]">' +
+  (10000000 + i) +
+  '</td>' +
+  cells([
+    '2026.11.01 09:00:00',
+    i % 2 ? 'sell' : 'buy',
+    '0.10',
+    'eurusd',
+    '1.10000',
+    '1.09000',
+    '1.11000',
+    '2026.11.01 10:00:00',
+    '1.10500',
+    '-0.25',
+    '0.00',
+    '-0.05',
+    '12.30',
+  ]) +
+  '</tr>';
+const statement = (rows, count) =>
+  '<html><body><div align="center"><div style="font:20pt">Synthetic Broker</div><table>' +
+  '<tr><td>Account: 12345678</td><td>Currency: USD</td></tr>' +
+  '<tr><td>Closed Transactions:</td></tr><tr>' +
+  cells(headings) +
+  '</tr>' +
+  rows +
+  '<tr><td>Summary:</td></tr><tr><td>Closed Trade P/L:</td><td>' +
+  (count * 12.3).toFixed(2) +
+  '</td></tr></table></div></body></html>';
+
+function exactly10MiB(html, pattern, attribute) {
+  const matches = html.match(pattern);
+  assert.ok(matches?.length);
+  const overhead = attribute('').length;
+  const perMatch =
+    Math.floor((MAX_BYTES - Buffer.byteLength(html)) / matches.length) -
+    overhead;
+  assert.ok(perMatch >= 0);
+  let expanded = html.replace(
+    pattern,
+    (tag) => tag + attribute('x'.repeat(perMatch)),
+  );
+  const remaining = MAX_BYTES - Buffer.byteLength(expanded);
+  // The remainder is distributed across existing padding attributes, not
+  // one enormous comment or token. Every byte is ordinary ASCII metadata.
+  let n = remaining;
+  expanded = expanded.replace(/data-padding="|title="padding:/g, (prefix) =>
+    n-- > 0 ? prefix + 'x' : prefix,
+  );
+  assert.equal(Buffer.byteLength(expanded), MAX_BYTES);
+  return Buffer.from(expanded);
+}
+
+test(
+  '9,005 closed trades: ordinary and exact 10 MiB verbose HTML are identical at 128 MB',
+  { timeout: 90_000 },
+  async () => {
+    const plain = statement(
+      Array.from({ length: 9005 }, (_, i) => trade(i)).join(''),
+      9005,
+    );
+    const expected = await runParser(Buffer.from(plain), LIMITS);
+    assert.equal(
+      expected.ok,
+      true,
+      JSON.stringify(expected.ok ? null : expected),
+    );
+    assert.equal(expected.result.closedTrades.length, 9005);
+    assert.equal(expected.result.totals.closedTradeProfit, '110761.5');
+    assert.equal(expected.result.closedTrades[0].partialClose, true);
+    assert.equal(expected.result.closedTrades[0].exitReason, 'tp');
+    const verbose = exactly10MiB(
+      plain,
+      /<td\b/g,
+      (padding) => ' data-padding="' + padding + '"',
+    );
+    const actual = await runParser(verbose, LIMITS);
+    assert.equal(actual.ok, true, JSON.stringify(actual.ok ? null : actual));
+    assert.deepEqual(actual, expected);
+  },
+);
+
+test(
+  'mixed rows: metadata-heavy cancelled orders fit at exactly 10 MiB',
+  { timeout: 90_000 },
+  async () => {
+    const closed = Array.from({ length: 5 }, (_, i) => trade(i)).join('');
+    const cancelled = Array.from(
+      { length: 6000 },
+      (_, i) =>
+        '<tr class="cancelled"><td>' +
+        (20000000 + i) +
+        '</td>' +
+        '<td>2026.11.01 09:00</td><td>buy limit</td></tr>',
+    ).join('');
+    const plain = statement(closed + cancelled, 5);
+    const expected = await runParser(Buffer.from(plain), LIMITS);
+    assert.equal(expected.ok, true);
+    assert.equal(expected.result.closedTrades.length, 5);
+    assert.equal(expected.result.ignored.cancelledOrders, 6000);
+    const verbose = exactly10MiB(
+      plain,
+      /<tr class="cancelled"/g,
+      (padding) => ' title="padding:' + padding + '"',
+    );
+    const actual = await runParser(verbose, LIMITS);
+    assert.equal(actual.ok, true, JSON.stringify(actual.ok ? null : actual));
+    assert.deepEqual(actual, expected);
+  },
+);
+
+test(
+  'bounded worker rejects row, column and depth excess without partial results',
+  { timeout: 90_000 },
+  async () => {
+    const cases = [
+      [statement('<tr><td>x</td></tr>'.repeat(10001), 0), 'too_many_rows'],
+      [
+        statement('<tr>' + '<td>x</td>'.repeat(33) + '</tr>', 0),
+        'too_many_columns',
+      ],
+      [
+        statement(
+          '<tr><td>' +
+            '<div>'.repeat(300) +
+            'x' +
+            '</div>'.repeat(300) +
+            '</td></tr>',
+          0,
+        ),
+        'document_too_deep',
+      ],
+    ];
+    for (const [html, code] of cases) {
+      assert.deepEqual(await runParser(Buffer.from(html), LIMITS), {
+        ok: false,
+        code,
+      });
+    }
+  },
+);

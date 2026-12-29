@@ -1,4 +1,5 @@
-import { parse } from 'parse5';
+import { defaultTreeAdapter, html as htmlConstants, parse } from 'parse5';
+import type { DefaultTreeAdapterTypes, TreeAdapter } from 'parse5';
 import {
   fitsMoney,
   fitsPrice,
@@ -11,13 +12,13 @@ import {
  * Pure classifier/normalizer for the native MetaTrader 4 desktop history
  * report (Account History → Save as Report). PRD §8.4, TRD §6.
  *
- * parse5 builds an inert tree: no script runs, no link is followed, no
- * external resource is fetched and nothing is rendered. The layout is
+ * parse5 builds an inert, row-compacted tree: no script runs, no link is
+ * followed, no external resource is fetched and nothing is rendered. The layout is
  * recognised by structure (header, section headings, column headings), never
  * by file name.
  */
 
-export const MT4_PARSER_VERSION = 'mt4-html-1';
+export const MT4_PARSER_VERSION = 'mt4-html-2';
 
 export interface ParserLimits {
   maxRows: number;
@@ -118,7 +119,12 @@ interface Node {
 interface Row {
   rowNumber: number;
   cells: string[];
-  titles: string[];
+  exit: ReturnType<typeof exitReasonOf>;
+}
+
+interface CompactRow extends Omit<Row, 'rowNumber'> {
+  /** Deepest visited cell descendant, relative to the row. */
+  depth: number;
 }
 
 const CLOSED_HEADINGS = [
@@ -145,20 +151,154 @@ const text = (raw: string): string => raw.replace(/[\u00a0\s]+/g, ' ').trim();
 const attr = (node: Node, name: string): string | undefined =>
   node.attrs?.find((a) => a.name === name)?.value;
 
-function textContent(node: Node, depth: number, limits: ParserLimits): string {
+function textContent(
+  node: Node,
+  depth: number,
+  limits: ParserLimits,
+  observeDepth?: (depth: number) => void,
+  compacted?: WeakMap<Node, CompactRow>,
+): string {
+  observeDepth?.(depth);
+  // A closed row cannot legitimately become part of a later cell/heading.
+  // If malformed tree recovery moves it there, fail closed instead of
+  // silently dropping text that has already been discarded.
+  if (compacted?.has(node)) throw new Mt4ParseError('unsupported_layout');
   if (depth > limits.maxDepth) throw new Mt4ParseError('document_too_deep');
   if (node.nodeName === '#text') return node.value ?? '';
   if (node.nodeName === 'script' || node.nodeName === 'style') return '';
   let out = '';
   for (const child of node.childNodes ?? []) {
-    out += textContent(child, depth + 1, limits);
+    out += textContent(child, depth + 1, limits, observeDepth, compacted);
   }
   return out;
+}
+
+/**
+ * Keep the HTML5 parser's table recovery, entity decoding and tree order.
+ * Once an ordinary HTML table row closes, retain only its extracted values
+ * and discard its cell subtree. Formatting nodes/attributes then become
+ * collectible instead of accumulating until the entire file is parsed.
+ */
+function extractRow(
+  node: Node,
+  limits: ParserLimits,
+  compacted: WeakMap<Node, CompactRow>,
+): CompactRow {
+  const cells: string[] = [];
+  const titles: string[] = [];
+  let depth = 0;
+  const rowTitle = attr(node, 'title');
+  if (rowTitle) titles.push(rowTitle);
+  for (const child of node.childNodes ?? []) {
+    if (child.nodeName !== 'td' && child.nodeName !== 'th') continue;
+    if (cells.length >= limits.maxCellsPerRow) {
+      throw new Mt4ParseError('too_many_columns');
+    }
+    cells.push(
+      text(
+        textContent(
+          child,
+          1,
+          limits,
+          (d) => {
+            depth = Math.max(depth, d);
+          },
+          compacted,
+        ),
+      ),
+    );
+    const title = attr(child, 'title');
+    if (title) titles.push(title);
+  }
+  return { cells, exit: exitReasonOf(titles), depth };
+}
+
+function parseCompactTree(html: string, limits: ParserLimits) {
+  const compacted = new WeakMap<Node, CompactRow>();
+  let count = 0;
+  type Parent = DefaultTreeAdapterTypes.ParentNode;
+  const assertMutable = (node: Parent) => {
+    if (compacted.has(node)) throw new Mt4ParseError('unsupported_layout');
+  };
+  const adapter: TreeAdapter<DefaultTreeAdapterTypes.DefaultTreeAdapterMap> = {
+    ...defaultTreeAdapter,
+    // Comment content is never used by the report classifier.
+    createCommentNode: () => defaultTreeAdapter.createCommentNode(''),
+    appendChild(parent, node) {
+      assertMutable(parent);
+      defaultTreeAdapter.appendChild(parent, node);
+    },
+    insertBefore(parent, node, reference) {
+      assertMutable(parent);
+      defaultTreeAdapter.insertBefore(parent, node, reference);
+    },
+    insertText(parent, value) {
+      assertMutable(parent);
+      defaultTreeAdapter.insertText(parent, value);
+    },
+    insertTextBefore(parent, value, reference) {
+      assertMutable(parent);
+      defaultTreeAdapter.insertTextBefore(parent, value, reference);
+    },
+    detachNode(node) {
+      if (node.parentNode) assertMutable(node.parentNode);
+      defaultTreeAdapter.detachNode(node);
+    },
+    adoptAttributes(node, attrs) {
+      assertMutable(node);
+      defaultTreeAdapter.adoptAttributes(node, attrs);
+    },
+    onItemPush: assertMutable,
+    onItemPop(node) {
+      if (node.tagName !== 'tr' || node.namespaceURI !== htmlConstants.NS.HTML)
+        return;
+      const parent = node.parentNode;
+      if (
+        !parent ||
+        !('tagName' in parent) ||
+        !['tbody', 'thead', 'tfoot'].includes(parent.tagName)
+      )
+        return;
+      // Do not compact nested tables: their text may be part of an outer
+      // cell. Likewise preserve content of a potential company heading.
+      let ancestor: DefaultTreeAdapterTypes.ParentNode | null = parent;
+      while (ancestor && 'tagName' in ancestor) {
+        if (
+          ancestor.namespaceURI !== htmlConstants.NS.HTML ||
+          ![
+            'tbody',
+            'thead',
+            'tfoot',
+            'table',
+            'div',
+            'center',
+            'body',
+            'html',
+          ].includes(ancestor.tagName) ||
+          (ancestor.tagName === 'div' &&
+            (attr(ancestor, 'style') ?? '').toLowerCase().includes('20pt'))
+        )
+          return;
+        ancestor = ancestor.parentNode;
+      }
+      // Templates and detached trees aren't walked by the report classifier.
+      if (ancestor?.nodeName !== '#document') return;
+      if (count >= limits.maxRows) throw new Mt4ParseError('too_many_rows');
+      const row = extractRow(node, limits, compacted);
+      compacted.set(node, row);
+      count++;
+      node.childNodes = [];
+      node.attrs = [];
+    },
+  };
+  const doc = parse(html, { scriptingEnabled: false, treeAdapter: adapter });
+  return { doc, compacted };
 }
 
 function collectRows(
   root: Node,
   limits: ParserLimits,
+  compacted: WeakMap<Node, CompactRow>,
 ): {
   rows: Row[];
   company: string | null;
@@ -174,26 +314,22 @@ function collectRows(
     if (node.nodeName === 'tr') {
       if (rows.length >= limits.maxRows)
         throw new Mt4ParseError('too_many_rows');
-      const cells: string[] = [];
-      const titles: string[] = [];
-      const rowTitle = attr(node, 'title');
-      if (rowTitle) titles.push(rowTitle);
-      for (const child of node.childNodes ?? []) {
-        if (child.nodeName !== 'td' && child.nodeName !== 'th') continue;
-        cells.push(text(textContent(child, depth + 1, limits)));
-        const title = attr(child, 'title');
-        if (title) titles.push(title);
-      }
-      if (cells.length > limits.maxCellsPerRow) {
-        throw new Mt4ParseError('too_many_columns');
-      }
-      rows.push({ rowNumber: rows.length + 1, cells, titles });
+      const row = compacted.get(node) ?? extractRow(node, limits, compacted);
+      if (depth + row.depth > limits.maxDepth)
+        throw new Mt4ParseError('document_too_deep');
+      rows.push({
+        rowNumber: rows.length + 1,
+        cells: row.cells,
+        exit: row.exit,
+      });
       continue;
     }
     if (company === null && node.nodeName === 'div') {
       const style = (attr(node, 'style') ?? '').toLowerCase();
       if (style.includes('20pt')) {
-        const name = text(textContent(node, depth, limits));
+        const name = text(
+          textContent(node, depth, limits, undefined, compacted),
+        );
         if (name) company = name.slice(0, 120);
       }
     }
@@ -241,8 +377,8 @@ export function parseMt4Statement(
   limits: ParserLimits = DEFAULT_PARSER_LIMITS,
 ): Mt4ParseResult {
   if (!/<table[\s>]/i.test(html)) throw new Mt4ParseError('unsupported_layout');
-  const doc = parse(html, { scriptingEnabled: false }) as unknown as Node;
-  const { rows, company } = collectRows(doc, limits);
+  const { doc, compacted } = parseCompactTree(html, limits);
+  const { rows, company } = collectRows(doc, limits, compacted);
 
   let accountNumber: string | null = null;
   let currency: string | null = null;
@@ -463,7 +599,7 @@ export function parseMt4Statement(
       taxes: taxes!,
       swap: swapCol!,
       profit: profit!,
-      ...exitReasonOf(row.titles),
+      ...row.exit,
     };
     const existing = byTicket.get(ticket);
     if (existing) {
