@@ -18,7 +18,10 @@ import { RiskCalculationService } from '../risk/risk-calculation.service';
 import { RiskCalculationError, validateManualLotSize } from '../risk/engine';
 import { isRiskTracked } from '../risk/risk.mapper';
 import { SETTLED_STATUSES, TradeLogService } from '../risk/trade-log.service';
-import { NOT_APPLIED_EVIDENCE } from '../risk/settlement-evidence';
+import {
+  NOT_APPLIED_EVIDENCE,
+  SETTLEMENT_STATES,
+} from '../risk/settlement-evidence';
 import { lockAccountCurrency } from '../risk/account-currency-integrity';
 import {
   TRADE_JOURNAL_COUNT,
@@ -52,6 +55,28 @@ const GEOMETRY_AFFECTING_FIELDS = [
   'takeProfit',
   'execution',
 ] as const;
+
+/**
+ * A closed trade may be reopened only when nothing it did can reach the
+ * balance again (SCRUM-94). Verified or unproven settlement evidence blocks
+ * it whatever the status says, so a settled trade relabelled as a neutral
+ * close cannot be reopened and settled a second time.
+ */
+function assertReopenable(existing: trade): void {
+  if (existing.balanceReviewRequired) {
+    throw new BadRequestException(
+      'Cannot reopen a closed trade while its balance is pending review.',
+    );
+  }
+  const evidenceApplied =
+    existing.settlementState === SETTLEMENT_STATES.applied ||
+    existing.settlementState === SETTLEMENT_STATES.legacyUnknown;
+  if (SETTLED_STATUSES.has(existing.status) || evidenceApplied) {
+    throw new BadRequestException(
+      'Cannot reopen a settled trade. Its result has already been applied to your balance; to correct it, delete the trade (its settled amount is reversed) and log it again.',
+    );
+  }
+}
 
 @Injectable()
 export class TradeService {
@@ -406,16 +431,10 @@ export class TradeService {
 
     // Reject attempts to reopen a trade that has already settled PnL. Allowing
     // this would let the same trade be closed again and settle PnL twice.
-    if (
-      (existing.balanceReviewRequired ||
-        SETTLED_STATUSES.has(existing.status)) &&
-      finalStatus === 'open'
-    ) {
-      throw new BadRequestException(
-        existing.balanceReviewRequired
-          ? 'Cannot reopen a closed trade while its balance is pending review.'
-          : 'Cannot reopen a settled trade. The trade has already had its PnL applied to the account.',
-      );
+    // Settlement evidence decides, not only the current status: a settled
+    // trade relabelled as a neutral close still carries its applied amount.
+    if (finalStatus === 'open' && existing.status !== 'open') {
+      assertReopenable(existing);
     }
 
     if (existing.status === 'open' && SETTLED_STATUSES.has(finalStatus)) {
@@ -431,14 +450,42 @@ export class TradeService {
     const riskPatch =
       (await this.buildRiskRecompute(userId, existing, updateTradeDto)) ??
       this.neutralSettlementPatch(existing.status, finalStatus);
-    return this.update(
-      id,
-      updateTradeDto,
-      existing.status === 'open' && ['close', 'closed'].includes(finalStatus)
-        ? { ...(riskPatch ?? {}), closedAt: new Date() }
-        : (riskPatch ?? undefined),
-      preservePlannedRr,
-    );
+    const data: Prisma.tradeUpdateInput = {
+      ...this.toUpdateData(updateTradeDto, preservePlannedRr),
+      ...(riskPatch ?? {}),
+      ...(existing.status === 'open' &&
+      ['close', 'closed'].includes(finalStatus)
+        ? { closedAt: new Date() }
+        : {}),
+    };
+    return this.prisma.$transaction(async (tx) => {
+      // The same user-row lock every settlement takes, so a realized close
+      // cannot land between this check and the write.
+      await lockAccountCurrency(tx, userId);
+      const current = await tx.trade.findFirst({
+        where: { id, userId },
+        select: {
+          status: true,
+          settlementState: true,
+          balanceReviewRequired: true,
+        },
+      });
+      if (!current) throw new NotFoundException('Trade not found');
+      // A stale edit never overwrites a status or settlement evidence that
+      // changed after it was read.
+      if (
+        current.status !== existing.status ||
+        current.settlementState !== existing.settlementState ||
+        current.balanceReviewRequired !== existing.balanceReviewRequired
+      ) {
+        throw new ConflictException({
+          code: 'TRADE_CHANGED',
+          message:
+            'This trade changed while you were editing it. Refresh and try again.',
+        });
+      }
+      return tx.trade.update({ where: { id }, data });
+    });
   }
 
   /**

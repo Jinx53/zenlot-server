@@ -39,12 +39,13 @@ describe('TradeService', () => {
           provide: PrismaService,
           useValue: {
             trade: { create, update, findFirst, findMany },
+            // Generic edits run under the account lock and re-read the row.
             $transaction: (fn: (tx: unknown) => unknown) =>
               fn({
-                trade: { update },
                 $queryRaw: jest
                   .fn()
                   .mockResolvedValue([{ accountCurrency: 'USD' }]),
+                trade: { findFirst, update },
               }),
           },
         },
