@@ -52,6 +52,14 @@ export interface ReceiptReport {
  * workers never apply the same work twice. Nothing here calls logTrade,
  * closeTrade, settlement or drawdown, and no notification is sent.
  */
+/** Statuses whose close may settle P&L (mirrors TradeLogService's SETTLED_STATUSES). */
+const SETTLING_STATUSES = new Set([
+  'closed_in_profit',
+  'closed_in_loss',
+  'reached_tp',
+  'reached_sl',
+]);
+
 @Injectable()
 export class ImportPipelineService {
   private readonly logger = new Logger(ImportPipelineService.name);
@@ -590,19 +598,33 @@ export class ImportPipelineService {
         });
         return;
       }
+      // A neutral close with no evidence provably applied nothing; once it
+      // shows a broker win or loss it must say so, or a delete would take it
+      // for an unproven legacy settlement.
+      const markNotApplied =
+        target.settlementState === null &&
+        !SETTLING_STATUSES.has(target.status) &&
+        SETTLING_STATUSES.has(n.status);
       const prior = {
         pnl: target.pnl,
         closedPrice: target.closedPrice,
         closedAt: target.closedAt?.toISOString() ?? null,
+        status: target.status,
+        closedReason: target.closedReason,
+        settlementState: target.settlementState,
       };
       const applied = {
         pnl: Number(n.profit),
         closedPrice: n.exit,
         closedAt: n.closedAt,
         brokerExecutionKey: n.executionKey,
+        status: n.status,
+        closedReason: n.closedReason,
       };
-      // Keeps the journal, tags, plan and settlement evidence; only the broker
-      // result and identity change. settledPnl is never touched (PRD §8.2).
+      // Keeps the journal, tags, plan and settlement amounts; the displayed
+      // result, status and exit reason follow the broker so badges and
+      // outcome stats agree with the P/L. settledPnl and the live balance are
+      // never touched (PRD §8.2).
       // Lands only on the revision checked above: a manual edit saved in
       // between makes the row a conflict instead of being overwritten.
       const written = await tx.trade.updateMany({
@@ -618,6 +640,11 @@ export class ImportPipelineService {
           pnl: applied.pnl,
           closedPrice: applied.closedPrice,
           closedAt: new Date(applied.closedAt),
+          status: applied.status,
+          closedReason: applied.closedReason,
+          ...(markNotApplied && {
+            settlementState: SETTLEMENT_STATES.notApplied,
+          }),
         },
       });
       if (written.count !== 1) {

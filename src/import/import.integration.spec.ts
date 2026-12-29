@@ -872,6 +872,152 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
     });
   });
 
+  describe('linked trades follow the broker result (review)', () => {
+    async function brokerRow(userId: string, wantLoss: boolean) {
+      const { html } = buildMt4Statement({ closedTrades: 12 });
+      const probe = await reviewed(userId, html);
+      const rows = await db.importItem.findMany({
+        where: { receiptId: probe.receiptId, disposition: 'ready' },
+      });
+      const pick = rows.find((r) => {
+        const { n } = r.normalized as {
+          n: { profit: string; closedReason: string | null };
+        };
+        return (
+          Number(n.profit) < 0 === wantLoss &&
+          Number(n.profit) !== 0 &&
+          !n.closedReason
+        );
+      })!;
+      await imports.cancel(userId, probe.receiptId);
+      const { n } = pick.normalized as {
+        n: {
+          instrument: string;
+          side: string;
+          lot: number;
+          entry: number;
+          exit: number;
+          openedAt: string;
+          closedAt: string;
+          profit: string;
+          status: string;
+        };
+      };
+      return {
+        html,
+        n: {
+          ...n,
+          openedAt: pick.openedAt!.toISOString(),
+          closedAt: pick.closedAt!.toISOString(),
+        },
+      };
+    }
+    const logManual = (
+      userId: string,
+      n: {
+        instrument: string;
+        side: string;
+        lot: number;
+        entry: number;
+        exit: number;
+        openedAt: string;
+        closedAt: string;
+      },
+      status: string,
+      pnl: number | null,
+    ) =>
+      db.trade.create({
+        data: {
+          userId,
+          symbol: n.instrument,
+          entry: n.entry,
+          lot: n.lot,
+          pips: 0.0001,
+          execution: n.side,
+          accountCurrency: 'USD',
+          exchangeRate: 1,
+          rr: 1,
+          risk: 10,
+          reward: 10,
+          tags: [],
+          stopLoss: { value: n.entry, pips: 0 },
+          takeProfit: { value: n.entry, pips: 0 },
+          status,
+          closedReason: 'take_profit',
+          closedPrice: n.exit,
+          closedAt: new Date(n.closedAt),
+          pnl,
+          createdAt: new Date(n.openedAt),
+        },
+      });
+    async function linkAndCommit(userId: string, html: string) {
+      const r = await reviewed(userId, html);
+      const matches = await imports.listItems(userId, r.receiptId, {
+        disposition: 'possible_match',
+      });
+      expect(matches.items).toHaveLength(1);
+      const decided = await imports.review(userId, r.receiptId, {
+        expectedVersion: r.version,
+        decisions: [{ itemId: matches.items[0].id, decision: 'link' }],
+      });
+      await imports.confirm(userId, r.receiptId, decided.version);
+      await pipeline.commit(r.receiptId);
+      return r.receiptId;
+    }
+
+    it('shows a linked manual win as the broker loss, and Undo restores the win', async () => {
+      const userId = await newUser();
+      const { html, n } = await brokerRow(userId, true);
+      const manual = await logManual(userId, n, 'closed_in_profit', 25);
+      const receiptId = await linkAndCommit(userId, html);
+      const linked = await db.trade.findUniqueOrThrow({
+        where: { id: manual.id },
+      });
+      expect(linked).toMatchObject({
+        status: 'closed_in_loss',
+        pnl: Number(n.profit),
+        closedReason: null,
+        settlementState: null,
+        settledPnl: null,
+      });
+      const plan = await undo.preview(userId, receiptId);
+      expect(plan.restore).toBe(1);
+      await undo.undo(userId, receiptId, plan.version);
+      expect(
+        await db.trade.findUniqueOrThrow({ where: { id: manual.id } }),
+      ).toMatchObject({
+        status: 'closed_in_profit',
+        pnl: 25,
+        closedReason: 'take_profit',
+        brokerExecutionKey: null,
+      });
+    });
+
+    it('marks a linked neutral close as applying nothing and Undo clears it again', async () => {
+      const userId = await newUser();
+      const { html, n } = await brokerRow(userId, false);
+      const manual = await logManual(userId, n, 'closed', null);
+      const receiptId = await linkAndCommit(userId, html);
+      const linked = await db.trade.findUniqueOrThrow({
+        where: { id: manual.id },
+      });
+      expect(linked).toMatchObject({
+        status: 'closed_in_profit',
+        settlementState: 'verified_not_applied',
+      });
+      // Deleting it reverses nothing and asks for no review.
+      const plan = await undo.preview(userId, receiptId);
+      await undo.undo(userId, receiptId, plan.version);
+      expect(
+        await db.trade.findUniqueOrThrow({ where: { id: manual.id } }),
+      ).toMatchObject({
+        status: 'closed',
+        settlementState: null,
+        pnl: null,
+      });
+    });
+  });
+
   it('never links a match logged in another currency', async () => {
     const userId = await newUser();
     await manualTrade(userId, 'EUR');

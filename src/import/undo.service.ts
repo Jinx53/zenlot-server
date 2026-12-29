@@ -32,11 +32,17 @@ interface Applied {
   closedPrice: number;
   closedAt: string;
   brokerExecutionKey?: string;
+  /** Broker status and exit reason a link applied (absent on older links). */
+  status?: string;
+  closedReason?: string | null;
 }
 interface Prior {
   pnl: number | null;
   closedPrice: number | null;
   closedAt: string | null;
+  status?: string;
+  closedReason?: string | null;
+  settlementState?: string | null;
 }
 
 /**
@@ -110,7 +116,8 @@ export class ImportUndoService {
         trade.closedPrice === applied.closedPrice &&
         trade.closedAt?.toISOString() ===
           new Date(applied.closedAt).toISOString() &&
-        trade.brokerExecutionKey === item.executionKey;
+        trade.brokerExecutionKey === item.executionKey &&
+        (applied.status === undefined || trade.status === applied.status);
       if (!unchanged)
         return { ...base, outcome: 'conflict', reason: 'edited_after_import' };
       if (action === 'remove') {
@@ -244,6 +251,15 @@ export class ImportUndoService {
                 pnl: prior.pnl,
                 closedPrice: prior.closedPrice,
                 closedAt: prior.closedAt ? new Date(prior.closedAt) : null,
+                // The manual status, exit reason and (when the link marked a
+                // neutral close) its empty evidence come back as they were.
+                ...(prior.status !== undefined && {
+                  status: prior.status,
+                  closedReason: prior.closedReason ?? null,
+                }),
+                ...(prior.settlementState === null && {
+                  settlementState: null,
+                }),
                 brokerLinkId: null,
                 brokerExecutionKey: null,
                 brokerTicket: null,
