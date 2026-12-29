@@ -89,6 +89,19 @@ export function startOfLocalDay(ymd: string, zone: string): Date {
   return new Date(result);
 }
 
+/** Whether `ymd` (YYYY-MM-DD) is a real day, so 2026-02-31 is refused. */
+export function isCalendarDate(ymd: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd);
+  if (!m) return false;
+  const [y, mo, d] = m.slice(1).map(Number);
+  const date = new Date(Date.UTC(y, mo - 1, d));
+  return (
+    date.getUTCFullYear() === y &&
+    date.getUTCMonth() === mo - 1 &&
+    date.getUTCDate() === d
+  );
+}
+
 export function addDays(ymd: string, days: number): string {
   const [y, mo, d] = ymd.split('-').map(Number);
   return new Date(Date.UTC(y, mo - 1, d + days)).toISOString().slice(0, 10);

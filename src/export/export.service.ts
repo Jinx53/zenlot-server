@@ -47,6 +47,7 @@ import { SHEET_STRINGS } from './workbook/sheet-strings';
 import {
   addDays,
   daysInclusive,
+  isCalendarDate,
   resolveTimeZone,
   startOfLocalDay,
   todayIn,
@@ -286,6 +287,9 @@ export class ExportService {
     }
     const zone = resolveTimeZone(user.timezone);
     const range = { from: dto.from, to: dto.to };
+    if (!isCalendarDate(range.from) || !isCalendarDate(range.to)) {
+      throw new ExportError(HttpStatus.BAD_REQUEST, 'export_range_invalid');
+    }
     const today = todayIn(zone);
     if (range.from > range.to) {
       throw new ExportError(HttpStatus.BAD_REQUEST, 'export_range_invalid');

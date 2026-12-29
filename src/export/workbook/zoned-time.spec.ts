@@ -1,6 +1,7 @@
 import {
   addDays,
   daysInclusive,
+  isCalendarDate,
   excelLocalDate,
   localDate,
   resolveTimeZone,
@@ -70,6 +71,15 @@ describe('export zoned time', () => {
     expect(daysInclusive('2026-01-01', '2026-01-01')).toBe(1);
     expect(daysInclusive('2026-01-01', '2026-12-31')).toBe(365);
     expect(addDays('2026-12-31', 1)).toBe('2027-01-01');
+  });
+
+  it('accepts only real calendar days', () => {
+    expect(isCalendarDate('2026-02-28')).toBe(true);
+    expect(isCalendarDate('2028-02-29')).toBe(true);
+    expect(isCalendarDate('2026-02-29')).toBe(false);
+    expect(isCalendarDate('2026-02-31')).toBe(false);
+    expect(isCalendarDate('2026-13-01')).toBe(false);
+    expect(isCalendarDate('26-1-1')).toBe(false);
   });
 
   it('falls back to UTC for a bad zone', () => {

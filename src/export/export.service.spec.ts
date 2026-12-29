@@ -178,6 +178,10 @@ describe('ExportService.request', () => {
       'export_range_invalid',
     );
     await expectCode(
+      service.request(USER, dto({ from: '2026-02-31', to: '2026-02-31' })),
+      'export_range_invalid',
+    );
+    await expectCode(
       service.request(USER, dto({ from: '2099-01-01', to: '2099-01-02' })),
       'export_range_in_future',
     );
