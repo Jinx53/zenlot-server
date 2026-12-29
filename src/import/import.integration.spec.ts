@@ -42,6 +42,9 @@ const config: ImportConfig = {
   accountKeyVersion: 1,
 };
 
+const rmSafe = (storage: LocalImportStorage, key: string) =>
+  LocalImportStorage.prototype.delete.call(storage, key);
+
 integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
   jest.setTimeout(120_000);
   let db: PrismaService;
@@ -530,6 +533,156 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
     expect(receipt.status).toBe('CANCELLED');
     expect(receipt.storageKey).not.toBeNull();
     expect(receipt.storageDeletedAt).toBeNull();
+  });
+
+  it('lets only one of two simultaneous uploads start', async () => {
+    const userId = await newUser();
+    const html = buildMt4Statement({ closedTrades: 2 }).html;
+    const results = await Promise.allSettled([
+      upload(userId, html),
+      upload(userId, html),
+    ]);
+    const ok = results.filter((r) => r.status === 'fulfilled');
+    const refused = results.filter((r) => r.status === 'rejected');
+    expect(ok).toHaveLength(1);
+    expect(refused).toHaveLength(1);
+    expect((refused[0] as PromiseRejectedResult).reason).toMatchObject({
+      response: { code: 'import_in_progress' },
+    });
+    expect(
+      await db.importReceipt.count({
+        where: { userId, status: { in: ['UPLOADING', 'QUEUED'] } },
+      }),
+    ).toBe(1);
+  });
+
+  it('keeps the hourly limit exact when uploads race at the limit', async () => {
+    const userId = await newUser();
+    const limited = new ImportService(
+      db,
+      (imports as unknown as { storage: LocalImportStorage }).storage,
+      { add: jest.fn().mockResolvedValue({}) } as never,
+      { ...config, uploadsPerHour: 1 },
+    );
+    // Earlier receipts this hour that are finished, so only the rate limit applies.
+    const html = buildMt4Statement({ closedTrades: 1 }).html;
+    const send = () =>
+      limited.createSession(userId, {
+        surface: 'app',
+        idempotencyKey: randomUUID(),
+        read: () =>
+          Promise.resolve({ bytes: Buffer.from(html), truncated: false }),
+      });
+    const results = await Promise.allSettled([send(), send(), send()]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect(await db.importReceipt.count({ where: { userId } })).toBe(1);
+  });
+
+  it('replays the same key during a race instead of refusing it', async () => {
+    const userId = await newUser();
+    const html = buildMt4Statement({ closedTrades: 2 }).html;
+    const key = randomUUID();
+    const [a, b] = await Promise.all([
+      upload(userId, html, key),
+      upload(userId, html, key),
+    ]);
+    expect(a.receiptId).toBe(b.receiptId);
+  });
+
+  it('cleans up a file stored after its receipt was cancelled, even if the first delete fails', async () => {
+    const userId = await newUser();
+    const storage = (imports as unknown as { storage: LocalImportStorage })
+      .storage;
+    const key = randomUUID();
+    const realPut = storage.put.bind(storage);
+    const put = jest
+      .spyOn(storage, 'put')
+      .mockImplementationOnce(async (k, bytes) => {
+        // Cancelled while the PUT is in flight; the cancel's own delete finds nothing.
+        const pending = await db.importReceipt.findFirstOrThrow({
+          where: { userId, idempotencyKey: key },
+        });
+        await imports.cancel(userId, pending.id);
+        await realPut(k, bytes);
+      });
+    const del = jest.spyOn(storage, 'delete');
+    // The upload's own delete after the PUT fails once.
+    del
+      .mockImplementationOnce((k) => rmSafe(storage, k))
+      .mockRejectedValueOnce(new Error('down'));
+    const session = await imports.createSession(userId, {
+      surface: 'app',
+      idempotencyKey: key,
+      read: () =>
+        Promise.resolve({
+          bytes: Buffer.from('<html></html>'),
+          truncated: false,
+        }),
+    });
+    put.mockRestore();
+    del.mockRestore();
+    const receipt = await db.importReceipt.findUniqueOrThrow({
+      where: { id: session.receiptId },
+    });
+    expect(receipt.status).toBe('CANCELLED');
+    expect(receipt.storageKey).not.toBeNull();
+    await expect(storage.get(receipt.storageKey!)).resolves.toBeTruthy();
+    const processor = new ImportProcessor(
+      db,
+      pipeline,
+      imports,
+      { add: jest.fn() } as never,
+      config,
+    );
+    await processor.cleanup();
+    const after = await db.importReceipt.findUniqueOrThrow({
+      where: { id: receipt.id },
+    });
+    expect(after.storageKey).toBeNull();
+    expect(after.status).toBe('CANCELLED');
+    await expect(storage.get(receipt.storageKey!)).rejects.toThrow();
+  });
+
+  it('keeps the key when a PUT fails ambiguously, so cleanup deletes what it stored', async () => {
+    const userId = await newUser();
+    const storage = (imports as unknown as { storage: LocalImportStorage })
+      .storage;
+    const realPut = storage.put.bind(storage);
+    jest.spyOn(storage, 'put').mockImplementationOnce(async (k, bytes) => {
+      await realPut(k, bytes);
+      throw new Error('timeout after write');
+    });
+    const key = randomUUID();
+    await expect(
+      imports.createSession(userId, {
+        surface: 'app',
+        idempotencyKey: key,
+        read: () =>
+          Promise.resolve({
+            bytes: Buffer.from('<html></html>'),
+            truncated: false,
+          }),
+      }),
+    ).rejects.toMatchObject({
+      response: { code: 'import_storage_unavailable' },
+    });
+    const receipt = await db.importReceipt.findFirstOrThrow({
+      where: { userId, idempotencyKey: key },
+    });
+    expect(receipt.status).toBe('FAILED_TERMINAL');
+    expect(receipt.storageKey).not.toBeNull();
+    await new ImportProcessor(
+      db,
+      pipeline,
+      imports,
+      { add: jest.fn() } as never,
+      config,
+    ).cleanup();
+    await expect(storage.get(receipt.storageKey!)).rejects.toThrow();
+    expect(
+      (await db.importReceipt.findUniqueOrThrow({ where: { id: receipt.id } }))
+        .storageKey,
+    ).toBeNull();
   });
 
   it('leaves a claimed receipt and its file alone during cleanup', async () => {

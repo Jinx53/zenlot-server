@@ -4,6 +4,7 @@ import { Queue } from 'bullmq';
 import { createHash, randomUUID } from 'node:crypto';
 import { Prisma, importReceipt } from '../../prisma/generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { lockAccountCurrency } from '../risk/account-currency-integrity';
 import { isValidClockRule } from './domain/clock';
 import { MATCH_CURRENCY_DIFFERS, type Decision } from './domain/reconcile';
 import {
@@ -65,6 +66,9 @@ const ALLOWED_DECISIONS: Record<string, Decision[]> = {
   previously_removed: ['import', 'skip'],
   held: ['import'], // only partial closes, checked below
 };
+
+/** Advisory lock key that serializes import slot reservations globally. */
+const IMPORT_CAPACITY_LOCK = 94_000_001;
 
 @Injectable()
 export class ImportService {
@@ -145,44 +149,69 @@ export class ImportService {
     });
     if (replay) return this.replay(replay, await input.read());
 
-    const hourAgo = new Date(Date.now() - 3_600_000);
-    const [active, recent, queued] = await Promise.all([
-      this.prisma.importReceipt.count({
-        where: { userId, status: { in: ACTIVE_STATUSES } },
-      }),
-      this.prisma.importReceipt.count({
-        where: { userId, createdAt: { gte: hourAgo } },
-      }),
-      this.prisma.importReceipt.count({
-        where: { status: { in: [S.queued, S.parsing] } },
-      }),
-    ]);
-    if (active > 0)
-      throw new ImportError(HttpStatus.CONFLICT, 'import_in_progress');
-    if (recent >= this.config.uploadsPerHour) {
-      throw new ImportError(
-        HttpStatus.TOO_MANY_REQUESTS,
-        'import_rate_limited',
-        { retryAfterSeconds: 3600 },
-      );
-    }
-    if (queued >= this.config.maxQueuedReceipts) {
-      throw new ImportError(HttpStatus.TOO_MANY_REQUESTS, 'import_capacity', {
-        retryAfterSeconds: 120,
-      });
-    }
-
+    // The upload slot is reserved atomically: the per-user lock (the same
+    // user-row lock as settlement) keeps one active import per trader and the
+    // hourly limit exact; the global lock keeps the queue capacity exact. The
+    // object key is stored with the receipt before any byte is written, so a
+    // stopped upload always leaves a reference cleanup can delete.
+    const storageKey = `imports/${randomUUID()}`;
     let receipt: importReceipt;
     try {
-      receipt = await this.prisma.importReceipt.create({
-        data: {
-          userId,
-          surface: input.surface,
-          status: S.uploading,
-          idempotencyKey: input.idempotencyKey,
-          expiresAt: new Date(Date.now() + this.config.uploadTtlMs),
-        },
+      const reserved = await this.prisma.$transaction(async (tx) => {
+        await lockAccountCurrency(tx, userId);
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(${IMPORT_CAPACITY_LOCK})`;
+        const raced = await tx.importReceipt.findUnique({
+          where: {
+            userId_idempotencyKey: {
+              userId,
+              idempotencyKey: input.idempotencyKey,
+            },
+          },
+        });
+        if (raced) return { replay: raced };
+        const hourAgo = new Date(Date.now() - 3_600_000);
+        const [active, recent, queued] = await Promise.all([
+          tx.importReceipt.count({
+            where: { userId, status: { in: ACTIVE_STATUSES } },
+          }),
+          tx.importReceipt.count({
+            where: { userId, createdAt: { gte: hourAgo } },
+          }),
+          tx.importReceipt.count({
+            where: { status: { in: [S.uploading, S.queued, S.parsing] } },
+          }),
+        ]);
+        if (active > 0)
+          throw new ImportError(HttpStatus.CONFLICT, 'import_in_progress');
+        if (recent >= this.config.uploadsPerHour) {
+          throw new ImportError(
+            HttpStatus.TOO_MANY_REQUESTS,
+            'import_rate_limited',
+            { retryAfterSeconds: 3600 },
+          );
+        }
+        if (queued >= this.config.maxQueuedReceipts) {
+          throw new ImportError(
+            HttpStatus.TOO_MANY_REQUESTS,
+            'import_capacity',
+            { retryAfterSeconds: 120 },
+          );
+        }
+        const created = await tx.importReceipt.create({
+          data: {
+            userId,
+            surface: input.surface,
+            status: S.uploading,
+            idempotencyKey: input.idempotencyKey,
+            storageKey,
+            expiresAt: new Date(Date.now() + this.config.uploadTtlMs),
+          },
+        });
+        return { created };
       });
+      if (reserved.replay)
+        return this.replay(reserved.replay, await input.read());
+      receipt = reserved.created;
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -218,10 +247,11 @@ export class ImportService {
       await this.markUploadFailed(receipt.id, 'empty_file');
       throw new ImportError(HttpStatus.BAD_REQUEST, 'empty_file');
     }
-    const storageKey = `imports/${randomUUID()}`;
     try {
       await this.storage.put(storageKey, upload.bytes);
     } catch {
+      // The PUT may have stored the object anyway: the receipt keeps its key,
+      // so cleanup deletes whatever is there.
       await this.markUploadFailed(receipt.id, 'import_storage_unavailable');
       throw new ImportError(
         HttpStatus.SERVICE_UNAVAILABLE,
@@ -245,12 +275,34 @@ export class ImportService {
       where: { id: receipt.id },
     });
     if (moved.count !== 1) {
-      await this.storage.delete(storageKey).catch((error: unknown) => {
-        this.logger.warn(
-          `Could not delete an upload for a stopped receipt: ${String(error)}`,
-        );
-      });
-      return this.view(queuedReceipt);
+      // The receipt was cancelled or expired while the file was stored, and
+      // that path may already have dropped the key. Delete the object now;
+      // if that fails, put the key back (never the status) so cleanup retries.
+      const deleted = await this.storage
+        .delete(storageKey)
+        .then(() => true)
+        .catch((error: unknown) => {
+          this.logger.warn(
+            `Could not delete an upload for a stopped receipt: ${String(error)}`,
+          );
+          return false;
+        });
+      if (deleted) {
+        await this.prisma.importReceipt.updateMany({
+          where: { id: receipt.id, storageKey },
+          data: { storageKey: null, storageDeletedAt: new Date() },
+        });
+      } else {
+        await this.prisma.importReceipt.updateMany({
+          where: { id: receipt.id, storageKey: null },
+          data: { storageKey, storageDeletedAt: null },
+        });
+      }
+      return this.view(
+        await this.prisma.importReceipt.findUniqueOrThrow({
+          where: { id: receipt.id },
+        }),
+      );
     }
     await this.enqueue(IMPORT_PARSE_JOB, queuedReceipt.id);
     return this.view(queuedReceipt);
