@@ -958,6 +958,54 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
     });
   });
 
+  it('accounts for a trade you deleted when Undo recounts the receipt (review)', async () => {
+    const userId = await newUser();
+    const { html } = buildMt4Statement({ closedTrades: 2 });
+    const p = await parsed(userId, html);
+    const r = await imports.review(userId, p.receiptId, {
+      expectedVersion: p.version,
+      clockRule: { kind: 'fixed', offsetMinutes: 0 },
+      confirmClock: true,
+      confirmAccount: true,
+    });
+    await imports.confirm(userId, p.receiptId, r.version);
+    await pipeline.commit(p.receiptId);
+    const victim = await db.trade.findFirstOrThrow({
+      where: { userId, source: 'file_import' },
+    });
+    await tradeLog.deleteTrade(userId, victim.id);
+    const plan = await undo.preview(userId, p.receiptId);
+    await undo.undo(userId, p.receiptId, plan.version);
+    const { counts } = (await db.importReceipt.findUniqueOrThrow({
+      where: { id: p.receiptId },
+    })) as unknown as { counts: Record<string, number> };
+    expect(counts).toMatchObject({
+      closedTrades: 2,
+      undone: 1,
+      removedByUser: 1,
+      created: 0,
+      previouslyRemoved: 0,
+    });
+    // Every found trade lands in exactly one bucket.
+    const buckets = [
+      'ready',
+      'duplicate',
+      'conflict',
+      'possibleMatch',
+      'held',
+      'previouslyRemoved',
+      'created',
+      'linked',
+      'skipped',
+      'undone',
+      'undoConflicts',
+      'removedByUser',
+    ];
+    expect(buckets.reduce((sum, k) => sum + (counts[k] ?? 0), 0)).toBe(
+      counts.closedTrades,
+    );
+  });
+
   describe('linked trades follow the broker result (review)', () => {
     async function brokerRow(userId: string, wantLoss: boolean) {
       const { html } = buildMt4Statement({ closedTrades: 12 });
@@ -1063,7 +1111,8 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
         status: 'closed_in_loss',
         pnl: Number(n.profit),
         closedReason: null,
-        settlementState: null,
+        // The old win may already be in the balance: kept on record.
+        settlementState: 'legacy_unknown',
         settledPnl: null,
       });
       const plan = await undo.preview(userId, receiptId);
@@ -1075,6 +1124,7 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
         status: 'closed_in_profit',
         pnl: 25,
         closedReason: 'take_profit',
+        settlementState: null,
         brokerExecutionKey: null,
       });
     });
@@ -1224,8 +1274,99 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
         where: { id: manual.id },
       });
       expect(linked.status).toBe('closed_in_profit');
-      expect(linked.settlementState).toBeNull();
+      expect(linked.settlementState).toBe('legacy_unknown');
     });
+
+    it.each([
+      ['recorded unknown evidence', 'closed_in_profit', 'legacy_unknown'],
+      ['no evidence on an old settled close', 'closed_in_profit', null],
+    ])(
+      'keeps a balance review for a linked trade with %s, even at a break-even broker result (review)',
+      async (_label, status, evidence) => {
+        const userId = await newUser();
+        const { html, n } = await brokerRow(userId, true);
+        const manual = await logManual(userId, n, status, 5);
+        await db.trade.update({
+          where: { id: manual.id },
+          data: { settlementState: evidence },
+        });
+        await linkAndCommit(userId, html);
+        const linked = await db.trade.findUniqueOrThrow({
+          where: { id: manual.id },
+        });
+        expect(linked.settlementState).toBe('legacy_unknown');
+        // The broker result says break-even: the shown P/L is zero, but the
+        // old +5 may still be in the balance.
+        await db.trade.update({
+          where: { id: manual.id },
+          data: { pnl: 0, status: 'closed' },
+        });
+        const balanceBefore = await db.riskProfile.findUnique({
+          where: { userId },
+        });
+        await expect(
+          tradeLog.deleteTrade(userId, manual.id),
+        ).resolves.toMatchObject({
+          balanceReversed: false,
+          balanceReviewRequired: true,
+        });
+        expect(await db.riskProfile.findUnique({ where: { userId } })).toEqual(
+          balanceBefore,
+        );
+      },
+    );
+
+    it('restores the original result and evidence on Undo of an unproven link (review)', async () => {
+      const userId = await newUser();
+      const { html, n } = await brokerRow(userId, true);
+      const manual = await logManual(userId, n, 'closed_in_profit', 5);
+      await db.trade.update({
+        where: { id: manual.id },
+        data: { settlementState: 'legacy_unknown' },
+      });
+      const receiptId = await linkAndCommit(userId, html);
+      const plan = await undo.preview(userId, receiptId);
+      await undo.undo(userId, receiptId, plan.version);
+      expect(
+        await db.trade.findUniqueOrThrow({ where: { id: manual.id } }),
+      ).toMatchObject({
+        status: 'closed_in_profit',
+        pnl: 5,
+        settlementState: 'legacy_unknown',
+      });
+    });
+
+    it.each([
+      ['confirmed applied', 'verified_applied', 5, true],
+      ['never applied', 'verified_not_applied', null, false],
+    ])(
+      'keeps %s evidence through a link (review control)',
+      async (_label, evidence, settledPnl, reverses) => {
+        const userId = await newUser();
+        const { html, n } = await brokerRow(userId, true);
+        const manual = await logManual(userId, n, 'closed_in_profit', 5);
+        const profile = await db.riskProfile.findUnique({ where: { userId } });
+        await db.trade.update({
+          where: { id: manual.id },
+          data: {
+            settlementState: evidence,
+            settledPnl,
+            settledCurrency: settledPnl === null ? null : 'USD',
+            settledAt: settledPnl === null ? null : new Date(),
+            settledBalanceEpoch:
+              settledPnl === null ? null : (profile?.balanceEpoch ?? 0),
+          },
+        });
+        await linkAndCommit(userId, html);
+        expect(
+          (await db.trade.findUniqueOrThrow({ where: { id: manual.id } }))
+            .settlementState,
+        ).toBe(evidence);
+        const result = await tradeLog.deleteTrade(userId, manual.id);
+        expect(result).toMatchObject({ balanceReviewRequired: false });
+        expect(result.balanceReversed).toBe(reverses);
+      },
+    );
   });
 
   it('never links a match logged in another currency', async () => {

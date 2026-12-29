@@ -43,6 +43,8 @@ export interface ItemCounts {
   skipped: number;
   undone: number;
   undoConflicts: number;
+  /** Imported trades the trader deleted afterwards (not an Undo). */
+  removedByUser: number;
   ignored: Record<string, number>;
   awaitingDecision: number;
 }
@@ -175,6 +177,7 @@ export function countItems(
     skipped: 0,
     undone: 0,
     undoConflicts: 0,
+    removedByUser: 0,
     ignored: base.ignored,
     awaitingDecision: 0,
   };
@@ -217,6 +220,9 @@ export function countItems(
         break;
       case 'undo_conflict':
         counts.undoConflicts++;
+        break;
+      case 'removed_by_user':
+        counts.removedByUser++;
         break;
     }
   }

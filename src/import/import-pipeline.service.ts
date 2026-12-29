@@ -700,6 +700,11 @@ export class ImportPipelineService {
         !SETTLING_STATUSES.has(target.status) &&
         SETTLING_STATUSES.has(n.status) &&
         !isUnprovenSettlement(target);
+      // An old close that may already be in the balance keeps that on record
+      // as unknown evidence before the broker result replaces its P/L, so a
+      // later delete still asks for a balance review. Undo restores it.
+      const markUnknown =
+        target.settlementState === null && isUnprovenSettlement(target);
       const prior = {
         pnl: target.pnl,
         closedPrice: target.closedPrice,
@@ -744,6 +749,9 @@ export class ImportPipelineService {
           rMultiple: applied.rMultiple,
           ...(markNotApplied && {
             settlementState: SETTLEMENT_STATES.notApplied,
+          }),
+          ...(markUnknown && {
+            settlementState: SETTLEMENT_STATES.legacyUnknown,
           }),
         },
       });
