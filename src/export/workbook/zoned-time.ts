@@ -72,13 +72,17 @@ export function startOfLocalDay(ymd: string, zone: string): Date {
   let result = guess - offsetMs(new Date(guess), zone);
   // A second pass settles days whose midnight sits next to a DST change.
   result = guess - offsetMs(new Date(result), zone);
-  // Where clocks jump forward at midnight (e.g. America/Santiago), local
-  // midnight doesn't exist and the guess lands on the previous day. The day
-  // then starts at the first instant whose local date is `ymd`: find it by
-  // bisecting the next few hours to the minute.
-  if (localDate(new Date(result), zone) < ymd) {
-    let lo = result;
-    let hi = result + 3 * 3_600_000;
+  // At a clock change near midnight the estimate can be off by the shift:
+  // a skipped midnight (e.g. America/Santiago) lands on the previous day, a
+  // repeated one (e.g. Asia/Amman) picks the second midnight. The day starts
+  // at the first instant whose local date is `ymd`, so bisect for it to the
+  // minute within three hours either side.
+  let lo = result - 3 * 3_600_000;
+  let hi = result + 3 * 3_600_000;
+  if (
+    localDate(new Date(lo), zone) < ymd &&
+    localDate(new Date(hi), zone) >= ymd
+  ) {
     while (hi - lo > 60_000) {
       const mid = lo + Math.floor((hi - lo) / 2 / 60_000) * 60_000;
       if (localDate(new Date(mid), zone) < ymd) lo = mid;

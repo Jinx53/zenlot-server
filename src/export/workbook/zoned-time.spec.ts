@@ -51,6 +51,16 @@ describe('export zoned time', () => {
     ).toBe('2026-04-04');
   });
 
+  it('starts a day whose midnight repeats at the first midnight', () => {
+    // Jordan moved clocks back from 01:00 to 00:00 on Oct 29, 2021.
+    expect(startOfLocalDay('2021-10-29', 'Asia/Amman').toISOString()).toBe(
+      '2021-10-28T21:00:00.000Z',
+    );
+    expect(localDate(new Date('2021-10-28T20:59:00Z'), 'Asia/Amman')).toBe(
+      '2021-10-28',
+    );
+  });
+
   it('buckets an instant into its local date', () => {
     const lateEvening = new Date('2026-12-02T03:30:00Z');
     expect(localDate(lateEvening, 'America/Toronto')).toBe('2026-12-01');
@@ -86,5 +96,27 @@ describe('export zoned time', () => {
     expect(resolveTimeZone('Not/AZone')).toBe('UTC');
     expect(resolveTimeZone(null)).toBe('UTC');
     expect(resolveTimeZone('Europe/Paris')).toBe('Europe/Paris');
+  });
+
+  it('starts every day at the first minute of that local date', () => {
+    const zones = [
+      'America/Toronto',
+      'America/Santiago',
+      'America/Havana',
+      'Asia/Amman',
+      'Asia/Beirut',
+      'Europe/London',
+      'Australia/Lord_Howe',
+      'Pacific/Chatham',
+      'Asia/Kolkata',
+    ];
+    for (const zone of zones) {
+      for (let day = '2021-01-01'; day <= '2027-12-31'; day = addDays(day, 1)) {
+        const start = startOfLocalDay(day, zone);
+        expect([zone, day, localDate(start, zone)]).toEqual([zone, day, day]);
+        const before = localDate(new Date(start.getTime() - 60_000), zone);
+        expect([zone, day, before < day]).toEqual([zone, day, true]);
+      }
+    }
   });
 });
