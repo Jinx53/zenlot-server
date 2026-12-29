@@ -1,6 +1,7 @@
 import { Worker } from 'node:worker_threads';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { setFlagsFromString } from 'node:v8';
 import type { ParserLimits } from './mt4-html.parser';
 import { ParseOutcome, parseStatementBytes } from './parse-statement';
 
@@ -32,6 +33,10 @@ export function runParser(
       void worker.terminate();
       resolve(outcome);
     };
+    // A process-wide --max-old-space-size (e.g. from NODE_OPTIONS) overrides a
+    // worker's resourceLimits. Clear it so the ceiling below applies; the main
+    // thread's heap was sized at startup and keeps its own limit.
+    setFlagsFromString('--max-old-space-size=0');
     const worker = new Worker(workerFile, {
       workerData: { bytes: new Uint8Array(bytes), limits: parserLimits },
       resourceLimits: {

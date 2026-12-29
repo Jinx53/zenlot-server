@@ -1,6 +1,7 @@
 // Run after building the backend, so this exercises the actual compiled
 // worker and its production resourceLimits rather than Jest's inline path.
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
 const { existsSync } = require('node:fs');
 const { join } = require('node:path');
 const { test } = require('node:test');
@@ -180,5 +181,35 @@ test(
         code,
       });
     }
+  },
+);
+
+test(
+  'NODE_OPTIONS --max-old-space-size cannot raise the worker memory ceiling',
+  { timeout: 90_000 },
+  () => {
+    // Needs more than 128 MB but fits in 320 MB, the staging process limit.
+    const script = `
+      const v8 = require('node:v8');
+      const { runParser } = require(${JSON.stringify(join(parserDir, 'parse-runner.js'))});
+      const heapLimit = () => v8.getHeapStatistics().heap_size_limit;
+      const before = heapLimit();
+      const html =
+        '<table><tr><td>Account: 12345678</td></tr></table>' +
+        '<i></i>'.repeat(1_000_000);
+      runParser(Buffer.from(html), ${JSON.stringify(LIMITS)}).then((outcome) =>
+        console.log(
+          JSON.stringify({ outcome, mainUnchanged: heapLimit() === before }),
+        ),
+      );`;
+    const child = spawnSync(process.execPath, ['-e', script], {
+      env: { ...process.env, NODE_OPTIONS: '--max-old-space-size=320' },
+      encoding: 'utf8',
+    });
+    assert.equal(child.status, 0, child.stderr);
+    assert.deepEqual(JSON.parse(child.stdout), {
+      outcome: { ok: false, code: 'parse_memory_limit' },
+      mainUnchanged: true,
+    });
   },
 );
