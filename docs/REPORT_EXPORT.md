@@ -94,7 +94,9 @@ the trader gets a short email saying why and what to try.
   same checks as the download. Problem emails go to the account's address as
   it is when they are sent. The sweep only fails an export in the exact state
   it read.
-- **Memory is bounded.** Before reading, the database measures the full
+- **Memory is bounded.** Each export reads from one read-only, repeatable-read
+  snapshot (a transaction of up to 5 minutes), so what the database measures
+  first is exactly what the pages return. Before reading, the database measures the full
   length of every note, title and reflection the export would read, and the
   rich editor JSON blank notes would fall back to; over `EXPORT_MAX_TEXT_CHARS`
   (or four times that in JSON bytes) nothing is read. Source rows are then

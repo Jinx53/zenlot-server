@@ -869,6 +869,42 @@ describe('ExportService journal', () => {
     );
   });
 
+  it('reads the data from one read-only snapshot', async () => {
+    const { service, prisma } = setup();
+    prisma.reportExport.seed(generating());
+    await service.generate(EXPORT, false);
+    expect(prisma.$transaction).toHaveBeenCalledWith(
+      expect.any(Function),
+      expect.objectContaining({ isolationLevel: 'RepeatableRead' }),
+    );
+    expect(
+      prisma.$executeRaw.mock.calls.map((c) => (c[0] as string[]).join('')),
+    ).toContain('SET TRANSACTION READ ONLY');
+  });
+
+  it('reads and counts a rich trade note once when it shows in history and the journal', async () => {
+    const { service, prisma, storage } = setup();
+    prisma.reportExport.seed(
+      generating({ reports: ['trade_history', 'journal'] }),
+    );
+    prisma.journal.findMany.mockResolvedValue([]);
+    prisma.trade.findMany.mockImplementation(
+      tradeQueries({
+        trades: [
+          { ...trade(), id: 't1', plainText: '', reflectionPlainText: 'kept' },
+        ],
+        notes: [tradeNote({ id: 't1', reflectionPlainText: 'kept' })],
+        editorState: [{ id: 't1', editorState: richState('Shared rich note') }],
+      }),
+    );
+    await service.generate(EXPORT, false);
+    const richReads = prisma.trade.findMany.mock.calls.filter(
+      ([args]) => (args as { select: Rec }).select.editorState,
+    );
+    expect(richReads).toHaveLength(1);
+    expect(await sheetText(storage.put)).toContain('Shared rich note');
+  });
+
   it('counts closed trades of every closed status for the calendar', async () => {
     const { service, prisma } = setup();
     await service.countRows(
@@ -1336,7 +1372,9 @@ describe('ExportService file cleanup', () => {
     const store = withFiles(ctx);
     ctx.prisma.reportExport.seed(generating());
     // The upload succeeds, issuing the link fails, and so does the delete.
+    // Reading the data and recording the file succeed; issuing the link fails.
     ctx.prisma.$transaction
+      .mockImplementationOnce((cb: (tx: unknown) => unknown) => cb(ctx.prisma))
       .mockImplementationOnce((cb: (tx: unknown) => unknown) => cb(ctx.prisma))
       .mockRejectedValueOnce(new Error('db blip'));
     ctx.storage.delete.mockRejectedValueOnce(new Error('R2 down'));

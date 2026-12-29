@@ -55,15 +55,9 @@ export class LoadBudget {
   /** The database's measure of everything the export would read. */
   /** Rich state bytes about to be read, counted before they are fetched. */
   richRead = 0;
-  /** A state read twice (a trade's note for both history and journal) counts once. */
-  private readonly richSeen = new Set<string>();
 
-  checkRich(sizes: { key: string; bytes: number }[]) {
-    for (const { key, bytes } of sizes) {
-      if (this.richSeen.has(key)) continue;
-      this.richSeen.add(key);
-      this.richRead += bytes;
-    }
+  checkRich(bytes: number) {
+    this.richRead += bytes;
     if (this.richRead > this.maxRichBytes) {
       throw new SourceTooLargeError('text', this.richRead, this.maxRichBytes);
     }
@@ -183,13 +177,53 @@ type Window = { gte: Date; lt: Date };
 type RichField = 'editorState' | 'reflection';
 type Rich = { text: string; content: boolean };
 
+/** How long one export's read may hold its snapshot. */
+export const EXPORT_LOAD_TIMEOUT_MS = 5 * 60_000;
+
 /**
- * Reads what one export needs (SCRUM-101) in pages, under a LoadBudget.
- * Calendar and analytics read closed trades without any note text; rich
- * editor states are read only for rows with no plain text, a few at a time,
- * and reduced to their text straight away.
+ * Reads what one export needs (SCRUM-101) under a LoadBudget, from one
+ * read-only snapshot of the database: the measure taken first is exactly
+ * what the pages then return, so text saved while the export runs can
+ * neither slip past the budget nor change between a size check and a read.
  */
 export class ExportSource {
+  constructor(private readonly prisma: PrismaService) {}
+
+  load(
+    userId: string,
+    reports: ExportReport[],
+    window: Window,
+    budget: LoadBudget,
+  ): Promise<{ trades: ExportTrade[]; journals: ExportJournal[] }> {
+    return this.prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+        return new SnapshotReader(tx as unknown as PrismaService).load(
+          userId,
+          reports,
+          window,
+          budget,
+        );
+      },
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
+        timeout: EXPORT_LOAD_TIMEOUT_MS,
+        maxWait: 10_000,
+      },
+    );
+  }
+}
+
+/**
+ * Reads in pages inside one snapshot. Calendar and analytics read closed
+ * trades without any note text; rich editor states are read only for rows
+ * with no plain text, a few at a time, sized before they are read, reduced to
+ * their text straight away and never read twice.
+ */
+class SnapshotReader {
+  /** Rich states already reduced to text, by model, field and row. */
+  private readonly reduced = new Map<string, Rich | null>();
+
   constructor(private readonly prisma: PrismaService) {}
 
   async load(
@@ -456,20 +490,27 @@ export class ExportSource {
     const column = Prisma.raw(
       field === 'reflection' ? '"reflection"' : '"editorState"',
     );
-    for (const chunk of batches(ids, RICH_BATCH)) {
-      // Count the states' size first: the rows may have changed since the
-      // database measured them, and a state is never read past the budget.
-      const sizes = await this.prisma.$queryRaw<
-        { id: string; bytes: bigint | number | null }[]
+    const cacheKey = (id: string) => `${model}:${field}:${id}`;
+    // A state already read (a trade's note for both history and journal) is
+    // reused, never read or counted again.
+    const unread: string[] = [];
+    for (const id of ids) {
+      if (!this.reduced.has(cacheKey(id))) unread.push(id);
+      else {
+        const hit = this.reduced.get(cacheKey(id));
+        if (hit) out.set(id, hit);
+      }
+    }
+    for (const chunk of batches(unread, RICH_BATCH)) {
+      // Size the states before reading them, in the same snapshot, so no
+      // state is read past the budget.
+      const [size] = await this.prisma.$queryRaw<
+        { bytes: bigint | number | null }[]
       >`
-        SELECT "id", COALESCE(octet_length(${column}), 0) AS bytes
+        SELECT COALESCE(SUM(octet_length(${column})), 0) AS bytes
         FROM ${table} WHERE "userId" = ${userId} AND "id" IN (${Prisma.join(chunk)})`;
-      budget.checkRich(
-        (sizes ?? []).map((r) => ({
-          key: `${model}:${field}:${r.id}`,
-          bytes: Number(r.bytes ?? 0),
-        })),
-      );
+      budget.checkRich(Number(size?.bytes ?? 0));
+      for (const id of chunk) this.reduced.set(cacheKey(id), null);
       const rows: { id: string; state: string | null }[] =
         model === 'journal'
           ? (
@@ -504,13 +545,15 @@ export class ExportSource {
                 })
               ).map((r) => ({ id: r.id, state: r.reflection }));
       for (const row of rows) {
-        out.set(row.id, {
+        const rich = {
           text: budget.text(editorStateText(row.state)) ?? '',
           content:
             field === 'editorState'
               ? hasTradeOwnedNote({ editorState: row.state })
               : !!row.state,
-        });
+        };
+        this.reduced.set(cacheKey(row.id), rich);
+        out.set(row.id, rich);
       }
     }
     return out;

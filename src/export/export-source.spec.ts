@@ -18,13 +18,11 @@ describe('export source text rules', () => {
     expect(new RegExp(BLANK_TEXT_PATTERN).test('\u2028')).toBe(true);
   });
 
-  it('refuses rich states past the byte budget before they are read, counting each once', () => {
+  it('refuses rich states past the byte budget before they are read', () => {
     const budget = new LoadBudget(1_000, 100);
-    budget.checkRich([{ key: 'trade:editorState:a', bytes: 300 }]);
-    // The same trade note read again for the journal doesn't count twice.
-    budget.checkRich([{ key: 'trade:editorState:a', bytes: 300 }]);
-    expect(() =>
-      budget.checkRich([{ key: 'journal:editorState:b', bytes: 101 }]),
-    ).toThrow(expect.objectContaining({ reason: 'text', limit: 400 }));
+    budget.checkRich(300);
+    expect(() => budget.checkRich(101)).toThrow(
+      expect.objectContaining({ reason: 'text', limit: 400 }),
+    );
   });
 });

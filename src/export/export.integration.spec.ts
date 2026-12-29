@@ -380,6 +380,13 @@ integration('Report export against PostgreSQL (SCRUM-101)', () => {
         status: S.queued,
       },
     });
+  /** A rich editor state holding `text`. */
+  const richState = (text: string) =>
+    JSON.stringify({
+      root: {
+        children: [{ type: 'paragraph', children: [{ type: 'text', text }] }],
+      },
+    });
   /** A rich editor state of about `bytes` bytes, holding very little text. */
   const bigState = (bytes: number) =>
     JSON.stringify({
@@ -421,7 +428,100 @@ integration('Report export against PostgreSQL (SCRUM-101)', () => {
     });
   });
 
-  it('refuses a rich state that grew after the database measured it, before reading it', async () => {
+  /**
+   * Runs `write` from another connection, once, right after the export's own
+   * read query whose SQL contains `after`, inside its snapshot.
+   */
+  const writeDuring = (after: string, write: () => Promise<unknown>) => {
+    const real = db.$transaction.bind(db) as (
+      ...a: unknown[]
+    ) => Promise<unknown>;
+    let done = false;
+    return jest.spyOn(db, '$transaction').mockImplementationOnce(((
+      fn: (tx: unknown) => Promise<unknown>,
+      opts: unknown,
+    ) =>
+      real(
+        (tx: Record<string, unknown>) =>
+          fn(
+            new Proxy(tx, {
+              get(target, prop, receiver) {
+                const value = Reflect.get(target, prop, receiver) as unknown;
+                if (prop !== '$queryRaw' || typeof value !== 'function')
+                  return value;
+                return async (...args: unknown[]) => {
+                  const rows = await (
+                    value as (...a: unknown[]) => Promise<unknown>
+                  ).apply(target, args);
+                  const sql = args[0] as { strings?: string[] } | string[];
+                  const text = Array.isArray(sql)
+                    ? sql.join('')
+                    : String(sql?.strings?.join('') ?? '');
+                  if (!done && text.includes(after)) {
+                    done = true;
+                    await write();
+                  }
+                  return rows;
+                };
+              },
+            }),
+          ),
+        opts,
+      )) as never);
+  };
+
+  /** The text of every cell of the stored workbook. */
+  const storedText = async (put: jest.Mock) => {
+    const wb = new Workbook();
+    await wb.xlsx.load(put.mock.calls[0][1] as ArrayBuffer);
+    const values: string[] = [];
+    wb.eachSheet((sheet) =>
+      sheet.eachRow((row) =>
+        row.eachCell((cell) => values.push(String(cell.text ?? ''))),
+      ),
+    );
+    return values;
+  };
+
+  it('reads a rich state as it was when sized, even if it grows before it is read', async () => {
+    const user = await makeUser();
+    const note = await db.journal.create({
+      data: {
+        userId: user.id,
+        symbol: 'EURUSD',
+        title: 'T',
+        tags: [],
+        plainText: '',
+        editorState: richState('Small note'),
+      },
+    });
+    const row = await textExport(user.id);
+    // 100 characters allows 400 bytes of rich state: enough for the small one.
+    const { service, storage } = build(config({ maxTextChars: 100 }));
+    // Right after the batch is sized, another connection saves a 50 KB state.
+    const spy = writeDuring('SUM(octet_length(', () =>
+      db.journal.update({
+        where: { id: note.id },
+        data: { editorState: bigState(50_000) },
+      }),
+    );
+    await service.generate(row.id, false);
+    spy.mockRestore();
+    expect(
+      (await db.journal.findUniqueOrThrow({ where: { id: note.id } }))
+        .editorState!.length,
+    ).toBeGreaterThan(50_000);
+    expect(
+      (await db.reportExport.findUniqueOrThrow({ where: { id: row.id } }))
+        .status,
+    ).toBe(S.sent);
+    // The file holds the state that was sized, not the one saved meanwhile.
+    const text = await storedText(storage.put);
+    expect(text).toContain('Small note');
+    expect(text.join('').length).toBeLessThan(5_000);
+  });
+
+  it('reads plain text as it was when measured, even if it grows during the export', async () => {
     const user = await makeUser();
     const note = await db.journal.create({
       data: {
@@ -433,29 +533,23 @@ integration('Report export against PostgreSQL (SCRUM-101)', () => {
       },
     });
     const row = await textExport(user.id);
-    const { service, storage } = build(config({ maxTextChars: 100 }));
-    const realFindMany = db.journal.findMany.bind(db.journal);
-    const reads = jest
-      .spyOn(db.journal, 'findMany')
-      // The note is emptied and given a large state while the page loads.
-      .mockImplementationOnce((async (args: unknown) => {
-        const rows = (await realFindMany(args as never)) as {
-          plainText: string | null;
-        }[];
-        await db.journal.update({
-          where: { id: note.id },
-          data: { plainText: '', editorState: bigState(50_000) },
-        });
-        return rows.map((r) => ({ ...r, plainText: '' }));
-      }) as never);
+    const { service, storage } = build(config({ maxTextChars: 1_000 }));
+    // Right after the first measure, the note grows to 50,000 characters.
+    const spy = writeDuring('length("plainText")', () =>
+      db.journal.update({
+        where: { id: note.id },
+        data: { plainText: 'y'.repeat(50_000) },
+      }),
+    );
     await service.generate(row.id, false);
-    // Only the page was read; the state never was.
-    expect(reads).toHaveBeenCalledTimes(1);
-    reads.mockRestore();
-    expect(storage.put).not.toHaveBeenCalled();
+    spy.mockRestore();
     expect(
-      await db.reportExport.findUnique({ where: { id: row.id } }),
-    ).toMatchObject({ status: S.tooLarge, tooLargeReason: 'text' });
+      (await db.reportExport.findUniqueOrThrow({ where: { id: row.id } }))
+        .status,
+    ).toBe(S.sent);
+    const text = await storedText(storage.put);
+    expect(text).toContain('hello');
+    expect(text.some((t) => t.includes('yyyy'))).toBe(false);
   });
 
   it('agrees with JavaScript on which text is blank', async () => {
