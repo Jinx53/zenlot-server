@@ -1,5 +1,7 @@
 import {
   NOT_APPLIED_EVIDENCE,
+  UNKNOWN_EVIDENCE,
+  closeNeedsReconciliation,
   recordAppliedSettlement,
 } from '../risk/settlement-evidence';
 import {
@@ -278,9 +280,17 @@ export class TradeAutoCloseService implements OnModuleInit {
     const occurredAt = new Date();
     const settlement = await this.prisma.$transaction(async (tx) => {
       const { accountCurrency } = await lockAccountCurrency(tx, trade.userId);
+      // An open trade that may already have settled once closes without
+      // settling again; its balance goes to review instead.
+      const reconcile = await closeNeedsReconciliation(
+        tx,
+        trade.id,
+        trade.userId,
+      );
       const balanceReviewRequired =
+        reconcile ||
         canonicalAccountCurrency(accountCurrency) !==
-        canonicalAccountCurrency(trade.accountCurrency);
+          canonicalAccountCurrency(trade.accountCurrency);
       const { count } = await tx.trade.updateMany({
         where: { id: trade.id, status: 'open' },
         data: {
@@ -293,7 +303,7 @@ export class TradeAutoCloseService implements OnModuleInit {
           pnl,
           rMultiple,
           balanceReviewRequired,
-          ...NOT_APPLIED_EVIDENCE,
+          ...(reconcile ? UNKNOWN_EVIDENCE : NOT_APPLIED_EVIDENCE),
         },
       });
       if (count === 0) {

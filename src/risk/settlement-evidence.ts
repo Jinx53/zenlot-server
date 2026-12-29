@@ -42,6 +42,60 @@ export const NOT_APPLIED_EVIDENCE = {
   settledBalanceEpoch: null,
 } as const;
 
+/** Evidence written when a close must not settle because an earlier settlement may already be in the balance. */
+export const UNKNOWN_EVIDENCE = {
+  settlementState: SETTLEMENT_STATES.legacyUnknown,
+  settledPnl: null,
+  settledCurrency: null,
+  settledAt: null,
+  settledBalanceEpoch: null,
+} as const;
+
+/**
+ * Whether an open trade may already have settled once (SCRUM-94). The
+ * previous release let a settled trade be relabelled neutral and reopened,
+ * keeping its result and close time, and a stale edit there could overwrite
+ * the status; such a row is open again with no evidence or with unknown
+ * evidence. A trade reopened by this release has its result cleared, so a
+ * new open trade never matches.
+ */
+export function mayHaveSettledBefore(open: {
+  settlementState: string | null;
+  settledPnl: unknown;
+  pnl: number | null;
+  closedAt: Date | null;
+}): boolean {
+  return (
+    open.settlementState === SETTLEMENT_STATES.applied ||
+    open.settlementState === SETTLEMENT_STATES.legacyUnknown ||
+    open.settledPnl !== null ||
+    open.closedAt !== null ||
+    (open.pnl !== null && open.pnl !== 0)
+  );
+}
+
+/**
+ * Read under the account lock, before a close claims the row: when the open
+ * trade may have settled before, the close records the result but leaves the
+ * balance alone and asks for a balance review.
+ */
+export async function closeNeedsReconciliation(
+  tx: Prisma.TransactionClient,
+  tradeId: string,
+  userId: string,
+): Promise<boolean> {
+  const open = await tx.trade.findFirst({
+    where: { id: tradeId, userId, status: 'open' },
+    select: {
+      settlementState: true,
+      settledPnl: true,
+      pnl: true,
+      closedAt: true,
+    },
+  });
+  return !!open && mayHaveSettledBefore(open);
+}
+
 /** Writes verified evidence after a successful settlement. A missing result
  * (no risk profile) leaves the claim's `verified_not_applied` evidence. */
 export async function recordAppliedSettlement(

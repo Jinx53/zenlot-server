@@ -363,6 +363,79 @@ integration('settlement evidence with disposable PostgreSQL (SCRUM-94)', () => {
       expect((await snapshot(tradeId)).status).toBe('closed');
     });
 
+    it.each([
+      ['no evidence', null],
+      ['unknown evidence', 'legacy_unknown'],
+    ])(
+      'closes an old-release reopened trade with %s for balance review, never settling again (review)',
+      async (_label, evidence) => {
+        const { userId, tradeId } = await setup();
+        // The previous release settled +100, relabelled the trade neutral and
+        // reopened it, keeping its result and close time.
+        await db.trade.update({
+          where: { id: tradeId },
+          data: {
+            status: 'open',
+            pnl: 100,
+            closedAt: new Date(Date.now() - 3_600_000),
+            settlementState: evidence,
+          },
+        });
+        await db.riskProfile.update({
+          where: { userId },
+          data: { accountBalance: 10100 },
+        });
+        const closed = await service.closeTrade(userId, tradeId, 1.105);
+        expect(closed).toMatchObject({
+          status: 'closed_in_profit',
+          balanceReviewRequired: true,
+          settlementState: 'legacy_unknown',
+        });
+        expect((await balance(userId)).profile).toBe(10100);
+        // Deleting it asks for review too; nothing is reversed.
+        await expect(
+          service.deleteTrade(userId, tradeId),
+        ).resolves.toMatchObject({
+          balanceReversed: false,
+          balanceReviewRequired: true,
+        });
+        expect((await balance(userId)).profile).toBe(10100);
+      },
+    );
+
+    it('closes the same kind of trade through the status menu without settling (review)', async () => {
+      const { userId, tradeId } = await setup();
+      await db.trade.update({
+        where: { id: tradeId },
+        data: { status: 'open', pnl: 100, closedAt: new Date() },
+      });
+      const closed = await trades().updateForUser(tradeId, userId, {
+        status: 'closed_in_profit',
+        closedPrice: 1.105,
+      } as never);
+      expect(closed).toMatchObject({
+        balanceReviewRequired: true,
+        settlementState: 'legacy_unknown',
+      });
+      expect((await balance(userId)).profile).toBe(10000);
+    });
+
+    it('settles a trade reopened by this release once it closes again (review)', async () => {
+      const { userId, tradeId } = await setup();
+      const svc = trades();
+      await svc.updateForUser(tradeId, userId, { status: 'closed' } as never);
+      const reopened = await svc.updateForUser(tradeId, userId, {
+        status: 'open',
+      } as never);
+      expect(reopened).toMatchObject({ pnl: null, closedAt: null });
+      const closed = await service.closeTrade(userId, tradeId, 1.105);
+      expect(closed).toMatchObject({
+        balanceReviewRequired: false,
+        settlementState: 'verified_applied',
+      });
+      expect((await balance(userId)).profile).toBe(10100);
+    });
+
     it('still reopens a neutral close that applied nothing', async () => {
       const { userId, tradeId } = await setup();
       const svc = trades();
