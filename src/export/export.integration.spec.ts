@@ -1,0 +1,284 @@
+import { PrismaPg } from '@prisma/adapter-pg';
+import type { Queue } from 'bullmq';
+import { randomUUID } from 'node:crypto';
+import { PrismaClient } from '../../prisma/generated/prisma/client';
+import type { EmailService } from '../email/email.service';
+import type { PrismaService } from '../prisma/prisma.service';
+import type { ExportConfig } from './export.config';
+import { EXPORT_STATUS as S } from './export.constants';
+import { ExportService } from './export.service';
+import { signExportToken } from './export-token';
+import type { ExportStorage } from './storage/export-storage';
+
+const dbUrl = process.env.EXPORT_TEST_DB_URL ?? '';
+// Only ever against an explicitly disposable local database.
+const integration =
+  process.env.EXPORT_INTEGRATION === '1' &&
+  /^postgresql:\/\/scrum101:[^@]+@127\.0\.0\.1:\d+\/scrum101$/.test(dbUrl)
+    ? describe
+    : describe.skip;
+
+const SECRET = 's'.repeat(40);
+
+const config = (overrides: Partial<ExportConfig> = {}): ExportConfig => ({
+  enabled: true,
+  maxRows: 1_000,
+  maxBytes: 5 * 1024 * 1024,
+  maxTextChars: 1_000_000,
+  maxRangeDays: 400,
+  requestsPerHour: 100,
+  maxQueued: 5,
+  linkSecret: SECRET,
+  publicBaseUrl: 'https://api.zenlot.net',
+  downloadUrlTtlSeconds: 300,
+  ...overrides,
+});
+
+function gate() {
+  let open!: () => void;
+  const opened = new Promise<void>((resolve) => (open = resolve));
+  return { opened, open };
+}
+
+const until = async (check: () => boolean) => {
+  while (!check()) await new Promise((r) => setTimeout(r, 5));
+};
+
+integration('Report export against PostgreSQL (SCRUM-101)', () => {
+  const db = new PrismaClient({
+    adapter: new PrismaPg({
+      connectionString: dbUrl || 'postgresql://invalid@127.0.0.1:1/invalid',
+      max: 20,
+    }),
+  });
+  const users: string[] = [];
+
+  const makeUser = async () => {
+    const row = await db.user.create({
+      data: {
+        email: `scrum101-${randomUUID()}@example.invalid`,
+        password: 'synthetic-only',
+        fname: 'Synthetic',
+        lname: 'Export QA',
+        language: 'en',
+        emailVerified: true,
+        timezone: 'UTC',
+        accountCurrency: 'USD',
+        role: 'trader',
+        tags: [],
+        rules: {},
+      },
+    });
+    users.push(row.id);
+    return row;
+  };
+
+  const build = (cfg = config()) => {
+    const storage = {
+      put: jest.fn().mockResolvedValue(undefined),
+      delete: jest.fn().mockResolvedValue(undefined),
+      signedDownloadUrl: jest
+        .fn()
+        .mockResolvedValue('https://r2.example/signed'),
+      read: jest.fn(),
+      healthy: jest.fn().mockResolvedValue(true),
+    };
+    const email = {
+      sendReportExportReady: jest.fn().mockResolvedValue(true),
+      sendReportExportProblem: jest.fn().mockResolvedValue(true),
+      supportAddress: jest.fn().mockReturnValue('support@zenlot.net'),
+    };
+    const queue = { add: jest.fn().mockResolvedValue({}) };
+    const service = new ExportService(
+      db as unknown as PrismaService,
+      storage as unknown as ExportStorage,
+      email as unknown as EmailService,
+      queue as unknown as Queue,
+      cfg,
+    );
+    return { service, storage, email, queue };
+  };
+
+  const today = new Date().toISOString().slice(0, 10);
+  const dto = {
+    reports: ['trade_history' as const],
+    from: today,
+    to: today,
+  };
+
+  const queuedExport = async (userId: string) =>
+    db.reportExport.create({
+      data: {
+        userId,
+        reports: ['trade_history'],
+        fromDate: today,
+        toDate: today,
+        timeZone: 'UTC',
+        language: 'en',
+        status: S.queued,
+      },
+    });
+
+  afterEach(async () => {
+    await db.reportExport.deleteMany({ where: { userId: { in: users } } });
+  });
+
+  afterAll(async () => {
+    await db.user.deleteMany({ where: { id: { in: users } } });
+    await db.$disconnect();
+  });
+
+  it('never admits more than the global cap under simultaneous requests', async () => {
+    const people = await Promise.all(Array.from({ length: 25 }, makeUser));
+    const { service } = build(config({ maxQueued: 5 }));
+    const results = await Promise.allSettled(
+      people.map((u) => service.request(u.id, dto)),
+    );
+    const admitted = results.filter((r) => r.status === 'fulfilled');
+    const refused = results.filter(
+      (r) =>
+        r.status === 'rejected' &&
+        (r.reason as { response?: { code?: string } }).response?.code ===
+          'export_capacity',
+    );
+    expect(admitted).toHaveLength(5);
+    expect(refused).toHaveLength(20);
+    expect(
+      await db.reportExport.count({
+        where: { userId: { in: users }, status: S.queued },
+      }),
+    ).toBe(5);
+  });
+
+  it('lets only the newest of two overlapping attempts publish or send', async () => {
+    const user = await makeUser();
+    const row = await queuedExport(user.id);
+    const { service, storage, email } = build();
+    const paused = gate();
+    storage.put.mockImplementationOnce(() => paused.opened);
+
+    const stale = service.generate(row.id, false);
+    await until(() => storage.put.mock.calls.length > 0);
+    await service.generate(row.id, false);
+    paused.open();
+    await stale;
+
+    const [staleKey] = storage.put.mock.calls[0] as [string];
+    const [currentKey] = storage.put.mock.calls[1] as [string];
+    expect(email.sendReportExportReady).toHaveBeenCalledTimes(1);
+    expect(storage.delete).toHaveBeenCalledWith(staleKey);
+    expect(storage.delete).not.toHaveBeenCalledWith(currentKey);
+    expect(
+      await db.reportExport.findUnique({ where: { id: row.id } }),
+    ).toMatchObject({
+      status: S.sent,
+      objectKey: currentKey,
+      attempts: 2,
+    });
+  });
+
+  it('keeps a sweep failure final when the attempt it failed resumes', async () => {
+    const user = await makeUser();
+    const row = await queuedExport(user.id);
+    const { service, storage, email } = build();
+    const paused = gate();
+    storage.put.mockImplementationOnce(() => paused.opened);
+    const attempt = service.generate(row.id, false);
+    await until(() => storage.put.mock.calls.length > 0);
+    await service.sweep(new Date(Date.now() + 31 * 60_000));
+    paused.open();
+    await attempt;
+    expect(email.sendReportExportReady).not.toHaveBeenCalled();
+    expect(
+      (await db.reportExport.findUnique({ where: { id: row.id } }))?.status,
+    ).toBe(S.failed);
+  });
+
+  it('waits for an email change in progress and sends to the new address', async () => {
+    const user = await makeUser();
+    const row = await queuedExport(user.id);
+    const { service, storage, email } = build();
+    const paused = gate();
+    storage.put.mockImplementationOnce(() => paused.opened);
+    const attempt = service.generate(row.id, false);
+    await until(() => storage.put.mock.calls.length > 0);
+
+    // The account's email changes in a transaction that is still open when
+    // the worker tries to issue the link.
+    const changed = gate();
+    const commit = gate();
+    const change = db.$transaction(
+      async (tx) => {
+        await tx.user.update({
+          where: { id: user.id },
+          data: { email: `new-${user.email}` },
+        });
+        changed.open();
+        await commit.opened;
+      },
+      { timeout: 20_000 },
+    );
+    await changed.opened;
+    paused.open();
+    // The worker is now blocked on the account row; nothing is sent yet.
+    await new Promise((r) => setTimeout(r, 300));
+    expect(email.sendReportExportReady).not.toHaveBeenCalled();
+    commit.open();
+    await change;
+    await attempt;
+
+    expect(email.sendReportExportReady).toHaveBeenCalledTimes(1);
+    expect(email.sendReportExportReady.mock.calls[0][0]).toBe(
+      `new-${user.email}`,
+    );
+  });
+
+  it('sends nothing when deletion is scheduled while the file is built', async () => {
+    const user = await makeUser();
+    const row = await queuedExport(user.id);
+    const { service, storage, email } = build();
+    const paused = gate();
+    storage.put.mockImplementationOnce(() => paused.opened);
+    const attempt = service.generate(row.id, false);
+    await until(() => storage.put.mock.calls.length > 0);
+    await db.user.update({
+      where: { id: user.id },
+      data: { deletedAt: new Date() },
+    });
+    paused.open();
+    await attempt;
+    expect(email.sendReportExportReady).not.toHaveBeenCalled();
+    expect(
+      await db.reportExport.findUnique({ where: { id: row.id } }),
+    ).toMatchObject({
+      status: S.failed,
+      errorCode: 'export_not_allowed',
+      publishedAt: null,
+    });
+  });
+
+  it('revokes an issued link once the account email changes', async () => {
+    const user = await makeUser();
+    const row = await queuedExport(user.id);
+    const { service, storage } = build();
+    await service.generate(row.id, false);
+    const sent = await db.reportExport.findUniqueOrThrow({
+      where: { id: row.id },
+    });
+    const token = signExportToken(SECRET, row.id, sent.expiresAt!);
+    expect(await service.download(token)).toMatchObject({ kind: 'redirect' });
+
+    await db.user.update({
+      where: { id: user.id },
+      data: { email: `changed-${user.email}` },
+    });
+    expect(await service.download(token)).toMatchObject({
+      kind: 'page',
+      page: 'expired',
+    });
+    expect(storage.delete).toHaveBeenCalledWith(sent.objectKey);
+    expect(
+      (await db.reportExport.findUnique({ where: { id: row.id } }))?.status,
+    ).toBe(S.expired);
+  });
+});

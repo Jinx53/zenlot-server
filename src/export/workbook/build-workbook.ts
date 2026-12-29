@@ -1,4 +1,5 @@
-import { Workbook, type Worksheet } from 'exceljs';
+import { stream, type Row, type Workbook, type Worksheet } from 'exceljs';
+import { PassThrough } from 'node:stream';
 import type { SupportedLanguage } from '../../utils/locale.util';
 import type { ExportReport } from '../export.constants';
 import {
@@ -21,6 +22,14 @@ export interface WorkbookInput {
   journals: ExportJournal[];
 }
 
+/** Thrown when the file grows past its size limit while being written. */
+export class WorkbookTooLargeError extends Error {
+  constructor() {
+    super('Workbook exceeds its size limit');
+    this.name = 'WorkbookTooLargeError';
+  }
+}
+
 /** Excel refuses longer cell text. */
 const MAX_CELL_CHARS = 32_767;
 const DATE_TIME = 'yyyy-mm-dd hh:mm';
@@ -40,8 +49,23 @@ export function cellText(value: string | null | undefined): string {
     : clean;
 }
 
-function header(sheet: Worksheet, columns: { title: string; width: number }[]) {
-  sheet.columns = columns.map((c) => ({ header: c.title, width: c.width }));
+type Column = { title: string; width: number; numFmt?: string };
+
+/**
+ * A sheet whose rows are written out as they are added, so a large export
+ * never holds the whole workbook in memory. Formats live on the columns,
+ * which must be set before any row.
+ */
+function addSheet(wb: Workbook, name: string, columns?: Column[]): Worksheet {
+  const sheet = wb.addWorksheet(name, {
+    views: columns ? [{ state: 'frozen', ySplit: 1 }] : [],
+  });
+  if (!columns) return sheet;
+  sheet.columns = columns.map((c) => ({
+    header: c.title,
+    width: c.width,
+    style: c.numFmt ? { numFmt: c.numFmt } : {},
+  }));
   const row = sheet.getRow(1);
   row.font = { bold: true };
   row.fill = {
@@ -49,11 +73,22 @@ function header(sheet: Worksheet, columns: { title: string; width: number }[]) {
     pattern: 'solid',
     fgColor: { argb: 'FFEDF5FF' },
   };
-  sheet.views = [{ state: 'frozen', ySplit: 1 }];
+  row.commit();
+  return sheet;
 }
 
-function emptyNote(sheet: Worksheet, text: string) {
-  if (sheet.rowCount <= 1) sheet.addRow([text]).font = { italic: true };
+/** Adds and writes out one row. */
+function put(sheet: Worksheet, values: unknown[], style?: (row: Row) => void) {
+  const row = sheet.addRow(values);
+  style?.(row);
+  row.commit();
+}
+
+function finishSheet(sheet: Worksheet, rows: number, emptyText: string) {
+  if (rows === 0) {
+    put(sheet, [emptyText], (row) => (row.font = { italic: true }));
+  }
+  sheet.commit();
 }
 
 function statusLabel(s: SheetStrings, status: string): string {
@@ -65,10 +100,9 @@ function statusLabel(s: SheetStrings, status: string): string {
 
 function tradeSheet(wb: Workbook, s: SheetStrings, input: WorkbookInput) {
   const t = s.trade;
-  const sheet = wb.addWorksheet(s.sheets.trade_history);
-  header(sheet, [
-    { title: t.opened, width: 17 },
-    { title: t.closed, width: 17 },
+  const sheet = addSheet(wb, s.sheets.trade_history, [
+    { title: t.opened, width: 17, numFmt: DATE_TIME },
+    { title: t.closed, width: 17, numFmt: DATE_TIME },
     { title: t.symbol, width: 11 },
     { title: t.side, width: 8 },
     { title: t.lot, width: 9 },
@@ -79,7 +113,7 @@ function tradeSheet(wb: Workbook, s: SheetStrings, input: WorkbookInput) {
     { title: t.status, width: 9 },
     { title: t.pips, width: 8 },
     { title: t.rr, width: 7 },
-    { title: t.pnl, width: 12 },
+    { title: t.pnl, width: 12, numFmt: MONEY },
     { title: t.currency, width: 9 },
     { title: t.source, width: 12 },
     { title: t.tags, width: 20 },
@@ -88,7 +122,7 @@ function tradeSheet(wb: Workbook, s: SheetStrings, input: WorkbookInput) {
   ]);
   for (const trade of input.trades) {
     const side = trade.execution?.toLowerCase();
-    sheet.addRow([
+    put(sheet, [
       excelLocalDate(trade.createdAt, input.timeZone),
       excelLocalDate(trade.closedAt, input.timeZone),
       cellText(trade.symbol),
@@ -111,19 +145,15 @@ function tradeSheet(wb: Workbook, s: SheetStrings, input: WorkbookInput) {
       cellText(trade.reflectionPlainText),
     ]);
   }
-  sheet.getColumn(1).numFmt = DATE_TIME;
-  sheet.getColumn(2).numFmt = DATE_TIME;
-  sheet.getColumn(13).numFmt = MONEY;
-  emptyNote(sheet, s.emptySheet);
+  finishSheet(sheet, input.trades.length, s.emptySheet);
 }
 
 function journalSheet(wb: Workbook, s: SheetStrings, input: WorkbookInput) {
   const j = s.journal;
   const yesNo = (v: boolean | null) => (v ? s.yes : s.no);
-  const sheet = wb.addWorksheet(s.sheets.journal);
-  header(sheet, [
-    { title: j.created, width: 17 },
-    { title: j.updated, width: 17 },
+  const sheet = addSheet(wb, s.sheets.journal, [
+    { title: j.created, width: 17, numFmt: DATE_TIME },
+    { title: j.updated, width: 17, numFmt: DATE_TIME },
     { title: j.symbol, width: 11 },
     { title: j.title, width: 28 },
     { title: j.linkedTrade, width: 12 },
@@ -135,7 +165,7 @@ function journalSheet(wb: Workbook, s: SheetStrings, input: WorkbookInput) {
     { title: j.reflection, width: 40 },
   ]);
   for (const entry of input.journals) {
-    sheet.addRow([
+    put(sheet, [
       excelLocalDate(entry.createdAt, input.timeZone),
       excelLocalDate(entry.updatedAt, input.timeZone),
       cellText(entry.symbol),
@@ -149,30 +179,24 @@ function journalSheet(wb: Workbook, s: SheetStrings, input: WorkbookInput) {
       cellText(entry.reflectionPlainText),
     ]);
   }
-  sheet.getColumn(1).numFmt = DATE_TIME;
-  sheet.getColumn(2).numFmt = DATE_TIME;
-  emptyNote(sheet, s.emptySheet);
+  finishSheet(sheet, input.journals.length, s.emptySheet);
 }
 
 function calendarSheet(wb: Workbook, s: SheetStrings, input: WorkbookInput) {
   const c = s.calendar;
-  const sheet = wb.addWorksheet(s.sheets.calendar);
-  header(sheet, [
+  const sheet = addSheet(wb, s.sheets.calendar, [
     { title: c.date, width: 12 },
     { title: c.currency, width: 9 },
     { title: c.closedTrades, width: 13 },
     { title: c.wins, width: 8 },
     { title: c.losses, width: 8 },
     { title: c.breakEven, width: 11 },
-    { title: c.netPnl, width: 12 },
+    { title: c.netPnl, width: 12, numFmt: MONEY },
     { title: c.pnlNotRecorded, width: 16 },
   ]);
-  for (const row of buildCalendarRows(
-    input.trades,
-    input.timeZone,
-    input.range,
-  )) {
-    sheet.addRow([
+  const rows = buildCalendarRows(input.trades, input.timeZone, input.range);
+  for (const row of rows) {
+    put(sheet, [
       row.date,
       row.currency ?? s.notRecorded,
       row.closedTrades,
@@ -183,8 +207,7 @@ function calendarSheet(wb: Workbook, s: SheetStrings, input: WorkbookInput) {
       row.pnlNotRecorded,
     ]);
   }
-  sheet.getColumn(7).numFmt = MONEY;
-  emptyNote(sheet, s.emptySheet);
+  finishSheet(sheet, rows.length, s.emptySheet);
 }
 
 function statsCells(row: StatsRow) {
@@ -208,7 +231,7 @@ function statsCells(row: StatsRow) {
 
 function analyticsSheet(wb: Workbook, s: SheetStrings, input: WorkbookInput) {
   const a = s.analytics;
-  const sheet = wb.addWorksheet(s.sheets.analytics);
+  const sheet = addSheet(wb, s.sheets.analytics);
   const { summary, bySymbol } = buildAnalytics(
     input.trades,
     input.timeZone,
@@ -236,38 +259,37 @@ function analyticsSheet(wb: Workbook, s: SheetStrings, input: WorkbookInput) {
     ...statTitles.map(() => ({ width: 13 })),
   ];
   const section = (title: string, heads: string[]) => {
-    sheet.addRow([title]).font = { bold: true, size: 13 };
-    const head = sheet.addRow(heads);
-    head.font = { bold: true };
-    head.fill = {
-      type: 'pattern',
-      pattern: 'solid',
-      fgColor: { argb: 'FFEDF5FF' },
-    };
+    put(sheet, [title], (row) => (row.font = { bold: true, size: 13 }));
+    put(sheet, heads, (row) => {
+      row.font = { bold: true };
+      row.fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: 'FFEDF5FF' },
+      };
+    });
   };
-  const format = (rowNumber: number, offset: number) => {
-    const row = sheet.getRow(rowNumber);
+  const format = (offset: number) => (row: Row) => {
     row.getCell(offset + 4).numFmt = '0.0%';
     for (const i of [5, 6, 7, 9, 10, 11, 12]) {
       row.getCell(offset + i).numFmt = MONEY;
     }
   };
   if (!summary.length) {
-    sheet.addRow([a.empty]).font = { italic: true };
+    put(sheet, [a.empty], (row) => (row.font = { italic: true }));
+    sheet.commit();
     return;
   }
   section(a.summaryTitle, [a.currency, ...statTitles]);
   for (const row of summary) {
-    format(sheet.addRow([row.currency, ...statsCells(row)]).number, 1);
+    put(sheet, [row.currency, ...statsCells(row)], format(1));
   }
-  sheet.addRow([]);
+  put(sheet, []);
   section(a.bySymbolTitle, [a.symbol, a.currency, ...statTitles]);
   for (const row of bySymbol) {
-    format(
-      sheet.addRow([row.symbol, row.currency, ...statsCells(row)]).number,
-      2,
-    );
+    put(sheet, [row.symbol, row.currency, ...statsCells(row)], format(2));
   }
+  sheet.commit();
 }
 
 const BUILDERS: Record<
@@ -288,14 +310,45 @@ const ORDER: ExportReport[] = [
   'analytics',
 ];
 
-/** One .xlsx with a sheet per chosen report (SCRUM-101). */
-export async function buildWorkbook(input: WorkbookInput): Promise<Buffer> {
+/**
+ * One .xlsx with a sheet per chosen report (SCRUM-101). Rows are streamed
+ * into the zip as they are written, and writing stops with
+ * WorkbookTooLargeError as soon as the file passes `maxBytes`.
+ */
+export async function buildWorkbook(
+  input: WorkbookInput,
+  maxBytes = Number.POSITIVE_INFINITY,
+): Promise<Buffer> {
   const strings = SHEET_STRINGS[input.language];
-  const wb = new Workbook();
+  const out = new PassThrough();
+  const chunks: Buffer[] = [];
+  let size = 0;
+  let tooLarge = false;
+  out.on('data', (chunk: Buffer) => {
+    size += chunk.length;
+    if (size > maxBytes) {
+      tooLarge = true;
+      chunks.length = 0;
+    }
+    if (!tooLarge) chunks.push(chunk);
+  });
+  const ended = new Promise<void>((resolve, reject) => {
+    out.on('end', resolve);
+    out.on('error', reject);
+  });
+  const wb = new stream.xlsx.WorkbookWriter({
+    stream: out,
+    useStyles: true,
+    useSharedStrings: false,
+  });
   wb.creator = 'Zenlot';
   wb.created = new Date();
   for (const report of ORDER) {
+    if (tooLarge) break;
     if (input.reports.includes(report)) BUILDERS[report](wb, strings, input);
   }
-  return Buffer.from(await wb.xlsx.writeBuffer());
+  await wb.commit();
+  await ended;
+  if (tooLarge) throw new WorkbookTooLargeError();
+  return Buffer.concat(chunks);
 }

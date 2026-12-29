@@ -12,9 +12,10 @@ import { ExportService } from './export.service';
 /**
  * Builds exports off the request path, so a large report never blocks the
  * app, and deletes each file when its 24-hour link expires. A periodic sweep
- * catches anything a lost delayed job missed.
+ * catches anything a lost delayed job missed. One export builds at a time
+ * per process, which keeps the worker's memory bounded inside the API.
  */
-@Processor(EXPORT_QUEUE, { concurrency: 2 })
+@Processor(EXPORT_QUEUE, { concurrency: 1 })
 export class ExportProcessor extends WorkerHost implements OnModuleInit {
   private readonly logger = new Logger(ExportProcessor.name);
 
@@ -33,7 +34,9 @@ export class ExportProcessor extends WorkerHost implements OnModuleInit {
     );
   }
 
-  async process(job: Job<{ exportId?: string }>): Promise<void> {
+  async process(
+    job: Job<{ exportId?: string; objectKey?: string }>,
+  ): Promise<void> {
     switch (job.name) {
       case EXPORT_GENERATE_JOB: {
         const attempts = job.opts.attempts ?? 1;
@@ -44,7 +47,7 @@ export class ExportProcessor extends WorkerHost implements OnModuleInit {
         return;
       }
       case EXPORT_EXPIRE_JOB:
-        await this.exports.expire(job.data.exportId!);
+        await this.exports.expire(job.data.exportId!, job.data.objectKey);
         return;
       case EXPORT_SWEEP_JOB:
         await this.exports.sweep();

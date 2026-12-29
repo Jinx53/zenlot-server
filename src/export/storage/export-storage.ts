@@ -15,7 +15,9 @@ import { XLSX_CONTENT_TYPE } from '../export.constants';
 
 const KEY = /^exports\/[0-9a-f-]{36}\.xlsx$/;
 
-export const exportObjectKey = (exportId: string) => `exports/${exportId}.xlsx`;
+/** Each worker attempt writes its own object, so attempts never overwrite each other. */
+export const exportObjectKey = (exportId: string, attempt: string) =>
+  `exports/${exportId}/${attempt}.xlsx`;
 
 /**
  * Private storage for finished report exports (SCRUM-101). Objects use the

@@ -164,6 +164,8 @@ const PROBLEM_COPY = {
     greeting: 'Hi',
     tooLarge: (rows: string, max: string) =>
       `Your export would have about ${rows} rows, more than the ${max} rows one file can hold.`,
+    tooLargeContent:
+      'Your export has more notes and journal text than one file can hold.',
     tooLargeFix:
       'Try a shorter date range, or leave out Trade history or Journal, which are usually the largest. You can also split the period into a few smaller exports.',
     failed: 'Something went wrong on our side while creating your file.',
@@ -178,6 +180,8 @@ const PROBLEM_COPY = {
     greeting: 'Bonjour',
     tooLarge: (rows: string, max: string) =>
       `Votre export compterait environ ${rows} lignes, soit plus que les ${max} lignes qu’un fichier peut contenir.`,
+    tooLargeContent:
+      'Votre export contient plus de notes et de texte de journal qu’un fichier peut en contenir.',
     tooLargeFix:
       'Essayez une période plus courte, ou retirez l’historique des trades ou le journal, qui sont souvent les plus volumineux. Vous pouvez aussi découper la période en plusieurs exports.',
     failed:
@@ -193,6 +197,8 @@ const PROBLEM_COPY = {
     greeting: 'Hola',
     tooLarge: (rows: string, max: string) =>
       `Tu exportación tendría unas ${rows} filas, más de las ${max} filas que admite un archivo.`,
+    tooLargeContent:
+      'Tu exportación tiene más notas y texto del diario de lo que admite un archivo.',
     tooLargeFix:
       'Prueba con un período más corto, o quita el historial de operaciones o el diario, que suelen ser los más grandes. También puedes dividir el período en varias exportaciones.',
     failed: 'Algo falló de nuestro lado al crear tu archivo.',
@@ -207,6 +213,8 @@ const PROBLEM_COPY = {
     greeting: 'नमस्ते',
     tooLarge: (rows: string, max: string) =>
       `आपके एक्सपोर्ट में लगभग ${rows} रो होतीं, जो एक फ़ाइल की ${max} रो की सीमा से ज़्यादा है।`,
+    tooLargeContent:
+      'आपके एक्सपोर्ट में इतने नोट्स और जर्नल टेक्स्ट हैं जितने एक फ़ाइल में नहीं आ सकते।',
     tooLargeFix:
       'छोटी तारीख की रेंज चुनें, या ट्रेड हिस्ट्री या जर्नल हटा दें, जो आमतौर पर सबसे बड़े होते हैं। आप अवधि को कुछ छोटे एक्सपोर्ट में भी बाँट सकते हैं।',
     failed: 'आपकी फ़ाइल बनाते समय हमारी तरफ़ से कुछ गड़बड़ हो गई।',
@@ -242,7 +250,9 @@ export function buildReportExportProblemTemplate(
     details.reason === 'too_large'
       ? [
           emailParagraph(
-            copy.tooLarge(n(details.rowCount), n(details.maxRows)),
+            details.rowCount === undefined
+              ? copy.tooLargeContent
+              : copy.tooLarge(n(details.rowCount), n(details.maxRows)),
           ),
           emailParagraph(copy.tooLargeFix),
         ]

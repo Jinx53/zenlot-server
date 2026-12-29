@@ -1117,6 +1117,13 @@ model reportExport {
   byteSize        Int?
   objectKey       String?
   attempts        Int       @default(0)
+  /// The current worker attempt; every state change checks it, so a stale attempt can't publish.
+  leaseToken      String?
+  claimedAt       DateTime?
+  /// When the link was issued to the account's verified email.
+  publishedAt     DateTime?
+  /// HMAC of the address the link went to; the link stops working if the account email changes.
+  recipientHash   String?
   createdAt       DateTime  @default(now())
   completedAt     DateTime?
   expiresAt       DateTime?

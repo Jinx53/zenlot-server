@@ -20,17 +20,18 @@ the address can't be changed. It ships dark behind `EXPORT_ENABLED`.
 
 ## Environment
 
-| Variable | Purpose |
-| --- | --- |
-| `EXPORT_ENABLED` | Kill switch, default off. |
-| `EXPORT_LINK_SECRET` | HMAC key for links, 32+ characters. Rotating it invalidates every open link. |
-| `EXPORT_PUBLIC_BASE_URL` | API origin put in the email, e.g. `https://api.zenlot.net`. |
-| `EXPORT_R2_BUCKET` | Optional own bucket; defaults to `IMPORT_R2_BUCKET` under `exports/`. |
-| `EXPORT_MAX_ROWS` | Row cap across sheets (default 50,000). |
-| `EXPORT_MAX_BYTES` | File size cap (default 20 MB). |
-| `EXPORT_MAX_RANGE_DAYS` | Longest range (default 3,660 days). |
-| `EXPORT_REQUESTS_PER_HOUR` | Per user (default 3); one export at a time. |
-| `EXPORT_STORAGE=local` | Local development only; refused in production. |
+| Variable                   | Purpose                                                                               |
+| -------------------------- | ------------------------------------------------------------------------------------- |
+| `EXPORT_ENABLED`           | Kill switch, default off.                                                             |
+| `EXPORT_LINK_SECRET`       | HMAC key for links, 32+ characters. Rotating it invalidates every open link.          |
+| `EXPORT_PUBLIC_BASE_URL`   | API origin put in the email, e.g. `https://api.zenlot.net`.                           |
+| `EXPORT_R2_BUCKET`         | Optional own bucket; defaults to `IMPORT_R2_BUCKET` under `exports/`.                 |
+| `EXPORT_MAX_ROWS`          | Row cap across sheets (default 50,000).                                               |
+| `EXPORT_MAX_BYTES`         | File size cap (default 20 MB).                                                        |
+| `EXPORT_MAX_TEXT_CHARS`    | Note, journal and reflection text one export may load (default 8,000,000 characters). |
+| `EXPORT_MAX_RANGE_DAYS`    | Longest range (default 3,660 days).                                                   |
+| `EXPORT_REQUESTS_PER_HOUR` | Per user (default 3); one export at a time.                                           |
+| `EXPORT_STORAGE=local`     | Local development only; refused in production.                                        |
 
 ## API
 
@@ -51,3 +52,29 @@ the address can't be changed. It ships dark behind `EXPORT_ENABLED`.
 
 When nothing will arrive (too large once built, or failed after 3 attempts),
 the trader gets a short email saying why and what to try.
+
+## Safety and limits
+
+- **Attempts are fenced.** Each worker attempt claims the row with its own
+  lease token and writes its own object (`exports/<exportId>/<lease>.xlsx`).
+  Every later change checks the lease, so an attempt that a redelivered job
+  or the sweep took over deletes only its own file and sends nothing. Only
+  one attempt can issue the link. A worker that crashes after uploading can
+  leave an orphan object, which the R2 lifecycle rule above removes.
+- **Expiry jobs are per attempt.** A job for an earlier attempt's file deletes
+  only that file; a job that fires before the file's own expiry reschedules.
+- **The global cap is atomic.** Admission takes a short transaction-scoped
+  advisory lock (`pg_advisory_xact_lock(94000101)`), so `EXPORT_MAX_QUEUED`
+  holds across users.
+- **The link is bound to the recipient.** The link is issued in a transaction
+  that share-locks the user row and re-reads the account, and stores an HMAC
+  of the address it went to. A download is refused, and the file deleted, if
+  the account's email has changed, is unverified, or deletion has started.
+- **Memory is bounded.** Source rows are read in pages and counted, with note
+  text, against `EXPORT_MAX_ROWS` and `EXPORT_MAX_TEXT_CHARS`; calendar and
+  analytics read closed trades without any note text; rich editor states are
+  read only for rows with no plain text, 50 at a time. The workbook is
+  streamed and stops at `EXPORT_MAX_BYTES`. The worker builds one export at a
+  time per API process. Measured locally against PostgreSQL: a 40,000-trade
+  export with notes added about 95 MB to the process at its peak, and a
+  refused export at the text limit about 120 MB.

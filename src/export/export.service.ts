@@ -1,13 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import { InjectQueue } from '@nestjs/bullmq';
 import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
 import * as Sentry from '@sentry/nestjs';
 import { Queue } from 'bullmq';
-import {
-  hasTradeOwnedNote,
-  READY_ATTACHMENT_COUNT,
-  TRADE_HAS_OWN_CONTENT,
-} from '../attachments/attachment-projections';
-import type { Prisma } from '../../prisma/generated/prisma/client';
+import { TRADE_HAS_OWN_CONTENT } from '../attachments/attachment-projections';
 import { EmailService } from '../email/email.service';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -32,17 +28,21 @@ import {
   exportJobId,
   type ExportReport,
 } from './export.constants';
-import { signExportToken, verifyExportToken } from './export-token';
+import { ExportSource, LoadBudget, SourceTooLargeError } from './export-source';
+import {
+  recipientHash,
+  signExportToken,
+  verifyExportToken,
+} from './export-token';
 import { ExportStorage, exportObjectKey } from './storage/export-storage';
-import { buildWorkbook } from './workbook/build-workbook';
-import { noteText } from './workbook/editor-text';
+import {
+  buildWorkbook,
+  WorkbookTooLargeError,
+} from './workbook/build-workbook';
 import {
   analyticsRowCount,
   buildAnalytics,
   buildCalendarRows,
-  tradeNoteAsJournal,
-  type ExportJournal,
-  type ExportTrade,
 } from './workbook/report-data';
 import { SHEET_STRINGS } from './workbook/sheet-strings';
 import {
@@ -74,73 +74,17 @@ export type DownloadOutcome =
       language: string | null;
     };
 
-const TRADE_SELECT = {
-  id: true,
-  createdAt: true,
-  closedAt: true,
-  symbol: true,
-  execution: true,
-  lot: true,
-  entry: true,
-  stopLoss: true,
-  takeProfit: true,
-  closedPrice: true,
-  status: true,
-  pips: true,
-  rr: true,
-  pnl: true,
-  accountCurrency: true,
-  source: true,
-  tags: true,
-  plainText: true,
-  reflectionPlainText: true,
-} as const;
+/** Serializes admission across users, so the global cap holds. */
+const EXPORT_ADMISSION_LOCK = 94_000_101;
+/** A link issued this long ago without its send recorded is given up. */
+const PUBLISH_STUCK_AFTER_MS = 10 * 60_000;
 
-/** A trade's own note or reflection, which the app lists as a journal entry. */
-const TRADE_NOTE_SELECT = {
-  id: true,
-  createdAt: true,
-  updatedAt: true,
-  symbol: true,
-  tags: true,
-  journalIsFavorite: true,
-  plainText: true,
-  editorState: true,
-  reflection: true,
-  reflectionPlainText: true,
-  reflectedAt: true,
-  ...READY_ATTACHMENT_COUNT,
-} satisfies Prisma.tradeSelect;
-
-type TradeNoteRow = Prisma.tradeGetPayload<{
-  select: typeof TRADE_NOTE_SELECT;
-}>;
-
-const JOURNAL_SELECT = {
-  id: true,
-  createdAt: true,
-  updatedAt: true,
-  symbol: true,
-  title: true,
-  tradeId: true,
-  tags: true,
-  isFavorite: true,
-  isPinned: true,
-  isArchived: true,
-  plainText: true,
-} as const;
-
-/** Rows whose rich text is read per query, when their plain text is blank. */
-const RICH_TEXT_BATCH = 500;
-
-const isBlank = (value: string | null | undefined) => !value?.trim();
-
-function batches<T>(items: T[], size: number): T[][] {
-  const out: T[][] = [];
-  for (let i = 0; i < items.length; i += size) {
-    out.push(items.slice(i, i + size));
+/** This attempt lost the export to a newer attempt or the sweep. */
+class LeaseLostError extends Error {
+  constructor() {
+    super('Export lease lost');
+    this.name = 'LeaseLostError';
   }
-  return out;
 }
 
 export const exportFilename = (range: Range) =>
@@ -156,6 +100,7 @@ export const exportFilename = (range: Range) =>
 export class ExportService {
   private readonly logger = new Logger(ExportService.name);
   private health: { ok: boolean; at: number } | null = null;
+  private readonly source: ExportSource;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -163,7 +108,9 @@ export class ExportService {
     private readonly email: EmailService,
     @InjectQueue(EXPORT_QUEUE) private readonly queue: Queue,
     @Inject(EXPORT_CONFIG) private readonly config: ExportConfig,
-  ) {}
+  ) {
+    this.source = new ExportSource(prisma);
+  }
 
   private async storageHealthy(): Promise<boolean> {
     const now = Date.now();
@@ -211,6 +158,20 @@ export class ExportService {
     range: Range,
     zone: string,
   ): Promise<RowCounts> {
+    return (await this.measure(userId, reports, range, zone)).counts;
+  }
+
+  /**
+   * Sheet rows, and the source rows a worker would read for them: every
+   * trade in the range for trade history, or every closed trade for the
+   * calendar and analytics, plus journal entries and trade notes.
+   */
+  private async measure(
+    userId: string,
+    reports: ExportReport[],
+    range: Range,
+    zone: string,
+  ): Promise<{ counts: RowCounts; sourceRows: number }> {
     const window = this.bounds(range, zone);
     const counts: RowCounts = {};
     const needsClosed =
@@ -250,15 +211,22 @@ export class ExportService {
     }
     // Analytics is a summary: a couple of rows per currency and symbol.
     if (reports.includes('analytics')) counts.analytics = Math.min(closed, 200);
-    return counts;
+    const sourceRows =
+      (reports.includes('trade_history') ? trades : closed) +
+      journals +
+      tradeNotes;
+    return { counts, sourceRows };
   }
 
   /**
    * How to get under the cap: the share of the range that fits, as a number
    * of days, and the largest sheet, which is usually the one to leave out.
    */
-  private tooLarge(counts: RowCounts, range: Range) {
-    const totalRows = Object.values(counts).reduce((a, b) => a + (b ?? 0), 0);
+  private tooLarge(counts: RowCounts, range: Range, sourceRows = 0) {
+    const totalRows = Math.max(
+      sourceRows,
+      Object.values(counts).reduce((a, b) => a + (b ?? 0), 0),
+    );
     const days = daysInclusive(range.from, range.to);
     const suggestedDays = Math.max(
       1,
@@ -321,8 +289,13 @@ export class ExportService {
     }
     const reports = EXPORT_REPORTS.filter((r) => dto.reports.includes(r));
 
-    const counts = await this.countRows(userId, reports, range, zone);
-    const size = this.tooLarge(counts, range);
+    const { counts, sourceRows } = await this.measure(
+      userId,
+      reports,
+      range,
+      zone,
+    );
+    const size = this.tooLarge(counts, range, sourceRows);
     if (size.totalRows > this.config.maxRows) {
       throw new ExportError(
         HttpStatus.PAYLOAD_TOO_LARGE,
@@ -332,6 +305,9 @@ export class ExportService {
     }
 
     const created = await this.prisma.$transaction(async (tx) => {
+      // Admission is serialized across users, so two requests can't both
+      // take the last place under the global cap; it is a short section.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${EXPORT_ADMISSION_LOCK})`;
       // One request at a time per user: the row lock orders racing requests.
       await tx.$queryRaw`SELECT "id" FROM "user" WHERE "id" = ${userId} FOR NO KEY UPDATE`;
       const hourAgo = new Date(Date.now() - 3_600_000);
@@ -394,7 +370,14 @@ export class ExportService {
       Sentry.captureException(error, {
         extra: { exportId: created.id, context: 'ExportService.request' },
       });
-      await this.finish(created.id, S.failed, 'export_unavailable');
+      await this.prisma.reportExport.updateMany({
+        where: { id: created.id, status: S.queued },
+        data: {
+          status: S.failed,
+          errorCode: 'export_unavailable',
+          completedAt: new Date(),
+        },
+      });
       throw new ExportError(
         HttpStatus.SERVICE_UNAVAILABLE,
         'export_unavailable',
@@ -454,120 +437,39 @@ export class ExportService {
     return row ? this.view(row, row.user.email) : null;
   }
 
-  private async loadData(
-    userId: string,
-    reports: string[],
-    range: Range,
-    zone: string,
-  ): Promise<{ trades: ExportTrade[]; journals: ExportJournal[] }> {
-    const window = this.bounds(range, zone);
-    const wantsTrades = reports.some((r) =>
-      ['trade_history', 'calendar', 'analytics'].includes(r),
-    );
-    const wantsJournal = reports.includes('journal');
-    const [trades, journals, tradeNotes] = await Promise.all([
-      wantsTrades
-        ? this.prisma.trade.findMany({
-            where: {
-              userId,
-              OR: [{ createdAt: window }, { closedAt: window }],
-            },
-            select: TRADE_SELECT,
-            orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-          })
-        : [],
-      wantsJournal
-        ? this.prisma.journal.findMany({
-            where: { userId, createdAt: window },
-            select: JOURNAL_SELECT,
-            orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-          })
-        : [],
-      // Trade notes and reflections show as journal entries in the app too.
-      wantsJournal
-        ? this.prisma.trade.findMany({
-            where: { userId, createdAt: window, ...TRADE_HAS_OWN_CONTENT },
-            select: TRADE_NOTE_SELECT,
-            orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-          })
-        : [],
-    ]);
-    await this.fillRichText(
-      userId,
-      reports.includes('trade_history') ? trades : [],
-      journals,
-    );
-    const notes: TradeNoteRow[] = tradeNotes;
-    const tradeEntries = notes
-      .filter((t) => hasTradeOwnedNote(t) || t._count.attachments > 0)
-      .map(tradeNoteAsJournal);
-    const allJournals = [...journals, ...tradeEntries].sort(
-      (a, b) => a.createdAt.getTime() - b.createdAt.getTime(),
-    );
-    return { trades, journals: allJournals };
-  }
-
-  /**
-   * A note, journal or reflection saved with only its rich editor state has
-   * no plain text to write. For those rows alone, the rich state is read in
-   * small batches and its text used instead, so an export never loads every
-   * editor state at once.
-   */
-  private async fillRichText(
-    userId: string,
-    trades: Array<ExportTrade & { id: string }>,
-    journals: Array<ExportJournal & { id: string }>,
-  ): Promise<void> {
-    const tradeById = new Map(trades.map((t) => [t.id, t]));
-    const tradeIds = trades
-      .filter((t) => isBlank(t.plainText) || isBlank(t.reflectionPlainText))
-      .map((t) => t.id);
-    for (const ids of batches(tradeIds, RICH_TEXT_BATCH)) {
-      const rows = await this.prisma.trade.findMany({
-        where: {
-          userId,
-          id: { in: ids },
-          OR: [{ editorState: { not: null } }, { reflection: { not: null } }],
-        },
-        select: { id: true, editorState: true, reflection: true },
-      });
-      for (const row of rows) {
-        const trade = tradeById.get(row.id);
-        if (!trade) continue;
-        trade.plainText = noteText(trade.plainText, row.editorState);
-        trade.reflectionPlainText = noteText(
-          trade.reflectionPlainText,
-          row.reflection,
-        );
-      }
-    }
-
-    const journalById = new Map(journals.map((j) => [j.id, j]));
-    const journalIds = journals
-      .filter((j) => isBlank(j.plainText))
-      .map((j) => j.id);
-    for (const ids of batches(journalIds, RICH_TEXT_BATCH)) {
-      const rows = await this.prisma.journal.findMany({
-        where: { userId, id: { in: ids }, editorState: { not: null } },
-        select: { id: true, editorState: true },
-      });
-      for (const row of rows) {
-        const journal = journalById.get(row.id);
-        if (journal)
-          journal.plainText = noteText(journal.plainText, row.editorState);
-      }
-    }
+  /** Whether this attempt still owns the export. */
+  private async holds(exportId: string, lease: string): Promise<boolean> {
+    const n = await this.prisma.reportExport.count({
+      where: { id: exportId, leaseToken: lease, status: S.generating },
+    });
+    return n > 0;
   }
 
   /**
    * Builds, stores and emails one export. Throws only for a retryable
    * failure while attempts remain; every final outcome is written to the row
    * and, when nothing will arrive, the trader gets an email saying why.
+   *
+   * Each attempt claims the row with its own lease token, and every later
+   * change checks it: an attempt that a newer one or the sweep took over
+   * stops, deletes only its own file, and sends nothing. The link is issued
+   * in one transaction that re-reads the account under a share lock, so it
+   * goes only to the address the account holds at that moment.
    */
   async generate(exportId: string, finalAttempt: boolean): Promise<void> {
+    const lease = randomUUID();
     const claimed = await this.prisma.reportExport.updateMany({
-      where: { id: exportId, status: { in: ACTIVE_EXPORT_STATUSES } },
-      data: { status: S.generating, attempts: { increment: 1 } },
+      where: {
+        id: exportId,
+        status: { in: ACTIVE_EXPORT_STATUSES },
+        publishedAt: null,
+      },
+      data: {
+        status: S.generating,
+        attempts: { increment: 1 },
+        leaseToken: lease,
+        claimedAt: new Date(),
+      },
     });
     if (claimed.count === 0) return;
     const row = await this.prisma.reportExport.findUnique({
@@ -586,19 +488,29 @@ export class ExportService {
     if (!row) return;
     const { user } = row;
     if (!this.config.enabled || user.deletedAt || !user.emailVerified) {
-      await this.finish(exportId, S.failed, 'export_not_allowed');
+      await this.finish(exportId, lease, S.failed, 'export_not_allowed');
       return;
     }
     const language: SupportedLanguage = resolveSupportedLanguage(row.language);
     const range = { from: row.fromDate, to: row.toDate };
     const reports = EXPORT_REPORTS.filter((r) => row.reports.includes(r));
-    const key = exportObjectKey(row.id);
+    const key = exportObjectKey(row.id, lease);
+    let stored = false;
+    let issued: {
+      email: string;
+      fname: string;
+      expiresAt: Date;
+    } | null = null;
     try {
-      const { trades, journals } = await this.loadData(
+      const budget = new LoadBudget(
+        this.config.maxRows,
+        this.config.maxTextChars,
+      );
+      const { trades, journals } = await this.source.load(
         row.userId,
         reports,
-        range,
-        row.timeZone,
+        this.bounds(range, row.timeZone),
+        budget,
       );
       const rowCount =
         (reports.includes('trade_history') ? trades.length : 0) +
@@ -610,106 +522,162 @@ export class ExportService {
           ? analyticsRowCount(buildAnalytics(trades, row.timeZone, range))
           : 0);
       if (rowCount > this.config.maxRows) {
-        await this.refuseTooLarge(row.id, user, language, rowCount);
-        return;
+        throw new SourceTooLargeError(rowCount);
       }
-      const bytes = await buildWorkbook({
-        reports,
-        language,
-        timeZone: row.timeZone,
-        range,
-        trades,
-        journals,
-      });
-      if (bytes.length > this.config.maxBytes) {
-        await this.refuseTooLarge(row.id, user, language, rowCount);
-        return;
-      }
-      await this.storage.put(key, bytes);
-      const expiresAt = new Date(Date.now() + EXPORT_LINK_TTL_MS);
-      await this.prisma.reportExport.update({
-        where: { id: row.id },
-        data: {
-          objectKey: key,
-          rowCount,
-          byteSize: bytes.length,
-          expiresAt,
-          // A retry stores a fresh object: an earlier attempt's delete no
-          // longer applies.
-          objectDeletedAt: null,
+      const bytes = await buildWorkbook(
+        {
+          reports,
+          language,
+          timeZone: row.timeZone,
+          range,
+          trades,
+          journals,
         },
+        this.config.maxBytes,
+      );
+      // A newer attempt or the sweep may own the export by now.
+      if (!(await this.holds(row.id, lease))) return;
+      await this.storage.put(key, bytes);
+      stored = true;
+      const expiresAt = new Date(Date.now() + EXPORT_LINK_TTL_MS);
+      issued = await this.prisma.$transaction(async (tx) => {
+        // An email change or deletion waits for this, or this sees it.
+        await tx.$queryRaw`SELECT "id" FROM "user" WHERE "id" = ${row.userId} FOR SHARE`;
+        const owner = await tx.user.findUnique({
+          where: { id: row.userId },
+          select: {
+            email: true,
+            emailVerified: true,
+            fname: true,
+            deletedAt: true,
+          },
+        });
+        if (!owner || owner.deletedAt || !owner.emailVerified) return null;
+        const moved = await tx.reportExport.updateMany({
+          where: {
+            id: row.id,
+            leaseToken: lease,
+            status: S.generating,
+            publishedAt: null,
+          },
+          data: {
+            objectKey: key,
+            rowCount,
+            byteSize: bytes.length,
+            expiresAt,
+            objectDeletedAt: null,
+            publishedAt: new Date(),
+            recipientHash: recipientHash(this.config.linkSecret!, owner.email),
+          },
+        });
+        if (moved.count === 0) throw new LeaseLostError();
+        return { email: owner.email, fname: owner.fname, expiresAt };
       });
+      if (!issued) {
+        await this.storage.delete(key);
+        await this.finish(row.id, lease, S.failed, 'export_not_allowed');
+        return;
+      }
+    } catch (error) {
+      if (stored && !issued) {
+        await this.storage.delete(key).catch(() => undefined);
+      }
+      if (error instanceof LeaseLostError) return;
+      if (
+        error instanceof SourceTooLargeError ||
+        error instanceof WorkbookTooLargeError
+      ) {
+        await this.refuseTooLarge(
+          row.id,
+          lease,
+          user,
+          language,
+          error instanceof SourceTooLargeError ? error.rowCount : undefined,
+        );
+        return;
+      }
+      this.logger.error(`Export ${row.id} failed: ${(error as Error).name}`);
+      Sentry.captureException(error, {
+        extra: { exportId: row.id, context: 'ExportService.generate' },
+      });
+      if (!finalAttempt) {
+        const reset = await this.prisma.reportExport.updateMany({
+          where: { id: row.id, leaseToken: lease, status: S.generating },
+          data: { status: S.queued, leaseToken: null },
+        });
+        // Another attempt owns the export now: it decides the outcome.
+        if (reset.count === 0) return;
+        throw error;
+      }
+      if (await this.finish(row.id, lease, S.failed, 'export_failed')) {
+        await this.email.sendReportExportProblem(user.email, {
+          fname: user.fname,
+          language,
+          reason: 'failed',
+        });
+      }
+      return;
+    }
+
+    try {
       await this.queue.add(
         EXPORT_EXPIRE_JOB,
-        { exportId: row.id },
+        { exportId: row.id, objectKey: key },
         {
-          jobId: exportJobId(row.id, EXPORT_EXPIRE_JOB),
+          jobId: exportJobId(row.id, `${EXPORT_EXPIRE_JOB}__${lease}`),
           delay: EXPORT_LINK_TTL_MS,
           attempts: 5,
           backoff: { type: 'exponential', delay: 60_000 },
         },
       );
-      const token = signExportToken(this.config.linkSecret!, row.id, expiresAt);
-      const sent = await this.email.sendReportExportReady(user.email, {
-        fname: user.fname,
-        reportNames: reports.map((r) => SHEET_STRINGS[language].sheets[r]),
-        fromDate: range.from,
-        toDate: range.to,
-        language,
-        supportEmail: this.email.supportAddress(),
-        downloadUrl: `${this.config.publicBaseUrl}/export/v1/download?token=${encodeURIComponent(token)}`,
-        expiresAt,
-        timeZone: row.timeZone,
-      });
-      if (!sent) {
-        // Nobody holds the link, so the file has no reason to stay.
-        await this.deleteObject(row.id, key);
-        await this.finish(row.id, S.emailFailed, 'export_email_failed');
-        return;
-      }
-      await this.finish(row.id, S.sent, null);
     } catch (error) {
-      this.logger.error(`Export ${row.id} failed: ${(error as Error).name}`);
+      // The sweep deletes expired files too; the link still works.
       Sentry.captureException(error, {
-        extra: { exportId: row.id, context: 'ExportService.generate' },
-      });
-      await this.deleteObject(row.id, key).catch(() => undefined);
-      if (!finalAttempt) {
-        await this.prisma.reportExport.update({
-          where: { id: row.id },
-          data: {
-            status: S.queued,
-            objectKey: null,
-            expiresAt: null,
-            objectDeletedAt: null,
-          },
-        });
-        throw error;
-      }
-      await this.finish(row.id, S.failed, 'export_failed');
-      await this.email.sendReportExportProblem(user.email, {
-        fname: user.fname,
-        language,
-        reason: 'failed',
+        extra: { exportId: row.id, context: 'ExportService.scheduleExpiry' },
       });
     }
+    const token = signExportToken(
+      this.config.linkSecret!,
+      row.id,
+      issued.expiresAt,
+    );
+    const sent = await this.email.sendReportExportReady(issued.email, {
+      fname: issued.fname,
+      reportNames: reports.map((r) => SHEET_STRINGS[language].sheets[r]),
+      fromDate: range.from,
+      toDate: range.to,
+      language,
+      supportEmail: this.email.supportAddress(),
+      downloadUrl: `${this.config.publicBaseUrl}/export/v1/download?token=${encodeURIComponent(token)}`,
+      expiresAt: issued.expiresAt,
+      timeZone: row.timeZone,
+    });
+    if (!sent) {
+      // Nobody holds the link, so the file has no reason to stay.
+      await this.deleteObject(row.id, key);
+      await this.finish(row.id, lease, S.emailFailed, 'export_email_failed');
+      return;
+    }
+    await this.finish(row.id, lease, S.sent, null);
   }
 
   private async refuseTooLarge(
     exportId: string,
+    lease: string,
     user: { email: string; fname: string },
     language: SupportedLanguage,
-    rowCount: number,
+    rowCount: number | undefined,
   ) {
-    await this.prisma.reportExport.update({
-      where: { id: exportId },
+    const moved = await this.prisma.reportExport.updateMany({
+      where: { id: exportId, leaseToken: lease, status: S.generating },
       data: {
         status: S.tooLarge,
         errorCode: 'export_too_large',
-        rowCount,
+        rowCount: rowCount ?? null,
         completedAt: new Date(),
       },
     });
+    if (moved.count === 0) return;
     await this.email.sendReportExportProblem(user.email, {
       fname: user.fname,
       language,
@@ -719,11 +687,18 @@ export class ExportService {
     });
   }
 
-  private finish(exportId: string, status: string, errorCode: string | null) {
-    return this.prisma.reportExport.update({
-      where: { id: exportId },
+  /** Ends the export if this attempt still owns it; returns whether it did. */
+  private async finish(
+    exportId: string,
+    lease: string,
+    status: string,
+    errorCode: string | null,
+  ): Promise<boolean> {
+    const moved = await this.prisma.reportExport.updateMany({
+      where: { id: exportId, leaseToken: lease, status: S.generating },
       data: { status, errorCode, completedAt: new Date() },
     });
+    return moved.count > 0;
   }
 
   private async deleteObject(exportId: string, key: string) {
@@ -734,8 +709,16 @@ export class ExportService {
     });
   }
 
-  /** Deletes the file once its link has expired (delayed job and sweep). */
-  async expire(exportId: string): Promise<void> {
+  /**
+   * Deletes a file once its link has expired (delayed job and sweep). A job
+   * for an earlier attempt's file deletes only that file, which no link
+   * points to; a job that fires early schedules itself again.
+   */
+  async expire(exportId: string, objectKey?: string): Promise<void> {
+    const ownKey =
+      objectKey?.startsWith(`exports/${exportId}/`) === true
+        ? objectKey
+        : undefined;
     const row = await this.prisma.reportExport.findUnique({
       where: { id: exportId },
       select: {
@@ -743,27 +726,48 @@ export class ExportService {
         objectKey: true,
         objectDeletedAt: true,
         status: true,
+        expiresAt: true,
       },
     });
     if (!row) {
       // The account was deleted; the cascade took the row, not the file.
-      await this.storage.delete(exportObjectKey(exportId));
+      if (ownKey) await this.storage.delete(ownKey);
+      return;
+    }
+    if (ownKey && ownKey !== row.objectKey) {
+      await this.storage.delete(ownKey);
+      return;
+    }
+    const remaining = row.expiresAt ? row.expiresAt.getTime() - Date.now() : 0;
+    if (remaining > 0) {
+      await this.queue.add(
+        EXPORT_EXPIRE_JOB,
+        { exportId: row.id, objectKey: row.objectKey },
+        {
+          jobId: exportJobId(
+            row.id,
+            `${EXPORT_EXPIRE_JOB}__at${row.expiresAt!.getTime()}`,
+          ),
+          delay: remaining,
+          attempts: 5,
+          backoff: { type: 'exponential', delay: 60_000 },
+        },
+      );
       return;
     }
     if (row.objectKey && !row.objectDeletedAt) {
       await this.deleteObject(row.id, row.objectKey);
     }
-    if (row.status === S.sent) {
-      await this.prisma.reportExport.update({
-        where: { id: row.id },
-        data: { status: S.expired },
-      });
-    }
+    await this.prisma.reportExport.updateMany({
+      where: { id: row.id, status: S.sent },
+      data: { status: S.expired },
+    });
   }
 
   /**
-   * Safety net for lost delayed jobs: deletes every file past its expiry,
-   * fails exports stuck in the queue, and prunes old rows.
+   * Safety net: deletes every file past its expiry, fails exports stuck in
+   * the queue or in a worker, and prunes old rows. Failing an export clears
+   * its lease, so a worker still running it can no longer publish or send.
    */
   async sweep(now = new Date()): Promise<void> {
     const due = await this.prisma.reportExport.findMany({
@@ -785,27 +789,46 @@ export class ExportService {
         });
       }
     }
+    const cutoff = new Date(now.getTime() - STUCK_AFTER_MS);
+    const publishCutoff = new Date(now.getTime() - PUBLISH_STUCK_AFTER_MS);
     const stuck = await this.prisma.reportExport.findMany({
       where: {
-        status: { in: ACTIVE_EXPORT_STATUSES },
-        createdAt: { lt: new Date(now.getTime() - STUCK_AFTER_MS) },
+        OR: [
+          { status: S.queued, claimedAt: null, createdAt: { lt: cutoff } },
+          { status: S.queued, claimedAt: { lt: cutoff } },
+          {
+            status: S.generating,
+            publishedAt: null,
+            claimedAt: { lt: cutoff },
+          },
+          { status: S.generating, claimedAt: null, createdAt: { lt: cutoff } },
+          { status: S.generating, publishedAt: { lt: publishCutoff } },
+        ],
       },
       include: { user: { select: { email: true, fname: true } } },
       take: 50,
     });
     for (const row of stuck) {
       const moved = await this.prisma.reportExport.updateMany({
-        where: { id: row.id, status: { in: ACTIVE_EXPORT_STATUSES } },
+        where: {
+          id: row.id,
+          status: row.status,
+          leaseToken: row.leaseToken,
+        },
         data: {
           status: S.failed,
           errorCode: 'export_failed',
           completedAt: now,
+          leaseToken: null,
         },
       });
-      if (moved.count) {
-        if (row.objectKey) {
-          await this.deleteObject(row.id, row.objectKey).catch(() => undefined);
-        }
+      if (!moved.count) continue;
+      if (row.objectKey) {
+        await this.deleteObject(row.id, row.objectKey).catch(() => undefined);
+      }
+      // Once a link was issued it may have arrived; a second email saying
+      // nothing was sent could be wrong, so only unpublished ones get one.
+      if (!row.publishedAt) {
         await this.email.sendReportExportProblem(row.user.email, {
           fname: row.user.fname,
           language: row.language,
@@ -818,6 +841,22 @@ export class ExportService {
         createdAt: { lt: new Date(now.getTime() - KEEP_ROWS_MS) },
         OR: [{ objectKey: null }, { objectDeletedAt: { not: null } }],
       },
+    });
+  }
+
+  /** Ends an issued link: deletes its file and marks the export expired. */
+  private async revoke(exportId: string, objectKey: string) {
+    try {
+      await this.deleteObject(exportId, objectKey);
+    } catch (error) {
+      // The download is refused either way; the sweep deletes it at expiry.
+      Sentry.captureException(error, {
+        extra: { exportId, context: 'ExportService.revoke' },
+      });
+    }
+    await this.prisma.reportExport.updateMany({
+      where: { id: exportId, objectKey },
+      data: { status: S.expired, errorCode: 'export_link_revoked' },
     });
   }
 
@@ -850,16 +889,34 @@ export class ExportService {
     }
     const row = await this.prisma.reportExport.findUnique({
       where: { id: check.exportId },
+      include: {
+        user: { select: { email: true, emailVerified: true, deletedAt: true } },
+      },
     });
     if (!row) return { kind: 'page', page: 'expired', language: null };
+    // Issued links work from the moment the email goes out.
+    const issued =
+      row.status === S.sent ||
+      (row.status === S.generating && row.publishedAt !== null);
     if (
-      row.status !== S.sent ||
+      !issued ||
       !row.objectKey ||
       row.objectDeletedAt ||
       !row.expiresAt ||
       row.expiresAt.getTime() !== check.expiresAt.getTime() ||
       row.expiresAt <= new Date()
     ) {
+      return { kind: 'page', page: 'expired', language: row.language };
+    }
+    // The link belongs to the address it went to. If the account's email
+    // changed, or the account is being deleted, it stops working for good.
+    if (
+      row.user.deletedAt ||
+      !row.user.emailVerified ||
+      row.recipientHash !==
+        recipientHash(this.config.linkSecret, row.user.email)
+    ) {
+      await this.revoke(row.id, row.objectKey);
       return { kind: 'page', page: 'expired', language: row.language };
     }
     const filename = exportFilename({ from: row.fromDate, to: row.toDate });

@@ -5,7 +5,7 @@ import type { PrismaService } from '../prisma/prisma.service';
 import type { ExportConfig } from './export.config';
 import { EXPORT_STATUS as S } from './export.constants';
 import { ExportService } from './export.service';
-import { signExportToken } from './export-token';
+import { recipientHash, signExportToken } from './export-token';
 import type { ExportStorage } from './storage/export-storage';
 import { journal, trade } from './workbook/fixtures';
 
@@ -17,6 +17,7 @@ const config = (overrides: Partial<ExportConfig> = {}): ExportConfig => ({
   enabled: true,
   maxRows: 100,
   maxBytes: 5 * 1024 * 1024,
+  maxTextChars: 1_000_000,
   maxRangeDays: 400,
   requestsPerHour: 3,
   maxQueued: 20,
@@ -26,16 +27,120 @@ const config = (overrides: Partial<ExportConfig> = {}): ExportConfig => ({
   ...overrides,
 });
 
+type Rec = Record<string, unknown>;
+
+/** Evaluates the subset of Prisma `where` the export service uses. */
+function matches(r: Rec, where: Rec): boolean {
+  return Object.entries(where).every(([k, v]) => {
+    if (k === 'OR') return (v as Rec[]).some((w) => matches(r, w));
+    const cur = r[k] ?? null;
+    if (v instanceof Date) {
+      return cur instanceof Date && cur.getTime() === v.getTime();
+    }
+    if (v !== null && typeof v === 'object') {
+      const op = v as Rec;
+      if ('in' in op) return (op.in as unknown[]).includes(cur);
+      if ('not' in op) return cur !== op.not;
+      if ('lt' in op) return cur !== null && (cur as Date) < (op.lt as Date);
+      if ('lte' in op) return cur !== null && (cur as Date) <= (op.lte as Date);
+      if ('gte' in op) return cur !== null && (cur as Date) >= (op.gte as Date);
+      return true;
+    }
+    return cur === v;
+  });
+}
+
+function apply(r: Rec, data: Rec) {
+  for (const [k, v] of Object.entries(data)) {
+    r[k] =
+      v !== null && typeof v === 'object' && 'increment' in (v as Rec)
+        ? ((r[k] as number) ?? 0) + ((v as Rec).increment as number)
+        : v;
+  }
+}
+
+const BLANK_EXPORT: Rec = {
+  id: EXPORT,
+  userId: USER,
+  reports: ['trade_history', 'calendar'],
+  fromDate: '2026-12-01',
+  toDate: '2026-12-31',
+  timeZone: 'UTC',
+  language: 'fr',
+  status: S.queued,
+  errorCode: null,
+  rowCount: null,
+  byteSize: null,
+  objectKey: null,
+  attempts: 0,
+  leaseToken: null,
+  claimedAt: null,
+  publishedAt: null,
+  recipientHash: null,
+  createdAt: new Date(),
+  completedAt: null,
+  expiresAt: null,
+  objectDeletedAt: null,
+};
+
+/** An in-memory reportExport table, so conditional updates really race. */
+function exportTable(owner: () => Rec) {
+  const rows = new Map<string, Rec>();
+  const out = (r: Rec) => ({ ...r, user: owner() });
+  const all = (where?: Rec) =>
+    [...rows.values()].filter((r) => matches(r, where ?? {}));
+  return {
+    rows,
+    seed(r: Rec = {}) {
+      const rec: Rec = { ...BLANK_EXPORT, ...r };
+      rows.set(rec.id as string, rec);
+      return rec;
+    },
+    create: jest.fn(({ data }: { data: Rec }) => {
+      const rec: Rec = { ...BLANK_EXPORT, createdAt: new Date(), ...data };
+      rows.set(rec.id as string, rec);
+      return Promise.resolve({ ...rec });
+    }),
+    findUnique: jest.fn(({ where }: { where: { id: string } }) => {
+      const r = rows.get(where.id);
+      return Promise.resolve(r ? out(r) : null);
+    }),
+    findFirst: jest.fn(({ where }: { where: Rec }) => {
+      const r = all(where)[0];
+      return Promise.resolve(r ? out(r) : null);
+    }),
+    findMany: jest.fn(({ where }: { where?: Rec } = {}) =>
+      Promise.resolve(all(where).map(out)),
+    ),
+    count: jest.fn(({ where }: { where?: Rec } = {}) =>
+      Promise.resolve(all(where).length),
+    ),
+    update: jest.fn(({ where, data }: { where: { id: string }; data: Rec }) => {
+      const r = rows.get(where.id)!;
+      apply(r, data);
+      return Promise.resolve({ ...r });
+    }),
+    updateMany: jest.fn(({ where, data }: { where: Rec; data: Rec }) => {
+      const hit = all(where);
+      hit.forEach((r) => apply(r, data));
+      return Promise.resolve({ count: hit.length });
+    }),
+    deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+  };
+}
+
 function setup(cfg = config()) {
+  const owner: Rec = {
+    email: 'trader@example.com',
+    emailVerified: true,
+    fname: 'Ot',
+    timezone: 'UTC',
+    language: 'en',
+    deletedAt: null,
+  };
   const prisma = {
     user: {
-      findUnique: jest.fn().mockResolvedValue({
-        email: 'trader@example.com',
-        emailVerified: true,
-        timezone: 'UTC',
-        language: 'en',
-        deletedAt: null,
-      }),
+      findUnique: jest.fn(() => Promise.resolve({ ...owner })),
     },
     trade: {
       count: jest.fn().mockResolvedValue(5),
@@ -45,24 +150,9 @@ function setup(cfg = config()) {
       count: jest.fn().mockResolvedValue(2),
       findMany: jest.fn().mockResolvedValue([journal()]),
     },
-    reportExport: {
-      count: jest.fn().mockResolvedValue(0),
-      findMany: jest.fn().mockResolvedValue([]),
-      findFirst: jest.fn(),
-      findUnique: jest.fn(),
-      create: jest.fn().mockImplementation(({ data }) => ({
-        id: EXPORT,
-        errorCode: null,
-        rowCount: null,
-        createdAt: new Date(),
-        expiresAt: null,
-        ...data,
-      })),
-      update: jest.fn().mockResolvedValue({}),
-      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
-      deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
-    },
+    reportExport: exportTable(() => ({ ...owner })),
     $queryRaw: jest.fn().mockResolvedValue([]),
+    $executeRaw: jest.fn().mockResolvedValue(0),
     $transaction: jest.fn(),
   };
   prisma.$transaction.mockImplementation((cb: (tx: unknown) => unknown) =>
@@ -88,8 +178,19 @@ function setup(cfg = config()) {
     queue as unknown as Queue,
     cfg,
   );
-  return { service, prisma, storage, email, queue };
+  return { service, prisma, storage, email, queue, owner };
 }
+
+/** A promise the test resolves itself, to pause a step mid-way. */
+function gate() {
+  let open!: () => void;
+  const opened = new Promise<void>((resolve) => (open = resolve));
+  return { opened, open };
+}
+
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+const KEY = new RegExp(`^exports/${EXPORT}/[0-9a-f-]{36}\\.xlsx$`);
 
 const today = new Date().toISOString().slice(0, 10);
 const dto = (overrides = {}) => ({
@@ -133,12 +234,9 @@ describe('ExportService.request', () => {
       status: 503,
       response: { code: 'export_unavailable', retryAfterSeconds: 60 },
     });
-    expect(prisma.reportExport.update).toHaveBeenCalledWith({
-      where: { id: EXPORT },
-      data: expect.objectContaining({
-        status: S.failed,
-        errorCode: 'export_unavailable',
-      }),
+    expect(prisma.reportExport.rows.get(EXPORT)).toMatchObject({
+      status: S.failed,
+      errorCode: 'export_unavailable',
     });
   });
 
@@ -216,16 +314,18 @@ describe('ExportService.request', () => {
 
   it('allows one export at a time and a few an hour', async () => {
     const busy = setup();
-    busy.prisma.reportExport.count.mockResolvedValueOnce(1);
+    busy.prisma.reportExport.seed({ id: 'other', status: S.generating });
     await expectCode(busy.service.request(USER, dto()), 'export_in_progress');
 
     const limited = setup();
     const t = Date.now() - 10 * 60_000;
-    limited.prisma.reportExport.findMany.mockResolvedValue([
-      { createdAt: new Date(t) },
-      { createdAt: new Date(t + 1) },
-      { createdAt: new Date(t + 2) },
-    ]);
+    for (const i of [0, 1, 2]) {
+      limited.prisma.reportExport.seed({
+        id: `old-${i}`,
+        status: S.sent,
+        createdAt: new Date(t + i),
+      });
+    }
     await expect(limited.service.request(USER, dto())).rejects.toMatchObject({
       status: 429,
       response: { code: 'export_rate_limited' },
@@ -238,44 +338,63 @@ describe('ExportService.request', () => {
     expect(retry).toBeGreaterThan(49 * 60);
     expect(retry).toBeLessThanOrEqual(50 * 60);
   });
+
+  it('serializes admission across users before counting the global cap', async () => {
+    const { service, prisma } = setup(config({ maxQueued: 1 }));
+    prisma.reportExport.seed({
+      id: 'someone-else',
+      userId: 'other-user',
+      status: S.queued,
+      createdAt: new Date(Date.now() - 3 * 3_600_000),
+    });
+    await expect(service.request(USER, dto())).rejects.toMatchObject({
+      status: 429,
+      response: { code: 'export_capacity' },
+    });
+    const lock = prisma.$executeRaw.mock.invocationCallOrder[0];
+    expect(lock).toBeLessThan(
+      prisma.reportExport.count.mock.invocationCallOrder[0],
+    );
+    expect(prisma.$executeRaw.mock.calls[0][0].join('')).toContain(
+      'pg_advisory_xact_lock',
+    );
+  });
+
+  it('refuses when the source rows pass the cap, even for a small calendar', async () => {
+    const { service, prisma } = setup();
+    // 150 closed trades feed a 100-row cap, though the calendar has ~30 days.
+    prisma.trade.count.mockResolvedValue(150);
+    const from = new Date(Date.now() - 29 * 86_400_000)
+      .toISOString()
+      .slice(0, 10);
+    await expect(
+      service.request(USER, dto({ reports: ['calendar'], from })),
+    ).rejects.toMatchObject({
+      status: 413,
+      response: { code: 'export_too_large', totalRows: 150 },
+    });
+  });
 });
 
-const row = (overrides = {}) => ({
-  id: EXPORT,
-  userId: USER,
-  reports: ['trade_history', 'calendar'],
-  fromDate: '2026-12-01',
-  toDate: '2026-12-31',
-  timeZone: 'UTC',
-  language: 'fr',
-  status: S.generating,
-  objectKey: null,
-  objectDeletedAt: null,
-  expiresAt: null,
-  user: {
-    email: 'trader@example.com',
-    emailVerified: true,
-    fname: 'Ot',
-    deletedAt: null,
-  },
+const generating = (overrides: Rec = {}) => ({
+  status: S.queued,
   ...overrides,
 });
 
 describe('ExportService.generate', () => {
   it('stores the file, emails a signed link and schedules its deletion', async () => {
     const { service, prisma, storage, email, queue } = setup();
-    prisma.reportExport.findUnique.mockResolvedValue(row());
+    prisma.reportExport.seed(generating());
     await service.generate(EXPORT, false);
 
-    expect(storage.put).toHaveBeenCalledWith(
-      `exports/${EXPORT}.xlsx`,
-      expect.any(Buffer),
-    );
+    const [key] = storage.put.mock.calls[0] as [string, Buffer];
+    expect(key).toMatch(KEY);
+    const lease = key.split('/')[2].replace('.xlsx', '');
     expect(queue.add).toHaveBeenCalledWith(
       'expire',
-      { exportId: EXPORT },
+      { exportId: EXPORT, objectKey: key },
       expect.objectContaining({
-        jobId: `${EXPORT}__expire`,
+        jobId: `${EXPORT}__expire__${lease}`,
         delay: 24 * 3_600_000,
       }),
     );
@@ -293,110 +412,230 @@ describe('ExportService.generate', () => {
     );
     const expiresIn = details.expiresAt.getTime() - Date.now();
     expect(expiresIn).toBeGreaterThan(24 * 3_600_000 - 60_000);
-    expect(prisma.reportExport.update).toHaveBeenLastCalledWith({
-      where: { id: EXPORT },
-      data: expect.objectContaining({ status: S.sent, errorCode: null }),
+    expect(prisma.reportExport.rows.get(EXPORT)).toMatchObject({
+      status: S.sent,
+      errorCode: null,
+      objectKey: key,
+      leaseToken: lease,
+      recipientHash: recipientHash(SECRET, 'trader@example.com'),
     });
   });
 
   it('deletes the file when the email is refused', async () => {
     const { service, prisma, storage, email } = setup();
-    prisma.reportExport.findUnique.mockResolvedValue(row());
+    prisma.reportExport.seed(generating());
     email.sendReportExportReady.mockResolvedValue(false);
     await service.generate(EXPORT, false);
-    expect(storage.delete).toHaveBeenCalledWith(`exports/${EXPORT}.xlsx`);
-    expect(prisma.reportExport.update).toHaveBeenLastCalledWith({
-      where: { id: EXPORT },
-      data: expect.objectContaining({
-        status: S.emailFailed,
-        errorCode: 'export_email_failed',
-      }),
+    const [key] = storage.put.mock.calls[0] as [string];
+    expect(storage.delete).toHaveBeenCalledWith(key);
+    expect(prisma.reportExport.rows.get(EXPORT)).toMatchObject({
+      status: S.emailFailed,
+      errorCode: 'export_email_failed',
     });
   });
 
   it('refuses an export that grew past the cap and emails how to shrink it', async () => {
     const { service, prisma, storage, email } = setup(config({ maxRows: 1 }));
-    prisma.reportExport.findUnique.mockResolvedValue(row());
+    prisma.reportExport.seed(generating());
     prisma.trade.findMany.mockResolvedValue([trade(), trade()]);
     await service.generate(EXPORT, false);
     expect(storage.put).not.toHaveBeenCalled();
     expect(email.sendReportExportProblem).toHaveBeenCalledWith(
       'trader@example.com',
-      expect.objectContaining({ reason: 'too_large', maxRows: 1 }),
+      expect.objectContaining({ reason: 'too_large', rowCount: 2, maxRows: 1 }),
     );
+    expect(prisma.reportExport.rows.get(EXPORT)?.status).toBe(S.tooLarge);
+  });
+
+  it('stops loading once the note text passes its limit', async () => {
+    const { service, prisma, storage, email } = setup(
+      config({ maxTextChars: 10 }),
+    );
+    prisma.reportExport.seed(generating());
+    prisma.trade.findMany.mockResolvedValue([
+      trade({ plainText: 'a long trade note' }),
+    ]);
+    await service.generate(EXPORT, false);
+    expect(storage.put).not.toHaveBeenCalled();
+    expect(email.sendReportExportProblem).toHaveBeenCalledWith(
+      'trader@example.com',
+      expect.objectContaining({ reason: 'too_large', rowCount: undefined }),
+    );
+  });
+
+  it('stops writing once the file passes its size limit', async () => {
+    const { service, prisma, storage, email } = setup(
+      config({ maxBytes: 2_000 }),
+    );
+    prisma.reportExport.seed(generating());
+    await service.generate(EXPORT, false);
+    expect(storage.put).not.toHaveBeenCalled();
+    expect(email.sendReportExportProblem).toHaveBeenCalledWith(
+      'trader@example.com',
+      expect.objectContaining({ reason: 'too_large' }),
+    );
+  });
+
+  it('reads calendar and analytics trades without any note text', async () => {
+    const { service, prisma } = setup();
+    prisma.reportExport.seed(
+      generating({ reports: ['calendar', 'analytics'] }),
+    );
+    await service.generate(EXPORT, false);
+    const args = prisma.trade.findMany.mock.calls[0][0] as {
+      select: Rec;
+      where: Rec;
+    };
+    expect(args.select).not.toHaveProperty('plainText');
+    expect(args.select).not.toHaveProperty('editorState');
+    expect(args.where).toHaveProperty('closedAt');
   });
 
   it('retries a failure, then tells the trader on the last attempt', async () => {
     const { service, prisma, storage, email } = setup();
-    prisma.reportExport.findUnique.mockResolvedValue(row());
+    prisma.reportExport.seed(generating());
     storage.put.mockRejectedValue(new Error('R2 down'));
     await expect(service.generate(EXPORT, false)).rejects.toThrow('R2 down');
+    expect(prisma.reportExport.rows.get(EXPORT)).toMatchObject({
+      status: S.queued,
+      leaseToken: null,
+    });
     expect(email.sendReportExportProblem).not.toHaveBeenCalled();
     await service.generate(EXPORT, true);
     expect(email.sendReportExportProblem).toHaveBeenCalledWith(
       'trader@example.com',
       expect.objectContaining({ reason: 'failed' }),
     );
+    expect(prisma.reportExport.rows.get(EXPORT)?.status).toBe(S.failed);
   });
 
   it('does nothing for an export another worker already finished', async () => {
     const { service, prisma, storage } = setup();
-    prisma.reportExport.updateMany.mockResolvedValue({ count: 0 });
+    prisma.reportExport.seed(generating({ status: S.sent }));
     await service.generate(EXPORT, false);
     expect(storage.put).not.toHaveBeenCalled();
   });
 });
 
-describe('ExportService journal and retries', () => {
-  it('lists trade notes and reflections as journal entries, as the app does', async () => {
-    const { service, prisma, email } = setup();
-    prisma.reportExport.findUnique.mockResolvedValue(
-      row({ reports: ['journal'] }),
-    );
-    prisma.trade.findMany.mockResolvedValue([
-      {
-        id: 't1',
-        createdAt: new Date('2026-12-02T10:00:00Z'),
-        updatedAt: new Date('2026-12-02T10:00:00Z'),
-        symbol: 'GBPUSD',
-        tags: [],
-        journalIsFavorite: true,
-        plainText: 'Waited for the retest',
-        editorState: null,
-        reflection: null,
-        reflectionPlainText: 'Good patience',
-        reflectedAt: null,
-        _count: { attachments: 0 },
-      },
-      {
-        id: 't2',
-        createdAt: new Date('2026-12-03T10:00:00Z'),
-        updatedAt: new Date('2026-12-03T10:00:00Z'),
-        symbol: 'USDJPY',
-        tags: [],
-        journalIsFavorite: false,
-        plainText: '   ',
-        editorState: null,
-        reflection: null,
-        reflectionPlainText: null,
-        reflectedAt: null,
-        _count: { attachments: 0 },
-      },
-    ]);
+describe('ExportService overlapping attempts', () => {
+  it('lets only the newest attempt publish when a stalled one resumes after upload', async () => {
+    const { service, prisma, storage, email } = setup();
+    prisma.reportExport.seed(generating());
+    const paused = gate();
+    storage.put.mockImplementationOnce(() => paused.opened);
+
+    const first = service.generate(EXPORT, false);
+    while (!storage.put.mock.calls.length) await tick();
+    // The job is redelivered while the first attempt is still uploading.
     await service.generate(EXPORT, false);
-    expect(prisma.trade.findMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: expect.objectContaining({ userId: USER, OR: expect.any(Array) }),
-      }),
-    );
-    expect(prisma.reportExport.update).toHaveBeenCalledWith({
-      where: { id: EXPORT },
-      // One standalone entry plus the trade with a real note; a blank one drops out.
-      data: expect.objectContaining({ rowCount: 2 }),
+    paused.open();
+    await first;
+
+    const [firstKey] = storage.put.mock.calls[0] as [string];
+    const [secondKey] = storage.put.mock.calls[1] as [string];
+    expect(firstKey).not.toBe(secondKey);
+    expect(email.sendReportExportReady).toHaveBeenCalledTimes(1);
+    expect(storage.delete).toHaveBeenCalledWith(firstKey);
+    expect(storage.delete).not.toHaveBeenCalledWith(secondKey);
+    expect(prisma.reportExport.rows.get(EXPORT)).toMatchObject({
+      status: S.sent,
+      objectKey: secondKey,
     });
-    expect(email.sendReportExportReady).toHaveBeenCalled();
   });
 
+  it('skips the upload when a newer attempt took over during the build', async () => {
+    const { service, prisma, storage, email } = setup();
+    prisma.reportExport.seed(generating());
+    const paused = gate();
+    prisma.trade.findMany.mockImplementationOnce(async () => {
+      await paused.opened;
+      return [trade()];
+    });
+    const first = service.generate(EXPORT, false);
+    while (!prisma.trade.findMany.mock.calls.length) await tick();
+    await service.generate(EXPORT, false);
+    paused.open();
+    await first;
+    expect(storage.put).toHaveBeenCalledTimes(1);
+    expect(email.sendReportExportReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a sweep failure final, even if the attempt it failed resumes', async () => {
+    const { service, prisma, storage, email } = setup();
+    prisma.reportExport.seed(generating());
+    const paused = gate();
+    storage.put.mockImplementationOnce(() => paused.opened);
+    const attempt = service.generate(EXPORT, false);
+    while (!storage.put.mock.calls.length) await tick();
+
+    await service.sweep(new Date(Date.now() + 31 * 60_000));
+    expect(prisma.reportExport.rows.get(EXPORT)).toMatchObject({
+      status: S.failed,
+      leaseToken: null,
+    });
+    paused.open();
+    await attempt;
+
+    const [key] = storage.put.mock.calls[0] as [string];
+    expect(storage.delete).toHaveBeenCalledWith(key);
+    expect(email.sendReportExportReady).not.toHaveBeenCalled();
+    expect(email.sendReportExportProblem).toHaveBeenCalledTimes(1);
+    expect(prisma.reportExport.rows.get(EXPORT)?.status).toBe(S.failed);
+  });
+});
+
+describe('ExportService recipient', () => {
+  it('sends to the address the account holds when the link is issued', async () => {
+    const { service, prisma, storage, email, owner } = setup();
+    prisma.reportExport.seed(generating());
+    const paused = gate();
+    storage.put.mockImplementationOnce(() => paused.opened);
+    const attempt = service.generate(EXPORT, false);
+    while (!storage.put.mock.calls.length) await tick();
+    owner.email = 'new@example.com';
+    paused.open();
+    await attempt;
+    expect(email.sendReportExportReady).toHaveBeenCalledTimes(1);
+    expect(email.sendReportExportReady.mock.calls[0][0]).toBe(
+      'new@example.com',
+    );
+    expect(prisma.reportExport.rows.get(EXPORT)?.recipientHash).toBe(
+      recipientHash(SECRET, 'new@example.com'),
+    );
+    // The account row is share-locked while the link is issued.
+    const locks = prisma.$queryRaw.mock.calls.map((c) =>
+      (c[0] as string[]).join(''),
+    );
+    expect(locks.some((sql) => sql.includes('FOR SHARE'))).toBe(true);
+  });
+
+  it('sends nothing when the email is unverified or deletion is scheduled mid-way', async () => {
+    for (const change of [
+      (o: Rec) => (o.emailVerified = false),
+      (o: Rec) => (o.deletedAt = new Date()),
+    ]) {
+      const { service, prisma, storage, email, owner } = setup();
+      prisma.reportExport.seed(generating());
+      const paused = gate();
+      storage.put.mockImplementationOnce(() => paused.opened);
+      const attempt = service.generate(EXPORT, false);
+      while (!storage.put.mock.calls.length) await tick();
+      change(owner);
+      paused.open();
+      await attempt;
+      const [key] = storage.put.mock.calls[0] as [string];
+      expect(email.sendReportExportReady).not.toHaveBeenCalled();
+      expect(storage.delete).toHaveBeenCalledWith(key);
+      expect(prisma.reportExport.rows.get(EXPORT)).toMatchObject({
+        status: S.failed,
+        errorCode: 'export_not_allowed',
+        publishedAt: null,
+      });
+    }
+  });
+});
+
+describe('ExportService journal', () => {
   const richState = (line: string) =>
     JSON.stringify({
       root: {
@@ -417,11 +656,78 @@ describe('ExportService journal and retries', () => {
     return values;
   };
 
+  const tradeNote = (overrides: Rec) => ({
+    id: 't1',
+    createdAt: new Date('2026-12-02T10:00:00Z'),
+    updatedAt: new Date('2026-12-02T10:00:00Z'),
+    symbol: 'GBPUSD',
+    tags: [],
+    journalIsFavorite: false,
+    plainText: null,
+    reflectionPlainText: null,
+    reflectedAt: null,
+    _count: { attachments: 0 },
+    ...overrides,
+  });
+
+  /** Answers each trade query by what it selects. */
+  const tradeQueries = (data: {
+    trades?: Rec[];
+    notes?: Rec[];
+    editorState?: Rec[];
+    reflection?: Rec[];
+  }) => {
+    return ({ select }: { select: Rec }) =>
+      Promise.resolve(
+        select.journalIsFavorite
+          ? (data.notes ?? [])
+          : select.editorState
+            ? (data.editorState ?? [])
+            : select.reflection
+              ? (data.reflection ?? [])
+              : (data.trades ?? []),
+      );
+  };
+
+  it('lists trade notes and reflections as journal entries, as the app does', async () => {
+    const { service, prisma, storage } = setup();
+    prisma.reportExport.seed(generating({ reports: ['journal'] }));
+    prisma.trade.findMany.mockImplementation(
+      tradeQueries({
+        notes: [
+          tradeNote({
+            id: 't1',
+            plainText: 'Waited for the retest',
+            reflectionPlainText: 'Good patience',
+          }),
+          // Blank, with no rich content: drops out.
+          tradeNote({ id: 't2', plainText: '   ' }),
+        ],
+      }),
+    );
+    await service.generate(EXPORT, false);
+    expect(prisma.reportExport.rows.get(EXPORT)).toMatchObject({
+      status: S.sent,
+      // One standalone entry plus the trade with a real note.
+      rowCount: 2,
+    });
+    const values = await sheetText(storage.put);
+    expect(values).toEqual(
+      expect.arrayContaining(['Waited for the retest', 'Good patience']),
+    );
+    // No rich state is read for a note that has plain text.
+    const richReads = prisma.trade.findMany.mock.calls.filter(
+      ([args]) => (args as { select: Rec }).select.editorState,
+    );
+    expect(richReads).toHaveLength(1);
+    expect(
+      (richReads[0][0] as { where: { id: { in: string[] } } }).where.id.in,
+    ).toEqual(['t2']);
+  });
+
   it('writes the rich text of journals saved without plain text', async () => {
     const { service, prisma, storage } = setup();
-    prisma.reportExport.findUnique.mockResolvedValue(
-      row({ reports: ['journal'] }),
-    );
+    prisma.reportExport.seed(generating({ reports: ['journal'] }));
     prisma.trade.findMany.mockResolvedValue([]);
     prisma.journal.findMany
       .mockResolvedValueOnce([{ ...journal(), id: 'j1', plainText: null }])
@@ -438,43 +744,28 @@ describe('ExportService journal and retries', () => {
 
   it('writes the rich text of trade notes and reflections without plain text', async () => {
     const { service, prisma, storage } = setup();
-    prisma.reportExport.findUnique.mockResolvedValue(
-      row({ reports: ['trade_history', 'journal'] }),
+    prisma.reportExport.seed(
+      generating({ reports: ['trade_history', 'journal'] }),
     );
     prisma.journal.findMany.mockResolvedValue([]);
-    prisma.trade.findMany
-      // Trade history.
-      .mockResolvedValueOnce([
-        { ...trade(), id: 't1', plainText: '', reflectionPlainText: null },
-      ])
-      // The trade's own entry for the journal sheet.
-      .mockResolvedValueOnce([
-        {
-          id: 't2',
-          createdAt: new Date('2026-12-02T10:00:00Z'),
-          updatedAt: new Date('2026-12-02T10:00:00Z'),
-          symbol: 'GBPUSD',
-          tags: [],
-          journalIsFavorite: false,
-          plainText: null,
-          editorState: richState('Legacy rich note'),
-          reflection: richState('Legacy rich reflection'),
-          reflectionPlainText: null,
-          reflectedAt: null,
-          _count: { attachments: 0 },
-        },
-      ])
-      // Rich text for the trade history row.
-      .mockResolvedValueOnce([
-        {
-          id: 't1',
-          editorState: richState('History note'),
-          reflection: richState('History reflection'),
-        },
-      ]);
+    prisma.trade.findMany.mockImplementation(
+      tradeQueries({
+        trades: [
+          { ...trade(), id: 't1', plainText: '', reflectionPlainText: null },
+        ],
+        notes: [tradeNote({ id: 't2' })],
+        editorState: [
+          { id: 't1', editorState: richState('History note') },
+          { id: 't2', editorState: richState('Legacy rich note') },
+        ],
+        reflection: [
+          { id: 't1', reflection: richState('History reflection') },
+          { id: 't2', reflection: richState('Legacy rich reflection') },
+        ],
+      }),
+    );
     await service.generate(EXPORT, false);
-    const values = await sheetText(storage.put);
-    expect(values).toEqual(
+    expect(await sheetText(storage.put)).toEqual(
       expect.arrayContaining([
         'History note',
         'History reflection',
@@ -507,81 +798,87 @@ describe('ExportService journal and retries', () => {
       }),
     });
   });
-
-  it('clears an earlier delete when a retry stores a new file', async () => {
-    const { service, prisma, queue } = setup();
-    prisma.reportExport.findUnique.mockResolvedValue(row());
-    queue.add.mockRejectedValueOnce(new Error('redis down'));
-    await expect(service.generate(EXPORT, false)).rejects.toThrow('redis down');
-    expect(prisma.reportExport.update).toHaveBeenCalledWith({
-      where: { id: EXPORT },
-      data: expect.objectContaining({
-        status: S.queued,
-        objectDeletedAt: null,
-      }),
-    });
-    await service.generate(EXPORT, false);
-    expect(prisma.reportExport.update).toHaveBeenCalledWith({
-      where: { id: EXPORT },
-      data: expect.objectContaining({
-        objectKey: `exports/${EXPORT}.xlsx`,
-        objectDeletedAt: null,
-      }),
-    });
-  });
 });
 
 describe('ExportService.download', () => {
   const future = () => new Date(Date.now() + 3_600_000);
+  const KEY_A = `exports/${EXPORT}/a.xlsx`;
+  const issued = (overrides: Rec = {}) => ({
+    status: S.sent,
+    objectKey: KEY_A,
+    publishedAt: new Date(),
+    recipientHash: recipientHash(SECRET, 'trader@example.com'),
+    ...overrides,
+  });
 
   it('redirects a valid link to a short-lived storage URL', async () => {
     const { service, prisma, storage } = setup();
     const expiresAt = future();
-    prisma.reportExport.findUnique.mockResolvedValue(
-      row({ status: S.sent, objectKey: `exports/${EXPORT}.xlsx`, expiresAt }),
-    );
+    prisma.reportExport.seed(issued({ expiresAt }));
     const out = await service.download(
       signExportToken(SECRET, EXPORT, expiresAt),
     );
     expect(out).toEqual({ kind: 'redirect', url: 'https://r2.example/signed' });
     expect(storage.signedDownloadUrl).toHaveBeenCalledWith(
-      `exports/${EXPORT}.xlsx`,
+      KEY_A,
       'zenlot-report-2026-12-01-to-2026-12-31.xlsx',
       300,
     );
   });
 
+  it('works while the email is on its way', async () => {
+    const { service, prisma } = setup();
+    const expiresAt = future();
+    prisma.reportExport.seed(issued({ status: S.generating, expiresAt }));
+    expect(
+      await service.download(signExportToken(SECRET, EXPORT, expiresAt)),
+    ).toMatchObject({ kind: 'redirect' });
+  });
+
+  it('stops working for good once the account email changes or deletion starts', async () => {
+    for (const change of [
+      (o: Rec) => (o.email = 'new@example.com'),
+      (o: Rec) => (o.deletedAt = new Date()),
+      (o: Rec) => (o.emailVerified = false),
+    ]) {
+      const { service, prisma, storage, owner } = setup();
+      const expiresAt = future();
+      prisma.reportExport.seed(issued({ expiresAt }));
+      change(owner);
+      expect(
+        await service.download(signExportToken(SECRET, EXPORT, expiresAt)),
+      ).toEqual({ kind: 'page', page: 'expired', language: 'fr' });
+      expect(storage.signedDownloadUrl).not.toHaveBeenCalled();
+      expect(storage.delete).toHaveBeenCalledWith(KEY_A);
+      expect(prisma.reportExport.rows.get(EXPORT)).toMatchObject({
+        status: S.expired,
+        errorCode: 'export_link_revoked',
+      });
+    }
+  });
+
   it('shows the expired page in the export language', async () => {
     const { service, prisma } = setup();
-    prisma.reportExport.findUnique.mockResolvedValue({ language: 'es' });
+    prisma.reportExport.seed({ language: 'es' });
     const out = await service.download(
       signExportToken(SECRET, EXPORT, new Date(Date.now() - 1000)),
     );
     expect(out).toEqual({ kind: 'page', page: 'expired', language: 'es' });
   });
 
-  it('treats a deleted file or a superseded link as expired', async () => {
+  it('treats a deleted file, a superseded link or an unissued export as expired', async () => {
     const expiresAt = future();
     const token = signExportToken(SECRET, EXPORT, expiresAt);
-    const key = `exports/${EXPORT}.xlsx`;
     const cases = [
-      row({ status: S.expired, objectKey: key, expiresAt }),
-      row({
-        status: S.sent,
-        objectKey: key,
-        objectDeletedAt: new Date(),
-        expiresAt,
-      }),
+      issued({ status: S.expired, expiresAt }),
+      issued({ objectDeletedAt: new Date(), expiresAt }),
       // The row now carries a different expiry than the one this link signed.
-      row({
-        status: S.sent,
-        objectKey: key,
-        expiresAt: new Date(expiresAt.getTime() + 5),
-      }),
+      issued({ expiresAt: new Date(expiresAt.getTime() + 5) }),
+      issued({ status: S.generating, publishedAt: null, expiresAt }),
     ];
     for (const r of cases) {
       const { service, prisma, storage } = setup();
-      prisma.reportExport.findUnique.mockResolvedValue(r);
+      prisma.reportExport.seed(r);
       expect(await service.download(token)).toMatchObject({
         kind: 'page',
         page: 'expired',
@@ -602,53 +899,107 @@ describe('ExportService.download', () => {
 });
 
 describe('ExportService cleanup', () => {
+  const KEY_A = `exports/${EXPORT}/a.xlsx`;
+  const KEY_B = `exports/${EXPORT}/b.xlsx`;
+
   it('deletes expired files and marks the link expired', async () => {
     const { service, prisma, storage } = setup();
-    prisma.reportExport.findMany
-      .mockResolvedValueOnce([{ id: EXPORT }])
-      .mockResolvedValueOnce([]);
-    prisma.reportExport.findUnique.mockResolvedValue({
-      id: EXPORT,
-      objectKey: `exports/${EXPORT}.xlsx`,
-      objectDeletedAt: null,
+    prisma.reportExport.seed({
       status: S.sent,
+      objectKey: KEY_A,
+      publishedAt: new Date(),
+      expiresAt: new Date(Date.now() - 1000),
     });
     await service.sweep();
-    expect(storage.delete).toHaveBeenCalledWith(`exports/${EXPORT}.xlsx`);
-    expect(prisma.reportExport.update).toHaveBeenCalledWith({
-      where: { id: EXPORT },
-      data: { status: S.expired },
+    expect(storage.delete).toHaveBeenCalledWith(KEY_A);
+    expect(prisma.reportExport.rows.get(EXPORT)).toMatchObject({
+      status: S.expired,
     });
+    expect(prisma.reportExport.rows.get(EXPORT)?.objectDeletedAt).toBeTruthy();
     expect(prisma.reportExport.deleteMany).toHaveBeenCalled();
   });
 
-  it('still deletes the file of an account that is gone', async () => {
+  it('lets a stale expiry job delete only its own attempt’s file', async () => {
     const { service, prisma, storage } = setup();
-    prisma.reportExport.findUnique.mockResolvedValue(null);
-    await service.expire(EXPORT);
-    expect(storage.delete).toHaveBeenCalledWith(`exports/${EXPORT}.xlsx`);
+    // A retry replaced the file and holds a fresh 24-hour expiry.
+    prisma.reportExport.seed({
+      status: S.sent,
+      objectKey: KEY_B,
+      publishedAt: new Date(),
+      expiresAt: new Date(Date.now() + 24 * 3_600_000),
+    });
+    await service.expire(EXPORT, KEY_A);
+    expect(storage.delete).toHaveBeenCalledTimes(1);
+    expect(storage.delete).toHaveBeenCalledWith(KEY_A);
+    expect(prisma.reportExport.rows.get(EXPORT)).toMatchObject({
+      status: S.sent,
+      objectKey: KEY_B,
+      objectDeletedAt: null,
+    });
+  });
+
+  it('reschedules an expiry job that fires before its file’s expiry', async () => {
+    const { service, prisma, storage, queue } = setup();
+    const expiresAt = new Date(Date.now() + 3_600_000);
+    prisma.reportExport.seed({
+      status: S.sent,
+      objectKey: KEY_B,
+      publishedAt: new Date(),
+      expiresAt,
+    });
+    await service.expire(EXPORT, KEY_B);
+    expect(storage.delete).not.toHaveBeenCalled();
+    expect(queue.add).toHaveBeenCalledWith(
+      'expire',
+      { exportId: EXPORT, objectKey: KEY_B },
+      expect.objectContaining({
+        jobId: `${EXPORT}__expire__at${expiresAt.getTime()}`,
+      }),
+    );
+    const delay = (queue.add.mock.calls[0][2] as { delay: number }).delay;
+    expect(delay).toBeGreaterThan(3_500_000);
+    expect(prisma.reportExport.rows.get(EXPORT)?.status).toBe(S.sent);
+  });
+
+  it('still deletes the file of an account that is gone', async () => {
+    const { service, storage } = setup();
+    await service.expire(EXPORT, KEY_A);
+    expect(storage.delete).toHaveBeenCalledWith(KEY_A);
+    // A key outside this export's folder is never deleted.
+    await service.expire(EXPORT, 'exports/someone-else/x.xlsx');
+    expect(storage.delete).toHaveBeenCalledTimes(1);
   });
 
   it('fails exports stuck in the queue and says so', async () => {
     const { service, prisma, email } = setup();
-    prisma.reportExport.findMany
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([
-        { ...row({ status: S.queued }), objectKey: null },
-      ]);
+    prisma.reportExport.seed({
+      status: S.queued,
+      createdAt: new Date(Date.now() - 31 * 60_000),
+    });
     await service.sweep();
+    expect(prisma.reportExport.rows.get(EXPORT)?.status).toBe(S.failed);
     expect(email.sendReportExportProblem).toHaveBeenCalledWith(
       'trader@example.com',
       expect.objectContaining({ reason: 'failed', language: 'fr' }),
     );
   });
 
+  it('leaves a running attempt alone until its lease is old', async () => {
+    const { service, prisma } = setup();
+    prisma.reportExport.seed({
+      status: S.generating,
+      leaseToken: 'running',
+      createdAt: new Date(Date.now() - 40 * 60_000),
+      claimedAt: new Date(Date.now() - 5 * 60_000),
+    });
+    await service.sweep();
+    expect(prisma.reportExport.rows.get(EXPORT)?.status).toBe(S.generating);
+  });
+
   it('erases stored files when the account is deleted', async () => {
     const { service, prisma, storage } = setup();
-    prisma.reportExport.findMany.mockResolvedValue([
-      { id: EXPORT, objectKey: `exports/${EXPORT}.xlsx` },
-    ]);
+    prisma.reportExport.seed({ status: S.sent, objectKey: KEY_A });
     await service.purgeUser(USER);
-    expect(storage.delete).toHaveBeenCalledWith(`exports/${EXPORT}.xlsx`);
+    expect(storage.delete).toHaveBeenCalledWith(KEY_A);
   });
 });

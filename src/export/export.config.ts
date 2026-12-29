@@ -7,8 +7,10 @@ export interface ExportConfig {
   enabled: boolean;
   /** Rows across every chosen sheet; above it the export is refused. */
   maxRows: number;
-  /** Finished .xlsx size; above it the file is not stored or sent. */
+  /** Finished .xlsx size; writing stops past it and nothing is sent. */
   maxBytes: number;
+  /** Note, journal and reflection text loaded for one export, in characters. */
+  maxTextChars: number;
   maxRangeDays: number;
   requestsPerHour: number;
   /** Exports queued or generating across all users. */
@@ -50,6 +52,7 @@ export function readExportConfig(config: ConfigService): ExportConfig {
     enabled: bool(get('EXPORT_ENABLED')),
     maxRows: int(get('EXPORT_MAX_ROWS'), 50_000),
     maxBytes: int(get('EXPORT_MAX_BYTES'), 20 * 1024 * 1024),
+    maxTextChars: int(get('EXPORT_MAX_TEXT_CHARS'), 8_000_000),
     maxRangeDays: int(get('EXPORT_MAX_RANGE_DAYS'), 3_660),
     requestsPerHour: int(get('EXPORT_REQUESTS_PER_HOUR'), 3),
     maxQueued: int(get('EXPORT_MAX_QUEUED'), 20),

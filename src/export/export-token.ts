@@ -47,3 +47,14 @@ export function verifyExportToken(
   if (ms <= now) return { ok: false, reason: 'expired', exportId };
   return { ok: true, exportId, expiresAt: new Date(ms) };
 }
+
+/**
+ * Binds an issued link to the address it was sent to. The download checks
+ * it against the account's current email, so a link stops working once the
+ * account's email changes.
+ */
+export function recipientHash(secret: string, email: string): string {
+  return createHmac('sha256', secret)
+    .update(`report-export:recipient:v1:${email.trim().toLowerCase()}`)
+    .digest('base64url');
+}
