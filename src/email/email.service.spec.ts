@@ -634,7 +634,7 @@ describe('EmailService', () => {
     const icsBody = Buffer.from(attachment.content, 'base64').toString('utf8');
     expect(icsBody).toContain('SUMMARY:Suppression du compte Zenlot');
     expect(icsBody).toContain(
-      'DESCRIPTION:Votre compte Zenlot est planifie pour suppression',
+      'DESCRIPTION:La suppression de votre compte Zenlot est prévue le',
     );
   });
 

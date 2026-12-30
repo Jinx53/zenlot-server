@@ -10,7 +10,7 @@ import {
   resolveSupportedEmailLanguage,
   type SupportedEmailLanguage,
 } from './language.util';
-import { toHtmlName } from './name.util';
+import { escapeHtml, toHtmlName } from './name.util';
 
 type BuildAccountDeletionNoticeTemplateParams = {
   email: string;
@@ -41,6 +41,9 @@ export const buildAccountDeletionNoticeTemplate = ({
   const supportedLanguage = resolveSupportedEmailLanguage(language);
   const locale = getLocaleForLanguage(supportedLanguage);
 
+  // Sign-in is refused while an account is scheduled for deletion, so this
+  // copy must never tell a signed-out user to sign in to cancel (SCRUM-117).
+  // Report exports are refused too, so exporting is not offered here.
   const copyByLanguage = {
     en: {
       subject: 'Action Required: Account Deletion Notice',
@@ -50,17 +53,19 @@ export const buildAccountDeletionNoticeTemplate = ({
       greeting: 'Hi',
       scheduledMessage: 'Your Zenlot account is scheduled for deletion.',
       gracePeriodIntro: 'Before that date, you can:',
-      restoreBullet: 'Sign in to restore your account and cancel the deletion.',
-      exportBullet: 'Export your trading data.',
-      supportBullet: 'Contact Zenlot support for help.',
+      restoreBullet:
+        'Cancel the deletion in the app, if you are still signed in: Profile → Account Actions → Cancel Deletion.',
+      supportBullet: (support: string) =>
+        `If you have signed out, email ${support} to cancel.`,
       permanentDeletionMessage: (daysLabel: string) =>
         `After <strong>${daysLabel}</strong>, your account and all associated data will be <strong>permanently deleted</strong> and cannot be recovered.`,
       calendarMessage: 'A calendar event is attached so you can keep track.',
-      securityNotice: 'Sign in to Zenlot right away to cancel it.',
+      securityNotice: (support: string) =>
+        `Email ${support} right away and we will help you cancel it.`,
       footerTeam: 'Zenlot Support Team',
       icsSummary: 'Zenlot account deletion',
-      icsDescription: (deletionDateDisplay: string) =>
-        `Your Zenlot account is scheduled for deletion on ${deletionDateDisplay}. Sign in before then to cancel.`,
+      icsDescription: (deletionDateDisplay: string, support: string) =>
+        `Your Zenlot account is scheduled for deletion on ${deletionDateDisplay}. To cancel, use Profile in the app if you are still signed in, or email ${support} before then.`,
       gracePeriodLabel: (days: number) => `${days} day${days === 1 ? '' : 's'}`,
     },
     fr: {
@@ -74,19 +79,19 @@ export const buildAccountDeletionNoticeTemplate = ({
       gracePeriodIntro:
         'Pendant cette <strong>periode de grace</strong>, vous avez encore des options :',
       restoreBullet:
-        'Connectez-vous a votre compte pour <strong>le restaurer</strong>',
-      exportBullet: 'Exportez vos donnees de trading',
-      supportBullet: "Contactez notre equipe support pour obtenir de l'aide",
+        'Annuler la suppression dans l’application, si vous êtes toujours connecté : Profil → Actions du compte → Annuler la suppression.',
+      supportBullet: (support: string) =>
+        `Si vous vous êtes déconnecté, écrivez à ${support} pour annuler.`,
       permanentDeletionMessage: (daysLabel: string) =>
         `Apres <strong>${daysLabel}</strong>, votre compte et toutes les donnees associees seront <strong>supprimes definitivement</strong> et ne pourront pas etre recuperees.`,
       calendarMessage:
         'Nous avons egalement joint un evenement calendrier pour la date de suppression planifiee afin de vous aider a la suivre.',
-      securityNotice:
-        "Si vous n'avez <strong>pas</strong> demande cette suppression, vous pouvez l'annuler en vous connectant immediatement a votre compte.",
+      securityNotice: (support: string) =>
+        `Écrivez immédiatement à ${support} et nous vous aiderons à l’annuler.`,
       footerTeam: 'Equipe support Zenlot',
       icsSummary: 'Suppression du compte Zenlot',
-      icsDescription: (deletionDateDisplay: string) =>
-        `Votre compte Zenlot est planifie pour suppression le ${deletionDateDisplay}. Connectez-vous avant cette date pour annuler.`,
+      icsDescription: (deletionDateDisplay: string, support: string) =>
+        `La suppression de votre compte Zenlot est prévue le ${deletionDateDisplay}. Pour annuler, utilisez Profil dans l’application si vous êtes toujours connecté, ou écrivez à ${support} avant cette date.`,
       gracePeriodLabel: (days: number) =>
         `${days} jour${days === 1 ? '' : 's'}`,
     },
@@ -101,19 +106,19 @@ export const buildAccountDeletionNoticeTemplate = ({
       gracePeriodIntro:
         'Durante este <strong>período de gracia</strong>, todavía tienes opciones:',
       restoreBullet:
-        'Inicia sesión en tu cuenta para <strong>restaurarla</strong>',
-      exportBullet: 'Exporta tus datos de trading',
-      supportBullet: 'Contacta a nuestro equipo de soporte para obtener ayuda',
+        'Cancelar la eliminación en la aplicación, si aún tienes la sesión iniciada: Perfil → Acciones de la cuenta → Cancelar eliminación.',
+      supportBullet: (support: string) =>
+        `Si cerraste sesión, escribe a ${support} para cancelar.`,
       permanentDeletionMessage: (daysLabel: string) =>
         `Después de <strong>${daysLabel}</strong>, tu cuenta y todos los datos asociados se <strong>eliminarán de forma permanente</strong> y no podrán recuperarse.`,
       calendarMessage:
         'También hemos adjuntado un evento de calendario para la fecha de eliminación programada, para ayudarte a llevar el control.',
-      securityNotice:
-        'Si <strong>no</strong> solicitaste esta eliminación, puedes cancelarla iniciando sesión en tu cuenta de inmediato.',
+      securityNotice: (support: string) =>
+        `Escribe de inmediato a ${support} y te ayudaremos a cancelarla.`,
       footerTeam: 'Equipo de soporte de Zenlot',
       icsSummary: 'Eliminación de cuenta de Zenlot',
-      icsDescription: (deletionDateDisplay: string) =>
-        `Tu cuenta de Zenlot está programada para eliminarse el ${deletionDateDisplay}. Inicia sesión antes de esa fecha para cancelar.`,
+      icsDescription: (deletionDateDisplay: string, support: string) =>
+        `Tu cuenta de Zenlot está programada para eliminarse el ${deletionDateDisplay}. Para cancelar, usa Perfil en la aplicación si aún tienes la sesión iniciada, o escribe a ${support} antes de esa fecha.`,
       gracePeriodLabel: (days: number) => `${days} día${days === 1 ? '' : 's'}`,
     },
     hi: {
@@ -125,17 +130,18 @@ export const buildAccountDeletionNoticeTemplate = ({
       scheduledMessage: 'आपका Zenlot अकाउंट डिलीट होना तय है।',
       gracePeriodIntro: 'उस तारीख से पहले आप ये कर सकते हैं:',
       restoreBullet:
-        'साइन इन करके अपना अकाउंट वापस पाएँ और डिलीट करना रद्द करें।',
-      exportBullet: 'अपना ट्रेडिंग डेटा एक्सपोर्ट करें।',
-      supportBullet: 'मदद के लिए Zenlot सपोर्ट से संपर्क करें।',
+        'अगर आप अब भी साइन इन हैं, तो ऐप में डिलीट करना रद्द करें: प्रोफ़ाइल → अकाउंट के काम → डिलीट करना रद्द करें।',
+      supportBullet: (support: string) =>
+        `अगर आप साइन आउट कर चुके हैं, तो रद्द करने के लिए ${support} पर ईमेल करें।`,
       permanentDeletionMessage: (daysLabel: string) =>
         `<strong>${daysLabel}</strong> के बाद आपका अकाउंट और उससे जुड़ा सारा डेटा <strong>हमेशा के लिए डिलीट</strong> हो जाएगा और वापस नहीं आ पाएगा।`,
       calendarMessage: 'याद रखने के लिए एक कैलेंडर इवेंट साथ में जोड़ा गया है।',
-      securityNotice: 'इसे रद्द करने के लिए तुरंत Zenlot में साइन इन करें।',
+      securityNotice: (support: string) =>
+        `तुरंत ${support} पर ईमेल करें। हम इसे रद्द करने में आपकी मदद करेंगे।`,
       footerTeam: 'Zenlot सपोर्ट टीम',
       icsSummary: 'Zenlot अकाउंट डिलीट होना',
-      icsDescription: (deletionDateDisplay: string) =>
-        `आपका Zenlot अकाउंट ${deletionDateDisplay} को डिलीट होना तय है। रद्द करने के लिए उससे पहले साइन इन करें।`,
+      icsDescription: (deletionDateDisplay: string, support: string) =>
+        `आपका Zenlot अकाउंट ${deletionDateDisplay} को डिलीट होना तय है। रद्द करने के लिए, अगर आप अब भी साइन इन हैं तो ऐप में प्रोफ़ाइल पर जाएँ, या उससे पहले ${support} पर ईमेल करें।`,
       gracePeriodLabel: (days: number) => `${days} दिन`,
     },
   } satisfies Record<SupportedEmailLanguage, Record<string, unknown>>;
@@ -161,6 +167,10 @@ export const buildAccountDeletionNoticeTemplate = ({
       .replace(/[-:]/g, '')
       .replace(/\.\d{3}Z$/, 'Z');
 
+  // RFC 5545: commas, semicolons and backslashes are special in TEXT values.
+  const escapeIcsText = (text: string): string =>
+    text.replace(/[\\;,]/g, '\\$&').replace(/\r?\n/g, '\\n');
+
   const uid = `zenlot-deletion-${Buffer.from(email).toString('hex')}`;
   const eventStart = deletionDate;
   const eventEnd = new Date(deletionDate.getTime() + 15 * 60 * 1000);
@@ -178,10 +188,13 @@ export const buildAccountDeletionNoticeTemplate = ({
     `DTSTART:${formatIcsDate(eventStart)}`,
     `DTEND:${formatIcsDate(eventEnd)}`,
     `SUMMARY:${copy.icsSummary}`,
-    `DESCRIPTION:${copy.icsDescription(deletionDateDisplay)}`,
+    `DESCRIPTION:${escapeIcsText(copy.icsDescription(deletionDateDisplay, supportEmail))}`,
     'END:VEVENT',
     'END:VCALENDAR',
   ].join('\r\n');
+
+  const safeSupport = escapeHtml(supportEmail);
+  const supportLink = `<a href="mailto:${safeSupport}">${safeSupport}</a>`;
 
   const html = renderCustomerEmail(
     supportedLanguage,
@@ -199,10 +212,10 @@ export const buildAccountDeletionNoticeTemplate = ({
         'amber',
       ),
       emailParagraph(copy.gracePeriodIntro),
-      emailList([copy.restoreBullet, copy.exportBullet, copy.supportBullet]),
+      emailList([copy.restoreBullet, copy.supportBullet(supportLink)]),
       emailParagraph(copy.permanentDeletionMessage(daysLabel)),
       emailParagraph(copy.calendarMessage),
-      emailPanel(copy.unexpected, copy.securityNotice, 'amber'),
+      emailPanel(copy.unexpected, copy.securityNotice(supportLink), 'amber'),
     ].join(''),
   );
 
