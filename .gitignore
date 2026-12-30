@@ -73,3 +73,6 @@ report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 
 staging_deploy
 staging_deploy.pub
+
+# Generated native parser asset (built for the current platform)
+/src/import/parser/parser-dump-guard.node

@@ -93,3 +93,22 @@ Legend: ✅ done · 🟡 partial / verify · ⬜ todo · ➖ optional / N-A
 5. **Socket.IO Redis adapter** before scaling beyond one instance.
 6. **`LOG_LEVEL`** wired to the logger; **liveness/readiness** split for orchestrators.
 7. **Secrets manager** in production (no plaintext `.env` on hosts) + **automated deploy** pipeline.
+
+### Bare Linux MT4 parser release gate
+
+For the non-container AWS release, build on Linux with the target CPU and
+compatible Node runtime/libc. The build machine needs a C compiler and Node
+development headers; the deployed release needs neither compiler nor headers.
+After confirming the target architecture, use
+`PARSER_PACKAGE_TARGET_ARCH=x64 yarn build:with:package` (or `arm64` on ARM64).
+The package command rejects non-Linux builders, target mismatches and a missing
+or unloadable compiled crash guard. Never deploy a Mac development build.
+
+Before switching the service to the candidate artifact, verify the native guard
+loads under the actual service's Linux Node runtime and user in a separate
+disposable process, never in the API process. Run the synthetic parser
+crash/recovery regression on the candidate; verify the host crash collector
+does not receive the parser's dump. The API process itself can hold report bytes
+before the child receives them; host-level crash collection protection for the
+API remains a separate production gate. Do not regard an absent crash file
+caused by collector failure as proof of protection.

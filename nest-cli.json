@@ -3,6 +3,12 @@
   "collection": "@nestjs/schematics",
   "sourceRoot": "src",
   "compilerOptions": {
-    "deleteOutDir": true
+    "deleteOutDir": true,
+    "assets": [
+      {
+        "include": "import/parser/parser-dump-guard.node",
+        "outDir": "dist/src"
+      }
+    ]
   }
 }

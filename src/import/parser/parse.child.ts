@@ -1,4 +1,5 @@
 import { writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { parseStatementBytes } from './parse-statement';
 import type { ParserLimits } from './mt4-html.parser';
 
@@ -13,9 +14,32 @@ try {
   // Not available here; the heap limit still applies.
 }
 
+// RLIMIT_CORE=0 alone does not stop Linux piped crash collectors. Set
+// PR_SET_DUMPABLE inside the final Node process (exec resets dumpability).
+// Do not receive reports at all if the Linux guard is missing or fails.
+if (process.platform === 'linux') {
+  try {
+    const load = createRequire(__filename);
+    const guard: unknown = load('./parser-dump-guard.node');
+    if (
+      !guard ||
+      typeof guard !== 'object' ||
+      !('protected' in guard) ||
+      guard.protected !== true
+    ) {
+      process.exit(1);
+    }
+  } catch {
+    process.exit(1);
+  }
+}
+
 process.once(
   'message',
   ({ bytes, limits }: { bytes: Uint8Array; limits: ParserLimits }) => {
     process.send?.(parseStatementBytes(bytes, limits));
   },
 );
+
+// The parent sends the report only after this signal.
+process.send?.('parser_ready');
