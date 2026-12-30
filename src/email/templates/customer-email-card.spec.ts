@@ -29,6 +29,7 @@ describe('consistent customer email layouts', () => {
         language,
         email: 'trader@example.test',
         gracePeriodDays: 30,
+        deleteScheduledFor: new Date('2027-01-18T15:00:00Z'),
       });
       const cancelled = buildAccountDeletionCancelledTemplate({
         ...shared,

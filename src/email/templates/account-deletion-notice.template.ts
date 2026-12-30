@@ -17,6 +17,8 @@ type BuildAccountDeletionNoticeTemplateParams = {
   userName: string;
   language: string;
   gracePeriodDays: number;
+  /** The saved deadline that permanent deletion checks. Never recompute it. */
+  deleteScheduledFor: Date;
   timeZone: string;
   supportEmail: string;
   now?: Date;
@@ -34,6 +36,7 @@ export const buildAccountDeletionNoticeTemplate = ({
   userName,
   language,
   gracePeriodDays,
+  deleteScheduledFor,
   timeZone,
   supportEmail,
   now = new Date(),
@@ -58,7 +61,7 @@ export const buildAccountDeletionNoticeTemplate = ({
       supportBullet: (support: string) =>
         `If you have signed out, email ${support} to cancel.`,
       permanentDeletionMessage: (daysLabel: string) =>
-        `After <strong>${daysLabel}</strong>, your account and all associated data will be <strong>permanently deleted</strong> and cannot be recovered.`,
+        `After <strong>${daysLabel}</strong>, your account, trades and journals will be <strong>permanently deleted</strong> and cannot be recovered. Attachment files may be removed later by background jobs. Feedback you sent us and some security records may be kept.`,
       calendarMessage: 'A calendar event is attached so you can keep track.',
       securityNotice: (support: string) =>
         `Email ${support} right away and we will help you cancel it.`,
@@ -83,7 +86,7 @@ export const buildAccountDeletionNoticeTemplate = ({
       supportBullet: (support: string) =>
         `Si vous vous êtes déconnecté, écrivez à ${support} pour annuler.`,
       permanentDeletionMessage: (daysLabel: string) =>
-        `Apres <strong>${daysLabel}</strong>, votre compte et toutes les donnees associees seront <strong>supprimes definitivement</strong> et ne pourront pas etre recuperees.`,
+        `Après <strong>${daysLabel}</strong>, votre compte, vos transactions et vos journaux seront <strong>définitivement supprimés</strong> et ne pourront pas être récupérés. Les pièces jointes peuvent être retirées plus tard par des tâches en arrière-plan. Les commentaires que vous nous avez envoyés et certains registres de sécurité peuvent être conservés.`,
       calendarMessage:
         'Nous avons egalement joint un evenement calendrier pour la date de suppression planifiee afin de vous aider a la suivre.',
       securityNotice: (support: string) =>
@@ -110,7 +113,7 @@ export const buildAccountDeletionNoticeTemplate = ({
       supportBullet: (support: string) =>
         `Si cerraste sesión, escribe a ${support} para cancelar.`,
       permanentDeletionMessage: (daysLabel: string) =>
-        `Después de <strong>${daysLabel}</strong>, tu cuenta y todos los datos asociados se <strong>eliminarán de forma permanente</strong> y no podrán recuperarse.`,
+        `Después de <strong>${daysLabel}</strong>, tu cuenta, tus operaciones y tus diarios se <strong>eliminarán de forma permanente</strong> y no podrán recuperarse. Es posible que los archivos adjuntos se borren más tarde mediante tareas en segundo plano. Los comentarios que nos enviaste y algunos registros de seguridad pueden conservarse.`,
       calendarMessage:
         'También hemos adjuntado un evento de calendario para la fecha de eliminación programada, para ayudarte a llevar el control.',
       securityNotice: (support: string) =>
@@ -134,7 +137,7 @@ export const buildAccountDeletionNoticeTemplate = ({
       supportBullet: (support: string) =>
         `अगर आप साइन आउट कर चुके हैं, तो रद्द करने के लिए ${support} पर ईमेल करें।`,
       permanentDeletionMessage: (daysLabel: string) =>
-        `<strong>${daysLabel}</strong> के बाद आपका अकाउंट और उससे जुड़ा सारा डेटा <strong>हमेशा के लिए डिलीट</strong> हो जाएगा और वापस नहीं आ पाएगा।`,
+        `<strong>${daysLabel}</strong> के बाद आपका अकाउंट, ट्रेड और जर्नल <strong>हमेशा के लिए डिलीट</strong> हो जाएँगे और वापस नहीं आ पाएँगे। अटैचमेंट फ़ाइलें बैकग्राउंड जॉब बाद में हटा सकते हैं। आपके भेजे गए फ़ीडबैक और कुछ सुरक्षा रिकॉर्ड रखे जा सकते हैं।`,
       calendarMessage: 'याद रखने के लिए एक कैलेंडर इवेंट साथ में जोड़ा गया है।',
       securityNotice: (support: string) =>
         `तुरंत ${support} पर ईमेल करें। हम इसे रद्द करने में आपकी मदद करेंगे।`,
@@ -148,10 +151,7 @@ export const buildAccountDeletionNoticeTemplate = ({
 
   const copy = copyByLanguage[supportedLanguage];
 
-  const deletionDate = new Date(
-    now.getTime() + gracePeriodDays * 24 * 60 * 60 * 1000,
-  );
-  const deletionDateDisplay = deletionDate.toLocaleString(locale, {
+  const deletionDateDisplay = deleteScheduledFor.toLocaleString(locale, {
     timeZone,
     year: 'numeric',
     month: 'long',
@@ -172,8 +172,8 @@ export const buildAccountDeletionNoticeTemplate = ({
     text.replace(/[\\;,]/g, '\\$&').replace(/\r?\n/g, '\\n');
 
   const uid = `zenlot-deletion-${Buffer.from(email).toString('hex')}`;
-  const eventStart = deletionDate;
-  const eventEnd = new Date(deletionDate.getTime() + 15 * 60 * 1000);
+  const eventStart = deleteScheduledFor;
+  const eventEnd = new Date(deleteScheduledFor.getTime() + 15 * 60 * 1000);
   const daysLabel = copy.gracePeriodLabel(gracePeriodDays);
 
   const icsBody = [

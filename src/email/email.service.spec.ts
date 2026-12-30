@@ -54,6 +54,7 @@ describe('EmailService', () => {
         'Test Trader',
         'en',
         30,
+        new Date('2027-01-29T12:00:00Z'),
         'UTC',
       ),
     ).toBe(true);
@@ -336,6 +337,7 @@ describe('EmailService', () => {
           name,
           'en',
           30,
+          new Date('2027-01-29T12:00:00Z'),
           'UTC',
         ),
     ],
@@ -616,6 +618,7 @@ describe('EmailService', () => {
       'Jean Dupont',
       'fr',
       30,
+      new Date('2027-01-29T12:00:00Z'),
       'UTC',
     );
 

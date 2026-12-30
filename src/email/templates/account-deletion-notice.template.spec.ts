@@ -8,9 +8,11 @@ const build = (language: string) => {
     userName: 'Test Trader',
     language,
     gracePeriodDays: 30,
+    deleteScheduledFor: new Date('2027-01-29T12:00:00Z'),
     timeZone: 'UTC',
     supportEmail: 'support@zenlot.net',
-    now: new Date('2026-12-30T12:00:00Z'),
+    // The email is built two minutes after the deadline was saved.
+    now: new Date('2026-12-30T12:02:00Z'),
   });
   const ics = Buffer.from(message.attachments[0].content, 'base64').toString(
     'utf8',
@@ -75,4 +77,49 @@ describe('account deletion notice', () => {
       expect(ics).not.toMatch(misleading);
     },
   );
+
+  it.each([
+    {
+      language: 'en',
+      deleted: 'your account, trades and journals will be',
+      kept: 'Feedback you sent us and some security records may be kept.',
+      blanket: 'all associated data',
+    },
+    {
+      language: 'fr',
+      deleted: 'votre compte, vos transactions et vos journaux seront',
+      kept: 'Les commentaires que vous nous avez envoyés et certains registres de sécurité peuvent être conservés.',
+      blanket: 'toutes les donn',
+    },
+    {
+      language: 'es',
+      deleted: 'tu cuenta, tus operaciones y tus diarios se',
+      kept: 'Los comentarios que nos enviaste y algunos registros de seguridad pueden conservarse.',
+      blanket: 'todos los datos',
+    },
+    {
+      language: 'hi',
+      deleted: 'आपका अकाउंट, ट्रेड और जर्नल',
+      kept: 'आपके भेजे गए फ़ीडबैक और कुछ सुरक्षा रिकॉर्ड रखे जा सकते हैं।',
+      blanket: 'सारा डेटा',
+    },
+  ])(
+    'does not claim that everything is deleted ($language)',
+    ({ language, deleted, kept, blanket }) => {
+      const { html } = build(language);
+
+      expect(html).toContain(deleted);
+      expect(html).toContain(kept);
+      expect(html).not.toContain(blanket);
+    },
+  );
+
+  it('shows the saved deadline, not one counted from when the email is built', () => {
+    const { html, ics } = build('en');
+
+    expect(html).toContain('January 29, 2027 at 12:00 PM UTC');
+    expect(ics).toContain('DTSTART:20270129T120000Z');
+    expect(ics).toContain('DTEND:20270129T121500Z');
+    expect(ics).toContain('DTSTAMP:20261230T120200Z');
+  });
 });
