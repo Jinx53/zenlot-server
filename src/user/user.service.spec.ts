@@ -144,9 +144,12 @@ describe('UserService', () => {
         findFirst: jest.fn().mockResolvedValue(null),
         findMany: jest.fn().mockResolvedValue([]),
         findUniqueOrThrow: jest.fn(),
-        deleteMany: jest.fn(),
+        count: jest.fn(),
+        delete: jest.fn(),
         update: jest.fn(),
       },
+      feedback: { deleteMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      auditLog: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
       notificationPreference: {
         create: jest.fn(),
         findUnique: jest.fn().mockResolvedValue(null),
@@ -658,15 +661,22 @@ describe('UserService', () => {
       deletedAt: new Date('2026-01-01'),
       deleteScheduledFor: new Date('2026-01-02'),
     });
-    prisma.user.deleteMany.mockResolvedValue({ count: 1 });
+    prisma.user.count.mockResolvedValue(1);
 
     await service.permanentlyDeleteUser('user-1');
 
-    expect(prisma.user.deleteMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: expect.objectContaining({ id: 'user-1' }),
-      }),
-    );
+    expect(prisma.user.delete).toHaveBeenCalledWith({
+      where: { id: 'user-1' },
+    });
+    // The audit rows lose their user link once the user row is gone.
+    const deleteOrder = prisma.user.delete.mock.invocationCallOrder[0];
+    for (const erase of [
+      prisma.feedback.deleteMany,
+      prisma.auditLog.updateMany,
+    ]) {
+      expect(erase.mock.calls[0][0].where).toEqual({ userId: 'user-1' });
+      expect(erase.mock.invocationCallOrder.at(-1)).toBeLessThan(deleteOrder);
+    }
     expect(audit.log).toHaveBeenCalledWith(
       expect.objectContaining({ action: 'ACCOUNT_DELETED' }),
     );
@@ -687,7 +697,7 @@ describe('UserService', () => {
 
     await service.permanentlyDeleteUser('user-1');
 
-    expect(prisma.user.deleteMany).not.toHaveBeenCalled();
+    expect(prisma.user.delete).not.toHaveBeenCalled();
     expect(audit.log).not.toHaveBeenCalled();
     expect(analytics.trackAccountDeleted).not.toHaveBeenCalled();
   });
@@ -697,10 +707,13 @@ describe('UserService', () => {
       deletedAt: new Date('2026-01-01'),
       deleteScheduledFor: new Date('2026-01-02'),
     });
-    prisma.user.deleteMany.mockResolvedValue({ count: 0 });
+    prisma.user.count.mockResolvedValue(0);
 
     await service.permanentlyDeleteUser('user-1');
 
+    expect(prisma.user.delete).not.toHaveBeenCalled();
+    expect(prisma.feedback.deleteMany).not.toHaveBeenCalled();
+    expect(prisma.auditLog.updateMany).not.toHaveBeenCalled();
     expect(audit.log).not.toHaveBeenCalled();
     expect(analytics.trackAccountDeleted).not.toHaveBeenCalled();
   });
@@ -711,7 +724,7 @@ describe('UserService', () => {
     await expect(service.permanentlyDeleteUser('missing')).rejects.toThrow(
       'User not found',
     );
-    expect(prisma.user.deleteMany).not.toHaveBeenCalled();
+    expect(prisma.user.delete).not.toHaveBeenCalled();
   });
 
   it('completes cancellation when scheduled job removal fails', async () => {

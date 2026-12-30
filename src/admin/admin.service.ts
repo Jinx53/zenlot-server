@@ -9,6 +9,7 @@ import {
 } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
+import { eraseAccountTraces } from '../user/erase-account-traces';
 import { PrismaService } from '../prisma/prisma.service';
 import { AnalyticsService } from '../analytics/analytics.service';
 import { SocketSessionRegistry } from '../auth/socket-session-registry.service';
@@ -89,7 +90,8 @@ export class AdminService {
    * email change cannot slip in between the checks and the delete. Every
    * user-owned table cascades from the user row, except `auditLog`, which keeps
    * its rows with `userId = NULL`, and `feedback`, whose `userId` has no foreign
-   * key, so it is deleted explicitly. Another user's journal that links to one of
+   * key. `eraseAccountTraces` deletes the feedback and strips the personal data
+   * from the audit rows first. Another user's journal that links to one of
    * the target's trades is detached (`tradeId = NULL`) first, so the
    * `journal.tradeId` cascade does not remove it.
    */
@@ -136,9 +138,7 @@ export class AdminService {
           tx.trade.count({ where: { userId: user.id } }),
           tx.refreshToken.count({ where: { userId: user.id } }),
         ]);
-        const feedback = await tx.feedback.deleteMany({
-          where: { userId: user.id },
-        });
+        const erased = await eraseAccountTraces(tx, user.id);
         await tx.user.delete({ where: { id: user.id } });
 
         const result: AdminDeleteUserResult = {
@@ -148,7 +148,7 @@ export class AdminService {
             journals,
             trades,
             refreshTokens,
-            feedback: feedback.count,
+            feedback: erased.feedback,
           },
           detachedJournals: detachedJournals.count,
         };

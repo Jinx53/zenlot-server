@@ -33,7 +33,7 @@ describe('AdminService', () => {
     refreshToken: { count: jest.Mock };
     feedback: { deleteMany: jest.Mock };
     user: { delete: jest.Mock };
-    auditLog: { create: jest.Mock };
+    auditLog: { create: jest.Mock; updateMany: jest.Mock };
   };
   let prisma: { user: { findMany: jest.Mock }; $transaction: jest.Mock };
   let analytics: { trackAccountDeleted: jest.Mock };
@@ -76,7 +76,10 @@ describe('AdminService', () => {
         deleteMany: jest.fn(record('feedback.deleteMany', { count: 2 })),
       },
       user: { delete: jest.fn(record('user.delete', target)) },
-      auditLog: { create: jest.fn(record('audit.create', {})) },
+      auditLog: {
+        create: jest.fn(record('audit.create', {})),
+        updateMany: jest.fn(record('audit.erase', { count: 1 })),
+      },
     };
     prisma = {
       user: { findMany: jest.fn() },
