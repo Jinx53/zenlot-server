@@ -17,6 +17,7 @@ import { Prisma } from '../../prisma/generated/prisma/client';
 import { AuthenticatedUser } from './interfaces/authenticated-user.interface';
 import { UserGateway } from './user.gateway';
 import { UserPasswordDto } from './dto/user-password.dto';
+import { eraseAccountTraces } from './erase-account-traces';
 import { AuditService } from '../audit/audit.service';
 import { EmailService } from '../email/email.service';
 import { InjectQueue } from '@nestjs/bullmq';
@@ -808,17 +809,25 @@ export class UserService {
       return;
     }
 
-    // Re-check the deletion state atomically so a cancellation racing this job
-    // cannot allow a stale snapshot to remove the restored account. The
-    // database cascades associated records from this conditional delete.
-    const deletion = await this.prisma.user.deleteMany({
-      where: {
-        id,
-        deletedAt: { not: null },
-        deleteScheduledFor: { lte: now },
-      },
+    // Lock the row and re-check the deletion state, so a cancellation racing
+    // this job either wins before anything is erased or waits until the account
+    // is gone. The database cascades associated records from the user delete;
+    // feedback and audit details are erased with it, all or nothing.
+    const deleted = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "user" WHERE "id" = ${id} FOR UPDATE`;
+      const due = await tx.user.count({
+        where: {
+          id,
+          deletedAt: { not: null },
+          deleteScheduledFor: { lte: now },
+        },
+      });
+      if (due === 0) return false;
+      await eraseAccountTraces(tx, id);
+      await tx.user.delete({ where: { id } });
+      return true;
     });
-    if (deletion.count === 0) {
+    if (!deleted) {
       return;
     }
 

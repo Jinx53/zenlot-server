@@ -117,8 +117,11 @@ In a single Prisma transaction (all-or-nothing):
    tokens, push tokens, risk/drawdown state, trading plans, checklists,
    evaluations, reports, and so on) is removed by its `ON DELETE CASCADE`
    foreign key. `auditLog` rows are kept with `userId = NULL`. `feedback` has
-   no foreign key to `user`, so the user's feedback rows (which include their
-   email and message) are deleted explicitly just before the user row.
+   no foreign key to `user`. So just before the user row is deleted,
+   `src/user/erase-account-traces.ts` deletes the user's feedback rows (which
+   include their email and message) and clears the IP address, device and
+   recorded changes from their audit rows. The scheduled self-service deletion
+   runs the same step.
 4. The admin's deletion audit record is written in the same transaction. If
    the audit write fails, the delete and its related changes roll back.
 
