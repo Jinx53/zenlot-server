@@ -520,6 +520,18 @@ model auditLog {
   @@index([createdAt])
 }
 
+// Keeps matching auditLog rows past their period while an investigation is
+// open. Empty userId and ipAddress match every row. No foreign key: a hold
+// must outlive the account. See docs/AUDIT_RETENTION.md.
+model auditLogHold {
+  id        String   @id @default(uuid())
+  owner     String
+  userId    String?
+  ipAddress String?
+  endsAt    DateTime
+  createdAt DateTime @default(now())
+}
+
 model feedback {
   id        String   @id @default(uuid())
   userId    String?
