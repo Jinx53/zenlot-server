@@ -1,7 +1,7 @@
 # Loops marketing consent (development draft — do not enable)
 
 This is a deliberately conservative backend foundation, not a launch-ready
-marketing integration. Existing AWS SES security, account/welcome, verification,
+marketing integration. Existing SMTP security, account/welcome, verification,
 reset, and other transactional emails remain unchanged. No Loops transactional
 email, event, campaign, workflow, or audience import is implemented.
 
@@ -289,7 +289,7 @@ plus explicit marketing review UUID allowlist and environment):
 
 A dedicated minute worker reads at most five pending requests and
 atomically claims one notification attempt per request. The internal email
-uses the existing primary SES SMTP transport and includes request ID,
+uses the existing primary approved SMTP transport and includes request ID,
 topic, Zenlot account UUID and instructions to review the admin queue.
 No requester email, financial data, direct customer message, marketing
 campaign, or Loops call. The subject includes the request ID for manual
@@ -303,7 +303,7 @@ queue even if delivery was unknown. The operator should inspect the queue,
 not infer receipt from the user's API success. If the request is resolved,
 cancelled or invalidated before delivery, the unnecessary alert is cancelled.
 An already in-flight internal email may still arrive after resolution;
-support must read the latest request status. No other SES email behavior
+support must read the latest request status. No other SMTP email behavior
 is changed.
 
 Feature and destination configuration (default disabled):
@@ -314,9 +314,10 @@ LOOPS_MARKETING_REQUEST_ADMIN_IDS=
 LOOPS_MARKETING_REQUEST_SUPPORT_EMAIL=
 ```
 
-Production requires existing `SUPPORT_EMAIL=support@zenlot.net`,
-`EMAIL_PROVIDER=nodemailer` (or its default), an existing SES SMTP hostname
-and configured sender. Non-production requires an explicit local Mailpit /
+Production requires the existing `SUPPORT_EMAIL` mailbox `support@zenlot.net`
+(with or without the Zenlot Support display name), `EMAIL_PROVIDER=nodemailer`
+(or its default), `smtp.hostinger.com` or an approved SES SMTP hostname, and
+configured sender. The internal alert uses the canonical single mailbox. Non-production requires an explicit local Mailpit /
 Mailhog SMTP host (or localhost), and a `.test` or `.invalid` sink
 recipient. Staging also requires the dedicated synthetic user UUID allowlist.
 Production support email cannot be used from staging/local. No runtime
@@ -325,7 +326,7 @@ secrets or shared environment changes are part of this draft.
 Release checks: verify the source of truth is the admin queue, one support
 attempt per unique request, consent unaffected by every review state,
 recipient routing to the approved internal mailbox only, synthetic sink
-delivery and no marketing/customer sends. Verify production sender/SES
+delivery and no marketing/customer sends. Verify production sender/SMTP
 configuration and admin access before separately enabling this feature.
 
 ### Temporary staging-only isolated provider verification
