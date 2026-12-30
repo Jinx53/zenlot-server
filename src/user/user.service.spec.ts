@@ -147,6 +147,7 @@ describe('UserService', () => {
         deleteMany: jest.fn(),
         update: jest.fn(),
       },
+      analyticsDeletion: { createMany: jest.fn() },
       notificationPreference: {
         create: jest.fn(),
         findUnique: jest.fn().mockResolvedValue(null),
@@ -670,7 +671,12 @@ describe('UserService', () => {
     expect(audit.log).toHaveBeenCalledWith(
       expect.objectContaining({ action: 'ACCOUNT_DELETED' }),
     );
-    expect(analytics.trackAccountDeleted).toHaveBeenCalledWith('user-1');
+    expect(analytics.trackAccountDeleted).toHaveBeenCalledWith();
+    const { data } = prisma.analyticsDeletion.createMany.mock.calls[0][0];
+    expect(data).toMatchObject([
+      { userId: 'user-1', project: 'app' },
+      { userId: 'user-1', project: 'server' },
+    ]);
   });
 
   it.each([
@@ -690,6 +696,7 @@ describe('UserService', () => {
     expect(prisma.user.deleteMany).not.toHaveBeenCalled();
     expect(audit.log).not.toHaveBeenCalled();
     expect(analytics.trackAccountDeleted).not.toHaveBeenCalled();
+    expect(prisma.analyticsDeletion.createMany).not.toHaveBeenCalled();
   });
 
   it('skips cleanly when cancellation wins the conditional deletion race', async () => {
@@ -703,6 +710,7 @@ describe('UserService', () => {
 
     expect(audit.log).not.toHaveBeenCalled();
     expect(analytics.trackAccountDeleted).not.toHaveBeenCalled();
+    expect(prisma.analyticsDeletion.createMany).not.toHaveBeenCalled();
   });
 
   it('preserves missing-user NotFound behavior', async () => {

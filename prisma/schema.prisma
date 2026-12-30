@@ -1154,3 +1154,29 @@ model reportExportObject {
   @@index([userId])
   @@index([createdAt])
 }
+
+/// Mixpanel data to delete for a deleted account (SCRUM-125), one row per
+/// Mixpanel project. Written in the transaction that deletes the account, so it
+/// has no relation on purpose. `userId` and `trackingId` are cleared once
+/// Mixpanel confirms, which leaves only dates.
+model analyticsDeletion {
+  id            String    @id @default(uuid())
+  userId        String?
+  /// app | server
+  project       String
+  /// PENDING | SUBMITTED | DONE
+  status        String    @default("PENDING")
+  /// Mixpanel's task ID.
+  trackingId    String?
+  /// Requests tried since the last one Mixpanel accepted.
+  attempts      Int       @default(0)
+  nextAttemptAt DateTime
+  createdAt     DateTime  @default(now())
+  submittedAt   DateTime?
+  completedAt   DateTime?
+  /// When it was reported as overdue.
+  alertedAt     DateTime?
+
+  @@unique([userId, project])
+  @@index([status, nextAttemptAt])
+}

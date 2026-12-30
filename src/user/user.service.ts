@@ -18,6 +18,7 @@ import { AuthenticatedUser } from './interfaces/authenticated-user.interface';
 import { UserGateway } from './user.gateway';
 import { UserPasswordDto } from './dto/user-password.dto';
 import { AuditService } from '../audit/audit.service';
+import { recordAnalyticsDeletion } from '../analytics/deletion/analytics-deletion';
 import { EmailService } from '../email/email.service';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
@@ -812,14 +813,20 @@ export class UserService {
     // Re-check the deletion state atomically so a cancellation racing this job
     // cannot allow a stale snapshot to remove the restored account. The
     // database cascades associated records from this conditional delete.
-    const deletion = await this.prisma.user.deleteMany({
-      where: {
-        id,
-        deletedAt: { not: null },
-        deleteScheduledFor: { lte: now },
-      },
+    // The Mixpanel deletion is recorded with it, all or nothing.
+    const deleted = await this.prisma.$transaction(async (tx) => {
+      const deletion = await tx.user.deleteMany({
+        where: {
+          id,
+          deletedAt: { not: null },
+          deleteScheduledFor: { lte: now },
+        },
+      });
+      if (deletion.count === 0) return false;
+      await recordAnalyticsDeletion(tx, id);
+      return true;
     });
-    if (deletion.count === 0) {
+    if (!deleted) {
       return;
     }
 
@@ -831,7 +838,7 @@ export class UserService {
       ipAddress,
       userAgent,
     });
-    this.analytics.trackAccountDeleted(id);
+    this.analytics.trackAccountDeleted();
 
     this.logger.log(`User ${id} permanently deleted`);
   }

@@ -11,6 +11,7 @@ import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
 import { PrismaService } from '../prisma/prisma.service';
 import { AnalyticsService } from '../analytics/analytics.service';
+import { recordAnalyticsDeletion } from '../analytics/deletion/analytics-deletion';
 import { SocketSessionRegistry } from '../auth/socket-session-registry.service';
 import { UserRole } from '../auth/roles.constants';
 
@@ -140,6 +141,7 @@ export class AdminService {
           where: { userId: user.id },
         });
         await tx.user.delete({ where: { id: user.id } });
+        await recordAnalyticsDeletion(tx, user.id);
 
         const result: AdminDeleteUserResult = {
           id: user.id,
@@ -180,7 +182,7 @@ export class AdminService {
     await this.cancelScheduledDeletion(result.id);
     await this.tagLibrary?.deleteAccount(result.id);
 
-    this.analytics.trackAccountDeleted(result.id);
+    this.analytics.trackAccountDeleted();
 
     this.logger.warn(
       `Admin ${actor.id} <${actor.email}> hard-deleted user ${result.id} <${result.email}> ` +

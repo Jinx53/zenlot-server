@@ -31,6 +31,7 @@ import { AttachmentsModule } from './attachments/attachments.module';
 import { TagsModule } from './tags/tags.module';
 import { CalendarModule } from './calendar/calendar.module';
 import { MarketingModule } from './marketing/marketing.module';
+import { AnalyticsDeletionModule } from './analytics/deletion/analytics-deletion.module';
 import { ImportModule } from './import/import.module';
 import { ExportModule } from './export/export.module';
 
@@ -112,6 +113,7 @@ function getEnvFilePath(): string[] {
     CalendarModule,
     TagsModule,
     MarketingModule,
+    AnalyticsDeletionModule,
     ImportModule,
     ExportModule,
   ],

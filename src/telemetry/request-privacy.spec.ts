@@ -7,6 +7,7 @@ import {
   isAttachmentRequestUrl,
   isPrivateAttachmentStorageUrl,
   isPrivateMarketingProviderUrl,
+  isAnalyticsDeletionUrl,
   isMarketingPreferenceUrl,
   isImportRequestUrl,
   redactSensitiveRequestData,
@@ -277,6 +278,19 @@ describe('structured tag telemetry', () => {
       },
     });
     expect(redacted.request?.data).toBeUndefined();
+  });
+});
+
+describe('Mixpanel deletion telemetry privacy', () => {
+  it('suppresses deletion requests but not other Mixpanel calls', () => {
+    const base = 'https://mixpanel.com/api/app/';
+    expect(
+      isAnalyticsDeletionUrl(
+        `${base}data-deletions/v3.0/task-1?token=synthetic`,
+      ),
+    ).toBe(true);
+    expect(isAnalyticsDeletionUrl(`${base}me`)).toBe(false);
+    expect(isAnalyticsDeletionUrl('not a url')).toBe(false);
   });
 });
 

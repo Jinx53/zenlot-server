@@ -20,6 +20,9 @@ type MixpanelClient = ReturnType<typeof Mixpanel.init>;
 
 type TrackProps = Record<string, unknown>;
 
+// A shared bucket: count events in it, not unique users.
+const DELETED_ACCOUNT_ID = 'deleted_account';
+
 @Injectable()
 export class AnalyticsService {
   private readonly logger = new Logger(AnalyticsService.name);
@@ -164,8 +167,9 @@ export class AnalyticsService {
     this.trackEvent('account_deletion_cancelled', userId);
   }
 
-  trackAccountDeleted(userId: string) {
-    this.trackEvent('account_deleted', userId);
+  /** Counted without the account, whose Mixpanel data is being deleted. */
+  trackAccountDeleted() {
+    this.trackEvent('account_deleted', DELETED_ACCOUNT_ID);
   }
 
   trackFeedbackSubmitted(
