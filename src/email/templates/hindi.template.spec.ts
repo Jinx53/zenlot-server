@@ -60,6 +60,7 @@ describe('Hindi email templates', () => {
       userName: 'Asha',
       language: 'hi',
       gracePeriodDays: 30,
+      deleteScheduledFor: new Date('2027-01-29T12:00:00Z'),
       timeZone: 'Asia/Kolkata',
       supportEmail: 'help@example.test',
       now,

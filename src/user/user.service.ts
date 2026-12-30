@@ -649,17 +649,17 @@ export class UserService {
       );
     }
 
-    // Calculate grace period end time (30 days from now)
-    const deleteScheduledFor = new Date();
-    deleteScheduledFor.setDate(
-      deleteScheduledFor.getDate() + this.GRACE_PERIOD_DAYS,
+    // Fixed 24-hour days, so a clock change on the server cannot move it.
+    const requestedAt = new Date();
+    const deleteScheduledFor = new Date(
+      requestedAt.getTime() + this.GRACE_PERIOD_DAYS * 24 * 60 * 60 * 1000,
     );
 
     // Soft delete: set deletedAt timestamp
     const updatedUser = await this.prisma.user.update({
       where: { id },
       data: {
-        deletedAt: new Date(),
+        deletedAt: requestedAt,
         deleteScheduledFor,
         profileRevision: { increment: 1 },
       },
@@ -676,7 +676,8 @@ export class UserService {
       'permanent-deletion',
       { userId: id },
       {
-        delay: this.GRACE_PERIOD_DAYS * 24 * 60 * 60 * 1000, // 30 days in milliseconds
+        // Run at the saved deadline: a job that runs earlier is skipped.
+        delay: Math.max(0, deleteScheduledFor.getTime() - Date.now()),
         jobId: `deletion-${id}`,
       },
     );
@@ -704,6 +705,7 @@ export class UserService {
       `${user.fname} ${user.lname}`,
       user.language,
       this.GRACE_PERIOD_DAYS,
+      deleteScheduledFor,
       user.timezone,
     );
 

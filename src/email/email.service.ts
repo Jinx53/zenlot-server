@@ -395,7 +395,8 @@ export class EmailService {
     email: string,
     userName: string,
     language: string,
-    gracePeriodDays: number = 30,
+    gracePeriodDays: number,
+    deleteScheduledFor: Date,
     timeZone = 'UTC',
   ): Promise<boolean> {
     try {
@@ -405,6 +406,7 @@ export class EmailService {
         userName,
         language,
         gracePeriodDays,
+        deleteScheduledFor,
         timeZone,
         supportEmail,
       });

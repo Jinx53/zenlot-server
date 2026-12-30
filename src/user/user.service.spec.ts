@@ -714,6 +714,63 @@ describe('UserService', () => {
     expect(prisma.user.deleteMany).not.toHaveBeenCalled();
   });
 
+  // 30 days from here crosses the March clock change in North America.
+  it('uses one saved deadline for the account, the job and the email', async () => {
+    const requestedAt = new Date('2027-02-20T12:00:00Z');
+    const deadline = new Date('2027-03-22T12:00:00Z');
+    jest.useFakeTimers({ now: requestedAt });
+    try {
+      const user = {
+        id: 'user-1',
+        deletedAt: null,
+        email: 'a@example.com',
+        fname: 'A',
+        lname: 'User',
+        language: 'en',
+        timezone: 'UTC',
+      };
+      prisma.user.findUnique.mockResolvedValue(user);
+      // Saving takes a minute, and the audit log another two.
+      prisma.user.update.mockImplementation(({ data }: any) => {
+        jest.setSystemTime(Date.now() + 60_000);
+        return Promise.resolve({ ...user, ...data });
+      });
+      audit.log.mockImplementation(() => {
+        jest.setSystemTime(Date.now() + 120_000);
+        return Promise.resolve();
+      });
+
+      queue.add = jest.fn();
+      email.sendAccountDeletionNotice = jest.fn();
+      analytics.trackAccountDeletionInitiated = jest.fn();
+
+      await service.initiateAccountDeletion('user-1');
+
+      expect(prisma.user.update.mock.calls[0][0].data).toMatchObject({
+        deletedAt: requestedAt,
+        deleteScheduledFor: deadline,
+      });
+      expect(queue.add).toHaveBeenCalledWith(
+        'permanent-deletion',
+        { userId: 'user-1' },
+        {
+          delay: deadline.getTime() - requestedAt.getTime() - 60_000,
+          jobId: 'deletion-user-1',
+        },
+      );
+      expect(email.sendAccountDeletionNotice).toHaveBeenCalledWith(
+        'a@example.com',
+        'A User',
+        'en',
+        30,
+        deadline,
+        'UTC',
+      );
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('completes cancellation when scheduled job removal fails', async () => {
     const user = {
       id: 'user-1',
