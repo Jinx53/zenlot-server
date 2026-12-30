@@ -41,13 +41,14 @@ describe('marketing review support configuration', () => {
         'test@qa.test,other@example.invalid',
     },
     { SMTP_HOST: 'email-smtp.us-east-1.amazonaws.com' },
+    { SMTP_HOST: 'smtp.hostinger.com' },
     { EMAIL_PROVIDER: 'sendgrid' },
   ])('fails closed on unsafe staging settings %j', (override) => {
     expect(
       resubscribeConfig(new ConfigService({ ...staging, ...override })),
     ).toBeNull();
   });
-  it('production requires exact owner-specified support address and configured SES primary', () => {
+  it('production requires the approved support address and SMTP host', () => {
     const prod = {
       ...staging,
       LOOPS_MARKETING_ENVIRONMENT: 'production',
@@ -67,6 +68,42 @@ describe('marketing review support configuration', () => {
     expect(
       resubscribeConfig(new ConfigService({ ...prod, SMTP_HOST: 'mailpit' })),
     ).toBeNull();
+    for (const address of [
+      'support@zenlot.net',
+      "'Zenlot Support' <support@zenlot.net>",
+      '"Zenlot Support" <support@zenlot.net>',
+      'Zenlot Support <support@zenlot.net>',
+    ]) {
+      expect(
+        resubscribeConfig(
+          new ConfigService({
+            ...prod,
+            SUPPORT_EMAIL: address,
+            SMTP_HOST: 'smtp.hostinger.com',
+          }),
+        ),
+      ).toMatchObject({ recipient: 'support@zenlot.net' });
+    }
+    for (const override of [
+      { SUPPORT_EMAIL: 'support@zenlot.net,other@zenlot.net' },
+      { SUPPORT_EMAIL: 'Zenlot Support <wrong@zenlot.net>' },
+      {
+        SUPPORT_EMAIL: '"Zenlot Support" <support@zenlot.net>,other@zenlot.net',
+      },
+      { SMTP_HOST: 'smtp.hostinger.com.example.invalid' },
+      { SMTP_HOST: 'localhost' },
+      { EMAIL_PROVIDER: 'sendgrid' },
+    ]) {
+      expect(
+        resubscribeConfig(
+          new ConfigService({
+            ...prod,
+            SMTP_HOST: 'smtp.hostinger.com',
+            ...override,
+          }),
+        ),
+      ).toBeNull();
+    }
   });
 });
 
