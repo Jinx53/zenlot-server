@@ -129,7 +129,9 @@ After the transaction commits:
   no longer load the user.
 - If the user had requested self-service deletion, the pending
   `deletion-<userId>` job is removed from the `deletion` queue.
-- `account_deleted` is tracked in analytics, and `AdminService` writes a `warn` log line.
+- The user's Mixpanel data is deleted by a background job; see
+  [MIXPANEL_ACCOUNT_DELETION.md](MIXPANEL_ACCOUNT_DELETION.md).
+- `account_deleted` is tracked in analytics without the account ID, and `AdminService` writes a `warn` log line.
 
 **This cannot be undone.** Take a backup first if there is any doubt.
 

@@ -34,6 +34,7 @@ describe('AdminService', () => {
     feedback: { deleteMany: jest.Mock };
     user: { delete: jest.Mock };
     auditLog: { create: jest.Mock };
+    analyticsDeletion: { createMany: jest.Mock };
   };
   let prisma: { user: { findMany: jest.Mock }; $transaction: jest.Mock };
   let analytics: { trackAccountDeleted: jest.Mock };
@@ -77,6 +78,9 @@ describe('AdminService', () => {
       },
       user: { delete: jest.fn(record('user.delete', target)) },
       auditLog: { create: jest.fn(record('audit.create', {})) },
+      analyticsDeletion: {
+        createMany: jest.fn(record('analytics.record', { count: 2 })),
+      },
     };
     prisma = {
       user: { findMany: jest.fn() },
@@ -116,7 +120,11 @@ describe('AdminService', () => {
       expect(prisma.$transaction).toHaveBeenCalledTimes(1);
       expect(calls[0]).toBe('lock');
       expect(calls[1]).toBe('journal.detach');
-      expect(calls.slice(-2)).toEqual(['user.delete', 'audit.create']);
+      expect(calls.slice(-3)).toEqual([
+        'user.delete',
+        'analytics.record',
+        'audit.create',
+      ]);
       const [sql] = tx.$queryRaw.mock.calls[0] as [TemplateStringsArray];
       expect(sql.join('?')).toMatch(/FOR UPDATE/);
       expect(tx.user.delete).toHaveBeenCalledWith({ where: { id: TARGET_ID } });
@@ -193,7 +201,15 @@ describe('AdminService', () => {
           },
         },
       });
-      expect(analytics.trackAccountDeleted).toHaveBeenCalledWith(TARGET_ID);
+      expect(analytics.trackAccountDeleted).toHaveBeenCalledWith();
+      expect(tx.analyticsDeletion.createMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: [
+            expect.objectContaining({ userId: TARGET_ID, project: 'app' }),
+            expect.objectContaining({ userId: TARGET_ID, project: 'server' }),
+          ],
+        }),
+      );
       expect(warn).toHaveBeenCalledWith(
         expect.stringContaining(
           `Admin ${ADMIN_ID} <admin@zenlot.com> hard-deleted user ${TARGET_ID}`,

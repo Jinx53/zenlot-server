@@ -186,6 +186,19 @@ export function isPrivateMarketingProviderUrl(url: string): boolean {
   }
 }
 
+/** Never trace Mixpanel deletion requests, whose IDs lead to a deleted account. */
+export function isAnalyticsDeletionUrl(url: string): boolean {
+  try {
+    const { hostname, pathname } = new URL(url);
+    return (
+      hostname === 'mixpanel.com' &&
+      pathname.startsWith('/api/app/data-deletions/')
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function isMarketingPreferenceUrl(url: string): boolean {
   try {
     return [

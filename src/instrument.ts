@@ -10,6 +10,7 @@ const {
   isJournalTagWriteUrl,
   isPrivateAttachmentStorageUrl,
   isPrivateMarketingProviderUrl,
+  isAnalyticsDeletionUrl,
   isMarketingPreferenceUrl,
   isImportRequestUrl,
   redactSensitiveRequestData,
@@ -85,7 +86,8 @@ Sentry.init({
         isMarketingPreferenceUrl(url),
     }),
     Sentry.nativeNodeFetchIntegration({
-      ignoreOutgoingRequests: isPrivateMarketingProviderUrl,
+      ignoreOutgoingRequests: (url: string) =>
+        isPrivateMarketingProviderUrl(url) || isAnalyticsDeletionUrl(url),
     }),
     Sentry.consoleLoggingIntegration({ levels: ['log', 'warn', 'error'] }),
     nodeProfilingIntegration(),
