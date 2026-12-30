@@ -1,7 +1,4 @@
-import {
-  LifecycleEligibility,
-  projectLifecycle,
-} from './lifecycle-projection';
+import { LifecycleEligibility, projectLifecycle } from './lifecycle-projection';
 
 const eligible: LifecycleEligibility = {
   projectionEnabled: true,
@@ -16,19 +13,22 @@ const eligible: LifecycleEligibility = {
 };
 
 describe('draft lifecycle projection', () => {
-  it.each(['en', 'fr', 'es', 'hi'])('projects only allowed properties (%s)', (language) => {
-    expect(
-      projectLifecycle(eligible, {
-        language,
-        hasTradePlan: true,
-        hasJournal: false,
-      }),
-    ).toEqual({
-      zenlotLanguage: language,
-      zenlotHasTradePlan: true,
-      zenlotHasJournal: false,
-    });
-  });
+  it.each(['en', 'fr', 'es', 'hi'])(
+    'projects only allowed properties (%s)',
+    (language) => {
+      expect(
+        projectLifecycle(eligible, {
+          language,
+          hasTradePlan: true,
+          hasJournal: false,
+        }),
+      ).toEqual({
+        zenlotLanguage: language,
+        zenlotHasTradePlan: true,
+        zenlotHasJournal: false,
+      });
+    },
+  );
 
   it.each([
     'projectionEnabled',

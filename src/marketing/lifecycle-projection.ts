@@ -52,7 +52,10 @@ export function projectLifecycle(
   }
   const language = snapshot.language;
   const supported =
-    language === 'en' || language === 'fr' || language === 'es' || language === 'hi';
+    language === 'en' ||
+    language === 'fr' ||
+    language === 'es' ||
+    language === 'hi';
   return {
     ...(supported ? { zenlotLanguage: language } : {}),
     zenlotHasTradePlan: snapshot.hasTradePlan,
