@@ -1,5 +1,6 @@
 import { ConfigService } from '@nestjs/config';
 import { isUUID } from 'class-validator';
+import { isIP } from 'node:net';
 
 export interface ResubscribeConfig {
   environment: string;
@@ -47,9 +48,16 @@ export function resubscribeConfig(
     )
       ? 'support@zenlot.net'
       : configuredRecipient;
-  const approvedProductionSmtp =
-    smtpHost === 'smtp.hostinger.com' ||
-    /^email-smtp\.[a-z0-9-]+\.amazonaws\.com(?:\.cn)?$/.test(smtpHost);
+  // The configured primary SMTP transport is the source of truth. Require a
+  // well-formed DNS hostname in production, not a local or test sink, without
+  // coupling the feature to a specific email provider.
+  const productionSmtpConfigured =
+    smtpHost.length <= 253 &&
+    !isIP(smtpHost) &&
+    /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(
+      smtpHost,
+    ) &&
+    !/\.(?:test|invalid|localhost|example|local)$/.test(smtpHost);
   if (
     !['local', 'staging', 'production'].includes(environment) ||
     environment !== config.get<string>('SENTRY_ENVIRONMENT') ||
@@ -62,7 +70,7 @@ export function resubscribeConfig(
     primary !== 'nodemailer' ||
     !config.get<string>('EMAIL_FROM') ||
     (environment === 'production'
-      ? recipient !== 'support@zenlot.net' || !approvedProductionSmtp
+      ? recipient !== 'support@zenlot.net' || !productionSmtpConfigured
       : // Non-production must use a designated local SMTP sink, never live SMTP or the
         // production support inbox. Local mock tests use the same config boundary.
         !/^[a-z0-9._+-]+@[a-z0-9.-]+\.(?:test|invalid)$/.test(recipient) ||
