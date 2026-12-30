@@ -53,7 +53,6 @@ export class InvalidPasswordResetTokenError extends BadRequestException {
 export class UserService {
   private readonly logger = new Logger(UserService.name);
   private readonly GRACE_PERIOD_DAYS = 30; // 30 days grace period
-  private readonly DATA_RETENTION_DAYS = 210; // 210 days retention after deletion
 
   constructor(
     private readonly prisma: PrismaService,
