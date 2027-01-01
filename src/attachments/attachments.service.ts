@@ -271,7 +271,8 @@ export class AttachmentsService {
           uploadHeaders: { 'Content-Type': row.contentType },
         };
       },
-      { timeout: 20000 },
+      // Accelerate rejects interactive transactions over 15s (P6005).
+      { timeout: 15_000 },
     );
   }
 

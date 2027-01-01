@@ -1,6 +1,7 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { Prisma } from '../../prisma/generated/prisma/client';
+import { Prisma, PrismaClient } from '../../prisma/generated/prisma/client';
+import { BACKGROUND_PRISMA } from '../prisma/background-prisma';
 import { PrismaService } from '../prisma/prisma.service';
 import { QuoteGateway } from '../quote/quote.gateway';
 import { lockAccountCurrency } from '../risk/account-currency-integrity';
@@ -138,7 +139,16 @@ export class ImportPipelineService {
     private readonly gateway: QuoteGateway,
     @Inject(IMPORT_CONFIG) private readonly config: ImportConfig,
     private readonly grading: PostTradeGradingService,
+    // Long transactions skip Accelerate, which rejects any timeout over 15s.
+    @Optional()
+    @Inject(BACKGROUND_PRISMA)
+    private readonly directPrisma?: PrismaClient,
   ) {}
+
+  /** Direct Postgres when available, for transactions longer than 15s. */
+  private get longTxDb(): PrismaClient {
+    return this.directPrisma ?? this.prisma;
+  }
 
   private async claim(
     receiptId: string,
@@ -395,7 +405,7 @@ export class ImportPipelineService {
         ignored: result.ignored,
       },
     );
-    await this.prisma.$transaction(
+    await this.longTxDb.$transaction(
       async (tx) => {
         const { count } = await tx.importReceipt.updateMany({
           where: this.heldByMe(receiptId, S.parsing),
@@ -476,7 +486,7 @@ export class ImportPipelineService {
     // (and can be undone), and what is left is held for review.
     const exhausted = receipt.attempts > MAX_COMMIT_ATTEMPTS;
     const runBatch = (batch: typeof eligible) =>
-      this.prisma.$transaction(
+      this.longTxDb.$transaction(
         async (tx) => {
           await lockAccountCurrency(tx, userId);
           const lease = await tx.importReceipt.updateMany({

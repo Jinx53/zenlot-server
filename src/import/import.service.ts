@@ -1,8 +1,19 @@
-import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
+import {
+  HttpStatus,
+  Inject,
+  Injectable,
+  Logger,
+  Optional,
+} from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
 import { createHash, randomUUID } from 'node:crypto';
-import { Prisma, importReceipt } from '../../prisma/generated/prisma/client';
+import {
+  Prisma,
+  PrismaClient,
+  importReceipt,
+} from '../../prisma/generated/prisma/client';
+import { BACKGROUND_PRISMA } from '../prisma/background-prisma';
 import { PrismaService } from '../prisma/prisma.service';
 import { lockAccountCurrency } from '../risk/account-currency-integrity';
 import { isValidClockRule, toUtc } from './domain/clock';
@@ -86,7 +97,16 @@ export class ImportService {
     private readonly storage: ImportStorage,
     @InjectQueue(IMPORT_QUEUE) private readonly queue: Queue,
     @Inject(IMPORT_CONFIG) private readonly config: ImportConfig,
+    // Long transactions skip Accelerate, which rejects any timeout over 15s.
+    @Optional()
+    @Inject(BACKGROUND_PRISMA)
+    private readonly directPrisma?: PrismaClient,
   ) {}
+
+  /** Direct Postgres when available, for transactions longer than 15s. */
+  private get longTxDb(): PrismaClient {
+    return this.directPrisma ?? this.prisma;
+  }
 
   async capabilities() {
     const storageHealthy = this.config.enabled
@@ -583,7 +603,7 @@ export class ImportService {
       ...(input.symbolMappings ?? {}),
     };
 
-    await this.prisma.$transaction(
+    await this.longTxDb.$transaction(
       async (tx) => {
         const bumped = await tx.importReceipt.updateMany({
           where: {
