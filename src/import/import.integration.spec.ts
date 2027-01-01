@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Queue } from 'bullmq';
 import { Prisma } from '../../prisma/generated/prisma/client';
+import { BackgroundPrismaClient } from '../prisma/background-prisma';
 import { PrismaService } from '../prisma/prisma.service';
 import type { QuoteGateway } from '../quote/quote.gateway';
 import { DrawdownService } from '../risk/drawdown.service';
@@ -46,9 +47,28 @@ const config: ImportConfig = {
   accountKeyVersion: 1,
 };
 
+/** Production's main client is Accelerate, which rejects timeouts over 15s. */
+function withAccelerateCap(client: PrismaService): PrismaService {
+  return new Proxy(client, {
+    get(target, prop) {
+      if (prop !== '$transaction') return Reflect.get(target, prop) as unknown;
+      return (fn: never, options?: { timeout?: number }) =>
+        (options?.timeout ?? 0) > 15_000
+          ? Promise.reject(
+              new Prisma.PrismaClientKnownRequestError(
+                'Interactive transactions are limited to a max timeout of 15000ms',
+                { code: 'P6005', clientVersion: 'test' },
+              ),
+            )
+          : target.$transaction(fn, options);
+    },
+  });
+}
+
 integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
   jest.setTimeout(120_000);
   let db: PrismaService;
+  let direct: BackgroundPrismaClient;
   let imports: ImportService;
   let pipeline: ImportPipelineService;
   let undo: ImportUndoService;
@@ -59,7 +79,8 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
   const gateway = { emitHistoryRefresh: jest.fn() } as unknown as QuoteGateway;
 
   beforeAll(() => {
-    db = new PrismaService();
+    db = withAccelerateCap(new PrismaService());
+    direct = new BackgroundPrismaClient(process.env.DATABASE_URL!);
     const storage = new LocalImportStorage(
       mkdtempSync(join(tmpdir(), 'zl-import-')),
     );
@@ -69,12 +90,19 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
         return Promise.resolve({});
       }),
     } as unknown as Queue;
-    imports = new ImportService(db, storage, queue, config);
+    imports = new ImportService(db, storage, queue, config, direct);
     grading = new PostTradeGradingService(db, {
       enqueuePostTradeCoaching: coaching,
     } as never);
-    pipeline = new ImportPipelineService(db, storage, gateway, config, grading);
-    undo = new ImportUndoService(db, gateway, grading);
+    pipeline = new ImportPipelineService(
+      db,
+      storage,
+      gateway,
+      config,
+      grading,
+      direct,
+    );
+    undo = new ImportUndoService(db, gateway, grading, direct);
     tradeLog = new TradeLogService(
       db,
       {} as never,
@@ -90,6 +118,7 @@ integration('MT4 import with disposable PostgreSQL (SCRUM-94)', () => {
   });
   afterAll(async () => {
     if (db) await db.$disconnect();
+    if (direct) await direct.$disconnect();
   });
 
   async function newUser() {

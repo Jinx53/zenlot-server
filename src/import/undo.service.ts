@@ -1,5 +1,6 @@
-import { HttpStatus, Injectable } from '@nestjs/common';
-import { Prisma } from '../../prisma/generated/prisma/client';
+import { HttpStatus, Inject, Injectable, Optional } from '@nestjs/common';
+import { Prisma, PrismaClient } from '../../prisma/generated/prisma/client';
+import { BACKGROUND_PRISMA } from '../prisma/background-prisma';
 import { PrismaService } from '../prisma/prisma.service';
 import { QuoteGateway } from '../quote/quote.gateway';
 import { lockAccountCurrency } from '../risk/account-currency-integrity';
@@ -63,7 +64,16 @@ export class ImportUndoService {
     private readonly prisma: PrismaService,
     private readonly gateway: QuoteGateway,
     private readonly grading: PostTradeGradingService,
+    // Long transactions skip Accelerate, which rejects any timeout over 15s.
+    @Optional()
+    @Inject(BACKGROUND_PRISMA)
+    private readonly directPrisma?: PrismaClient,
   ) {}
+
+  /** Direct Postgres when available, for transactions longer than 15s. */
+  private get longTxDb(): PrismaClient {
+    return this.directPrisma ?? this.prisma;
+  }
 
   private async owned(userId: string, receiptId: string) {
     const receipt = await this.prisma.importReceipt.findFirst({
@@ -213,7 +223,7 @@ export class ImportUndoService {
       });
     }
     let conflicts = 0;
-    await this.prisma.$transaction(
+    await this.longTxDb.$transaction(
       async (tx) => {
         await lockAccountCurrency(tx, userId);
         // The claim commits with the undo itself: a failed or interrupted
